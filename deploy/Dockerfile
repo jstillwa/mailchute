@@ -23,7 +23,7 @@ FROM alpine:3.24
 
 LABEL org.opencontainers.image.source="https://github.com/jstillwa/mailchute"
 LABEL org.opencontainers.image.description="Visual branching AI email classifier for Microsoft 365"
-LABEL org.opencontainers.image.licenses="MIT"
+LABEL org.opencontainers.image.licenses="Hippocratic-3.0"
 
 RUN apk add --no-cache ca-certificates tzdata \
  && addgroup -g 1000 -S mailchute \

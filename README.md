@@ -187,4 +187,4 @@ node --check web/static/js/pachinko-ui.js
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Hippocratic License 3.0. See [LICENSE](LICENSE).
