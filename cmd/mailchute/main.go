@@ -1,0 +1,160 @@
+// Command mailchute runs the Mailchute web console and background
+// Microsoft 365 workflow runner with split-ingress routing and graceful SIGTERM drain.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/jstillwa/mailchute/internal/config"
+	"github.com/jstillwa/mailchute/internal/db"
+	"github.com/jstillwa/mailchute/internal/mailrun"
+	"github.com/jstillwa/mailchute/internal/web"
+)
+
+type appWiring struct {
+	server   *web.Server
+	runner   *mailrun.Runner
+	subs     *mailrun.SubscriptionManager
+	webhooks *mailrun.WebhookHandler
+}
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if err := run(logger); err != nil {
+		logger.Error("mailchute: fatal exit", "error", err.Error())
+		os.Exit(1)
+	}
+}
+
+func run(logger *slog.Logger) error {
+	cfg, err := config.FromEnv()
+	if err != nil {
+		return err
+	}
+
+	rootCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	openCtx, openCancel := context.WithTimeout(rootCtx, 15*time.Second)
+	database, err := db.Open(openCtx, cfg.DBPath)
+	openCancel()
+	if err != nil {
+		return err
+	}
+	defer database.Close()
+
+	wired, err := wireApp(rootCtx, cfg, database, logger)
+	if err != nil {
+		return err
+	}
+
+	srv := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           wired.server.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	errCh := make(chan error, 2)
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		logger.Info("mailchute: starting http server", "addr", cfg.ListenAddr, "env", cfg.Env, "dev_mode", cfg.DevMode)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("http server: %w", err)
+			return
+		}
+		errCh <- nil
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errCh <- wired.runner.Run(rootCtx)
+	}()
+
+	if wired.subs != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runSubscriptionRenewer(rootCtx, wired.runner, wired.subs, logger)
+		}()
+	}
+
+	select {
+	case <-rootCtx.Done():
+		logger.Info("mailchute: shutdown signal received; draining")
+	case err := <-errCh:
+		if err != nil {
+			stop()
+			return err
+		}
+	}
+
+	stop()
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer shutdownCancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger.Warn("mailchute: http shutdown error", "error", err.Error())
+	}
+	if wired.webhooks != nil {
+		wired.webhooks.Wait()
+	}
+	wg.Wait()
+	return nil
+}
+
+func runSubscriptionRenewer(ctx context.Context, runner *mailrun.Runner, subs *mailrun.SubscriptionManager, logger *slog.Logger) {
+	const (
+		waitForLeaseInterval = 5 * time.Second
+		renewInterval        = 10 * time.Minute
+	)
+
+	reconciledStartup := false
+	for {
+		delay := waitForLeaseInterval
+		if leaseCtx, ok := runner.LeaseContext(); ok {
+			if !reconciledStartup {
+				rCtx, cancel := context.WithTimeout(leaseCtx, 30*time.Second)
+				if err := subs.ReconcileStartup(rCtx); err != nil {
+					logger.Warn("mailchute: startup subscription reconcile failed", "error", err.Error())
+				} else {
+					logger.Info("mailchute: startup subscription reconcile completed")
+					reconciledStartup = true
+					delay = renewInterval
+				}
+				cancel()
+			} else {
+				rCtx, cancel := context.WithTimeout(leaseCtx, 30*time.Second)
+				if err := subs.RenewExpiring(rCtx); err != nil {
+					logger.Warn("mailchute: subscription renewal failed", "error", err.Error())
+				}
+				cancel()
+				delay = renewInterval
+			}
+		} else {
+			reconciledStartup = false
+		}
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
