@@ -1,0 +1,4 @@
+title = "Mailchute gitleaks config"
+
+[extend]
+useDefault = true

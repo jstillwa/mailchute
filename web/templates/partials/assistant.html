@@ -1,0 +1,101 @@
+{{define "assistant"}}
+<details class="assistant-panel" id="assistant-panel"{{if .Open}} open{{end}}>
+  <summary class="assistant-summary" title="Open or close the plain-English Rule Assistant.">Ask Assistant to build a rule</summary>
+  <div class="assistant-body">
+    {{if .Error}}
+    <div class="banner banner--error" role="alert"><span>{{.Error}}</span></div>
+    {{end}}
+
+    {{if .Turns}}
+    <ol class="assistant-turns">
+      {{range .Turns}}
+      <li class="assistant-turn assistant-turn--{{.Role}}">
+        <span class="assistant-role">{{if eq .Role "user"}}You{{else}}Assistant{{end}}</span>
+        <p class="assistant-text" hx-ignore>{{.Content}}</p>
+      </li>
+      {{end}}
+    </ol>
+    {{else}}
+    <p class="hint">Describe who sends the email, what makes it special, and what should happen (for example: <em>“If anyone from the software team sends me an email, and it is important, keep it in the inbox”</em>).</p>
+    {{end}}
+
+    {{if .Questions}}
+    <div class="assistant-questions">
+      {{range .Questions}}
+      <div class="assistant-question">
+        <p class="assistant-q-prompt" hx-ignore>{{.Prompt}}</p>
+        {{if .QuickReplies}}
+        <div class="assistant-quick-replies">
+          {{range .QuickReplies}}
+          <form class="inline-form assistant-async-form" method="post" action="/assistant/message" hx-post="/assistant/message" hx-target="#assistant-panel" hx-swap="outerHTML">
+            <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+            <input type="hidden" name="draft_revision" value="{{$.DraftRevision}}">
+            <input type="hidden" name="prompt" value="{{.}}">
+            <button class="button-quiet button-sm" type="submit" data-assistant-prompt="{{.}}" title="Choose this answer and send it to the Assistant.">{{.}}</button>
+          </form>
+          {{end}}
+        </div>
+        {{end}}
+      </div>
+      {{end}}
+    </div>
+    {{end}}
+
+    {{if .HasProposal}}
+    <section class="assistant-proposal" aria-label="Proposed rule">
+      <h3 hx-ignore>Proposed rule: {{.ProposalSum}}</h3>
+      {{if .StaleRevision}}
+      <div class="banner banner--warn" role="status"><span>Your draft changed since this proposal was built. Click <strong>Start over</strong> or ask again.</span></div>
+      {{end}}
+      <ul class="assistant-node-list" hx-ignore>
+        {{range .ProposalNodes}}
+        <li><strong>{{.Title}}</strong> — {{.Summary}}</li>
+        {{end}}
+      </ul>
+      <form class="editor-form" method="post" action="/assistant/apply" hx-post="/assistant/apply" hx-target="#board-fragment" hx-swap="outerHTML">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
+        <fieldset class="choice-group">
+          <legend>Where should this rule go?</legend>
+          {{if eq .ProposalMode "insert_before"}}
+          <label class="check-row"><input type="radio" name="mode" value="insert_before" checked> Before {{if .ProposalTargetTitle}}{{ .ProposalTargetTitle }}{{else}}selected step{{end}}</label>
+          {{end}}
+          <label class="check-row"><input type="radio" name="mode" value="top"{{if eq .ProposalMode "top"}} checked{{end}}> At top of tree (before existing rules)</label>
+          {{if .OpenLanes}}
+          <label class="check-row"><input type="radio" name="mode" value="open_lane"{{if eq .ProposalMode "open_lane"}} checked{{end}}> On an open lane</label>
+          <div class="field">
+            <label for="ast-open-lane">Choose open lane</label>
+            <select id="ast-open-lane" name="target_lane">
+              {{range .OpenLanes}}
+              <option value="{{.Value}}">{{.Label}}</option>
+              {{end}}
+            </select>
+          </div>
+          {{end}}
+          <label class="check-row"><input type="radio" name="mode" value="replace"{{if eq .ProposalMode "replace"}} checked{{end}}> Replace Draft</label>
+        </fieldset>
+        <div class="form-actions">
+          <button class="button-primary button-sm" type="submit" title="Add the proposed rule cards to your draft tree (you can still undo or edit before publishing).">Apply to Draft</button>
+        </div>
+      </form>
+    </section>
+    {{end}}
+
+    <div class="assistant-compose">
+      <form class="assistant-form assistant-async-form" method="post" action="/assistant/message" hx-post="/assistant/message" hx-target="#assistant-panel" hx-swap="outerHTML">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
+        <div class="field assistant-input-field">
+          <label for="assistant-prompt">Message the Rule Assistant</label>
+          <input id="assistant-prompt" name="prompt" type="text" maxlength="500" placeholder="e.g., Keep urgent emails from Software Engineering in Inbox" title="Describe a sorting rule in plain English." required>
+        </div>
+        <button class="button-primary button-sm" type="submit" title="Send your description to the Rule Assistant.">Ask Assistant</button>
+      </form>
+      <form class="inline-form" method="post" action="/assistant/reset" hx-post="/assistant/reset" hx-target="#assistant-panel" hx-swap="outerHTML">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <button class="button-quiet button-sm" type="submit" title="Clear this Assistant conversation and start fresh.">Start over</button>
+      </form>
+    </div>
+  </div>
+</details>
+{{end}}

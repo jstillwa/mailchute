@@ -1,0 +1,123 @@
+{{define "title"}}Sorting Board · Mailchute{{end}}
+{{define "topbar_extra"}}{{end}}
+
+{{define "content"}}
+{{template "board_fragment" .}}
+{{end}}
+
+{{define "board_fragment"}}
+<div id="board-fragment">
+  {{if .BoardError}}
+  <div class="banner banner--error" role="alert"><span>{{.BoardError}}</span></div>
+  {{end}}
+  {{if .BoardWarn}}
+  <div class="banner banner--warn" role="status"><span>{{.BoardWarn}}</span></div>
+  {{end}}
+  {{if .BoardOK}}
+  <div class="banner banner--ok" role="status"><span>{{.BoardOK}}</span></div>
+  {{end}}
+
+  <section class="board-controls" aria-label="Workflow controls">
+    <form class="template-form" id="template-form" method="post" action="/templates/load" hx-post="/templates/load" hx-target="#board-fragment" hx-swap="outerHTML">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
+      <label for="template-select">Template</label>
+      <select id="template-select" name="template" title="Choose a starter sorting tree to load into your draft.">
+        <option value="">Choose starter…</option>
+        {{range .Templates}}
+        <option value="{{.ID}}"{{if eq $.SelectedTemplate .ID}} selected{{end}}>{{.Label}}</option>
+        {{end}}
+      </select>
+      <button class="button-quiet button-sm js-hide" type="submit" title="Load the selected starter tree into your draft.">Load template</button>
+    </form>
+
+    <form class="publish-form" id="publish-form" method="post" action="/workflow/publish" hx-post="/workflow/publish" hx-target="#board-fragment" hx-swap="outerHTML">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
+      <span class="draft-status{{if .HasUnpublishedChanges}} is-dirty{{end}}" id="draft-status">
+        {{if .HasUnpublishedChanges}}Draft rev {{.DraftRevision}} (unpublished){{else if .ActiveVersion}}Published v{{.ActiveVersion.VersionNum}}{{else}}Draft rev {{.DraftRevision}}{{end}}
+      </span>
+      <button class="button-primary button-sm" type="submit" id="publish-button" title="Makes your draft changes active for incoming emails. Edits stay in Draft and never touch Outlook until you publish.">Publish draft</button>
+    </form>
+
+    <form class="inline-form" method="post" action="/draft/undo" hx-post="/draft/undo" hx-target="#board-fragment" hx-swap="outerHTML">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
+      <button class="button-quiet button-sm" type="submit" id="undo-button" title="Reverts your most recent edit to the draft tree."{{if not .CanUndo}} disabled{{end}}>Undo</button>
+    </form>
+
+    {{if .PreviousVersion}}
+    <form class="inline-form" method="post" action="/workflow/revert" hx-post="/workflow/revert" hx-target="#board-fragment" hx-swap="outerHTML">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="version_id" value="{{.PreviousVersion.ID}}">
+      <button class="button-quiet button-sm" type="submit" title="Switch live sorting back to an earlier published version.">Revert to v{{.PreviousVersion.VersionNum}}</button>
+    </form>
+    {{end}}
+
+    <form class="sorting-form" method="post" action="/workflow/toggle" hx-post="/workflow/toggle" hx-target="#board-fragment" hx-swap="outerHTML">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="field" value="sorting_enabled">
+      <input type="hidden" name="value" value="{{if .User.SortingEnabled}}0{{else}}1{{end}}">
+      <button class="toggle" id="sorting-button" type="submit" aria-pressed="{{if .User.SortingEnabled}}true{{else}}false{{end}}" title="Turn automatic background sorting on or off for incoming Outlook emails.">
+        <span class="toggle-track" aria-hidden="true"></span>
+        <span id="sorting-label">Sorting: {{if .User.SortingEnabled}}On{{else}}Off{{end}}</span>
+      </button>
+    </form>
+
+    <form class="sorting-form" method="post" action="/workflow/toggle" hx-post="/workflow/toggle" hx-target="#board-fragment" hx-swap="outerHTML">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="field" value="dry_run_only">
+      <input type="hidden" name="value" value="{{if .User.DryRunOnly}}0{{else}}1{{end}}">
+      <button class="toggle" id="shadow-button" type="submit" aria-pressed="{{if .User.DryRunOnly}}true{{else}}false{{end}}" title="Practice mode tests your published tree on real incoming emails and logs results in Activity without moving or changing anything in Outlook. Turn off to sort real mail.">
+        <span class="toggle-track" aria-hidden="true"></span>
+        <span>Practice mode: {{if .User.DryRunOnly}}On{{else}}Live moves{{end}}</span>
+      </button>
+    </form>
+
+    <button class="button-quiet button-sm js-only" type="button" id="assistant-drawer-toggle" aria-expanded="{{if .Assistant.Open}}true{{else}}false{{end}}" aria-controls="assistant-drawer" title="Show or hide the plain-English Rule Assistant side panel.">{{if .Assistant.Open}}Hide Assistant{{else}}Ask Assistant{{end}}</button>
+    <a class="button-quiet button-sm js-hide" href="{{if .Assistant.Open}}/#board-heading{{else}}/?assistant=open#assistant-drawer{{end}}" title="Show or hide the plain-English Rule Assistant side panel.">{{if .Assistant.Open}}Hide Assistant{{else}}Ask Assistant{{end}}</a>
+  </section>
+
+  {{if .PublishWarnings}}
+  <section class="banner banner--warn" aria-label="Publish safety notices">
+    <div>
+      <strong>Safety notice on your sorting tree:</strong>
+      <ul>
+        {{range .PublishWarnings}}
+        <li>{{.Message}}</li>
+        {{end}}
+      </ul>
+    </div>
+  </section>
+  {{end}}
+
+  {{template "chute" .}}
+
+  <div class="board-workspace{{if .Assistant.Open}} is-assistant-open{{end}}" id="board-workspace">
+    <section class="board-section" aria-labelledby="board-heading">
+      <div class="board-head">
+        <h1 id="board-heading">Your sorting tree</h1>
+        <p class="hint">Click a card to edit it. <strong>+ Insert step</strong> splices a step between cards.</p>
+        <button class="button-quiet button-sm js-only board-zoom-toggle" type="button" id="board-zoom-toggle" aria-pressed="true" title="Automatically scale wide trees to fit without horizontal scrolling. Click to switch to 100% zoom.">Fit to width</button>
+        <div class="undo-banner" id="toast" role="status"{{if not .Toast}} hidden{{else}} data-auto-dismiss="true"{{end}}>
+          <span>{{.Toast}}</span>
+          <button type="button" class="button-link js-only" data-dismiss-toast title="Hide this status notice.">Dismiss</button>
+        </div>
+      </div>
+      <div class="board" id="board">
+        <div class="board-fit-stage" id="board-fit-stage">
+          {{template "tree" .}}
+        </div>
+      </div>
+    </section>
+
+    <aside class="assistant-drawer" id="assistant-drawer" aria-label="Rule Assistant">
+      {{template "assistant" .Assistant}}
+    </aside>
+  </div>
+
+  {{template "bins" .}}
+  {{template "inspector_dialog" .}}
+  {{template "tutorial_dialog" .}}
+</div>
+{{end}}

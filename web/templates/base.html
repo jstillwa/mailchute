@@ -1,0 +1,62 @@
+{{define "base"}}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="htmx-config" content='{"mode":"same-origin","implicitInheritance":false,"includeIndicatorCSS":false}'>
+  <title>{{block "title" .}}Mailchute{{end}}</title>
+  <link rel="stylesheet" href="/static/css/fonts.css">
+  <link rel="stylesheet" href="/static/css/base.css">
+  <link rel="stylesheet" href="/static/css/chute.css">
+  <link rel="stylesheet" href="/static/css/board.css">
+  <link rel="stylesheet" href="/static/css/editor.css">
+  <link rel="stylesheet" href="/static/css/assistant.css">
+  <script src="/static/js/htmx.min.js" defer></script>
+  <script src="/static/js/pachinko-ui.js" defer></script>
+</head>
+<body{{if .DisableHistory}} hx-history="false"{{end}}>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  {{if .ShowTopbar}}
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/" title="Go to your Mailchute board.">Mailchute <span class="brand-sub">{{.SectionLabel}}</span></a>
+      <nav class="topbar-nav" aria-label="Main navigation">
+        <a class="nav-link" href="/" title="Design and test your email sorting tree."{{if eq .ActiveNav "board"}} aria-current="page"{{end}}>Board</a>
+        <a class="nav-link" href="/activity" title="Review sorted emails, export a log, or undo moves."{{if eq .ActiveNav "activity"}} aria-current="page"{{end}}>Activity</a>
+        <a class="nav-link" href="/help" title="Read the plain-English guide and replay the welcome tour."{{if eq .ActiveNav "help"}} aria-current="page"{{end}}>Help</a>
+        {{if .User.IsAdmin}}
+        <a class="nav-link" href="/admin" title="View service metrics and emergency sorting controls."{{if eq .ActiveNav "admin"}} aria-current="page"{{end}}>Admin</a>
+        {{end}}
+      </nav>
+      {{block "topbar_extra" .}}{{end}}
+      <div class="topbar-controls">
+        <span class="user-chip">{{.User.Email}}</span>
+        <form class="inline-form" method="post" action="/auth/logout">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <button class="button-quiet button-sm" type="submit" title="Sign out of Mailchute on this browser.">Sign out</button>
+        </form>
+      </div>
+    </div>
+  </header>
+  {{end}}
+
+  <main id="main-content" class="page">
+    {{if .ErrorBanner}}
+    <div class="banner banner--error" role="alert">
+      <span>{{.ErrorBanner}}</span>
+    </div>
+    {{end}}
+    {{if .WarnBanner}}
+    <div class="banner banner--warn" role="status">
+      <span>{{.WarnBanner}}</span>
+    </div>
+    {{end}}
+    {{if .OKBanner}}
+    <div class="banner banner--ok" role="status">
+      <span>{{.OKBanner}}</span>
+    </div>
+    {{end}}
+    {{block "content" .}}{{end}}
+  </main>
+</body>
+</html>{{end}}

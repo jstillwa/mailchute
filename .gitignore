@@ -1,0 +1,27 @@
+# Binaries
+mailchute
+mailsorter
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Local SQLite databases & WAL files
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+
+# Secrets & environment
+.env
+.env.*
+.kamal/secrets
+*.pem
+*.pfx
+*.key
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

@@ -1,0 +1,761 @@
+package web
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/jstillwa/mailchute/internal/coach"
+	"github.com/jstillwa/mailchute/internal/db"
+	"github.com/jstillwa/mailchute/internal/engine"
+	"github.com/jstillwa/mailchute/internal/ir"
+	webassets "github.com/jstillwa/mailchute/web"
+)
+
+type templateSet struct {
+	pages map[string]*template.Template
+}
+
+func loadTemplates() (*templateSet, error) {
+	funcs := template.FuncMap{
+		"eq": func(a, b any) bool {
+			return fmt.Sprint(a) == fmt.Sprint(b)
+		},
+		"bucketErr": func(errs map[string]string, bucketID, field string) string {
+			if len(errs) == 0 {
+				return ""
+			}
+			return errs["buckets."+bucketID+"."+field]
+		},
+	}
+
+	pageNames := []string{
+		"login.html",
+		"board.html",
+		"activity.html",
+		"admin.html",
+		"help.html",
+	}
+
+	pages := make(map[string]*template.Template, len(pageNames))
+	for _, name := range pageNames {
+		t, err := template.New("base").Funcs(funcs).ParseFS(
+			webassets.FS,
+			"templates/base.html",
+			"templates/"+name,
+			"templates/partials/*.html",
+		)
+		if err != nil {
+			return nil, fmt.Errorf("web: parse template %s: %w", name, err)
+		}
+		pages[name] = t
+	}
+	return &templateSet{pages: pages}, nil
+}
+
+func (ts *templateSet) render(w http.ResponseWriter, status int, pageName string, data any) {
+	ts.renderBlock(w, status, pageName, "base", data)
+}
+
+func (ts *templateSet) renderBlock(w http.ResponseWriter, status int, pageName, blockName string, data any) {
+	tmpl, ok := ts.pages[pageName]
+	if !ok {
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	var buf bytes.Buffer
+	if err := tmpl.ExecuteTemplate(&buf, blockName, data); err != nil {
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = buf.WriteTo(w)
+}
+
+type pageChrome struct {
+	ShowTopbar     bool
+	SectionLabel   string
+	ActiveNav      string
+	DisableHistory bool
+	User           db.User
+	CSRFToken      string
+	ErrorBanner    string
+	WarnBanner     string
+	OKBanner       string
+}
+
+type loginVM struct {
+	pageChrome
+	OrgName         string
+	OIDCEnabled     bool
+	DevLoginEnabled bool
+}
+
+type boardVM struct {
+	pageChrome
+	BoardError            string
+	BoardWarn             string
+	BoardOK               string
+	ChuteError            string
+	ChuteOpen             bool
+	Templates             []ir.TemplateInfo
+	SelectedTemplate      string
+	DraftRevision         int64
+	HasUnpublishedChanges bool
+	ActiveVersion         *db.WorkflowVersion
+	PreviousVersion       *db.WorkflowVersion
+	CanUndo               bool
+	PublishWarnings       []ir.Warning
+	Toast                 string
+	Assistant             assistantPanelVM
+	Root                  *treeNodeVM
+	Bins                  []binVM
+	Deck                  []deckItemVM
+	DeckSummary           string
+	SelectedEmailID       string
+	LastDrop              *dropTraceVM
+	ShownSteps            int
+	NextStep              int
+	AutoAnimate           bool
+	Inspector             *inspectorVM
+	ShowTutorial          bool
+}
+
+type binVM struct {
+	Name  string
+	Count int
+}
+
+type deckItemVM struct {
+	Email     coach.SampleEmail
+	Selected  bool
+	LandedBin string
+}
+
+type dropTraceVM struct {
+	Email        coach.SampleEmail
+	VisibleSteps []engine.TraceStep
+	Folder       string
+	Summary      string
+}
+
+type inspectorVM struct {
+	Email        coach.SampleEmail
+	SubjectSpans []engine.TextSpan
+	BodySpans    []engine.TextSpan
+	Steps        []engine.TraceStep
+	Summary      string
+}
+
+type ruleFieldOption struct {
+	Value ir.RuleField
+	Label string
+}
+
+type coachDiffRow struct {
+	Label  string
+	Before string
+	After  string
+}
+
+type coachDiffVM struct {
+	Digest  string
+	Notes   []string
+	Changes []coachDiffRow
+}
+
+type treeNodeVM struct {
+	Node             *ir.Node
+	CSRFToken        string
+	DraftRevision    int64
+	Family           string
+	KindLabel        string
+	Summary          string
+	IsOpen           bool
+	IsRule           bool
+	IsDecider        bool
+	IsChoice         bool
+	IsYesNo          bool
+	IsScale          bool
+	IsAction         bool
+	IsTerminalAction bool
+	StopBin          string
+	StopClass        string
+	BinPathsAttr     string
+	RuleFields       []ruleFieldOption
+	FromChips        []fromChipVM
+	GALUsers         []db.GALUser
+	GALGroupOptions  []galGroupOption
+	LevelsText       string
+	FieldErrors      map[string]string
+	CoachDiff        *coachDiffVM
+	Branches         []branchVM
+}
+
+type fromChipVM struct {
+	Email       string
+	DisplayName string
+}
+
+type galGroupOption struct {
+	Value string
+	Label string
+}
+
+type openLaneOption struct {
+	Value string // "<nodeID>:<branchID>"
+	Label string
+}
+
+type assistantNodeSummaryVM struct {
+	ID      ir.NodeID
+	Title   string
+	Summary string
+}
+
+type assistantPanelVM struct {
+	CSRFToken           string
+	DraftRevision       int64
+	Open                bool
+	Error               string
+	Turns               []coach.AssistantTurn
+	Questions           []coach.AssistantQuestion
+	HasProposal         bool
+	ProposalMode        string
+	ProposalTargetTitle string
+	ProposalSum         string
+	ProposalNodes       []assistantNodeSummaryVM
+	OpenLanes           []openLaneOption
+	StaleRevision       bool
+}
+
+type branchVM struct {
+	ID           string
+	Label        string
+	LabelClass   string
+	BinPathsAttr string
+	Child        *treeNodeVM
+}
+
+type activityVM struct {
+	pageChrome
+	Query             activityQueryVM
+	TSVExportURL      string
+	Decisions         []activityRowVM
+	HasRestorableLive bool
+	TotalCount        int64
+	StartRow          int
+	EndRow            int
+	Page              int
+	TotalPages        int
+	HasPrev           bool
+	HasNext           bool
+	PrevURL           string
+	NextURL           string
+}
+
+type activityQueryVM struct {
+	Sort           string
+	Search         string
+	LiveOnly       bool
+	UnrestoredOnly bool
+	Limit          int
+}
+
+type activityRowVM struct {
+	ID                int64
+	DecidedLabel      string
+	Sender            string
+	Subject           string
+	DestinationFolder string
+	DryRun            bool
+	Restored          bool
+}
+
+type adminVM struct {
+	pageChrome
+	HealthSummary string
+	Metrics       []db.UserMetrics
+}
+
+var ruleFieldLabels = map[ir.RuleField]string{
+	ir.FieldFrom:            "From (sender address)",
+	ir.FieldFromGroup:       "From team / group (GAL)",
+	ir.FieldDomain:          "Sender domain",
+	ir.FieldToCc:            "To / Cc contains",
+	ir.FieldSubjectContains: "Subject contains",
+	ir.FieldSubjectStarts:   "Subject starts with",
+	ir.FieldSubjectRegex:    "Subject matches pattern (regex)",
+	ir.FieldIsRSVP:          "Calendar reply (Accepted / Declined / Tentative)",
+	ir.FieldHasAttachment:   "Has an attachment",
+	ir.FieldHasUnsubscribe:  "Has an unsubscribe link",
+	ir.FieldAgeDays:         "Older than (days)",
+	ir.FieldPreviewContains: "Subject or preview contains",
+	ir.FieldKnownThread:     "Known conversation thread",
+}
+
+func allRuleFieldOptions() []ruleFieldOption {
+	out := make([]ruleFieldOption, 0, len(ir.RuleFields))
+	for _, f := range ir.RuleFields {
+		lbl := ruleFieldLabels[f]
+		if lbl == "" {
+			lbl = string(f)
+		}
+		out = append(out, ruleFieldOption{Value: f, Label: lbl})
+	}
+	return out
+}
+
+func buildTreeVM(
+	wf *ir.Workflow,
+	editNodeID ir.NodeID,
+	fieldErrors map[string]string,
+	pending *pendingCoachState,
+	gal db.GALSummary,
+	draftRev int64,
+	csrfToken string,
+) *treeNodeVM {
+	if wf == nil || wf.RootID == "" || wf.Nodes[wf.RootID] == nil {
+		return nil
+	}
+
+	userByEmail := make(map[string]db.GALUser, len(gal.Users))
+	for _, u := range gal.Users {
+		userByEmail[strings.ToLower(strings.TrimSpace(u.Email))] = u
+	}
+	groupOptions := buildGALGroupOptions(gal)
+
+	// Precompute which bins are reachable through each node & branch for path highlighting.
+	nodeBins := make(map[ir.NodeID]map[string]bool)
+	branchBins := make(map[string]map[string]bool)
+
+	for _, bin := range ir.CollectBins(wf) {
+		for _, path := range ir.PathsIntoBin(wf, bin) {
+			for _, st := range path {
+				if nodeBins[st.NodeID] == nil {
+					nodeBins[st.NodeID] = make(map[string]bool)
+				}
+				nodeBins[st.NodeID][bin] = true
+				if st.BranchID != "" {
+					key := string(st.NodeID) + ":" + st.BranchID
+					if branchBins[key] == nil {
+						branchBins[key] = make(map[string]bool)
+					}
+					branchBins[key][bin] = true
+				}
+			}
+		}
+	}
+
+	opts := allRuleFieldOptions()
+
+	var build func(id ir.NodeID, depth int) *treeNodeVM
+	build = func(id ir.NodeID, depth int) *treeNodeVM {
+		if id == "" || depth > ir.MaxNodes {
+			return nil
+		}
+		n := wf.Nodes[id]
+		if n == nil {
+			return nil
+		}
+
+		vm := &treeNodeVM{
+			Node:            n,
+			CSRFToken:       csrfToken,
+			DraftRevision:   draftRev,
+			IsOpen:          editNodeID != "" && n.ID == editNodeID,
+			Summary:         summarizeNode(n, gal),
+			BinPathsAttr:    joinBinSet(nodeBins[n.ID]),
+			RuleFields:      opts,
+			GALUsers:        gal.Users,
+			GALGroupOptions: groupOptions,
+		}
+		if n.Type == ir.TypeRule && n.Rule != nil && n.Rule.Field == ir.FieldFrom {
+			for _, term := range ir.SplitTerms(n.Rule.Value) {
+				chip := fromChipVM{Email: term}
+				if u, ok := userByEmail[strings.ToLower(term)]; ok {
+					chip.DisplayName = u.DisplayName
+				}
+				vm.FromChips = append(vm.FromChips, chip)
+			}
+		}
+		if vm.IsOpen && len(fieldErrors) > 0 {
+			vm.FieldErrors = fieldErrors
+		}
+
+		switch n.Type {
+		case ir.TypeRule:
+			vm.Family = "rule"
+			vm.KindLabel = "Rule Check"
+			vm.IsRule = true
+		case ir.TypeDecider:
+			vm.Family = "ai"
+			vm.IsDecider = true
+			if n.Decider != nil {
+				switch n.Decider.Mode {
+				case ir.ModeChoice:
+					vm.KindLabel = "AI Pick One"
+					vm.IsChoice = true
+				case ir.ModeYesNo:
+					vm.KindLabel = "AI Yes / No"
+					vm.IsYesNo = true
+				case ir.ModeScale:
+					vm.KindLabel = "AI Urgency Scale"
+					vm.IsScale = true
+					vm.LevelsText = strings.Join(n.Decider.Levels, "\n")
+				}
+			}
+			if pending != nil && pending.NodeID == n.ID && pending.SourceRevision == draftRev {
+				vm.CoachDiff = buildCoachDiffVM(pending.Proposal, pending.Digest)
+			}
+		case ir.TypeAction:
+			vm.Family = "action"
+			vm.KindLabel = "Action"
+			vm.IsAction = true
+			if n.Action != nil && !n.Action.ContinueNext {
+				vm.IsTerminalAction = true
+				vm.StopBin = n.Action.Bin()
+				if vm.StopBin == "" {
+					vm.StopBin = ir.BinInbox
+				}
+				switch n.Action.Placement {
+				case ir.PlacementDelete:
+					vm.StopClass = "stop-cap--delete"
+				case ir.PlacementArchive:
+					vm.StopClass = "stop-cap--archive"
+				}
+			}
+		}
+
+		for _, br := range n.Branches() {
+			bvm := branchVM{
+				ID:           br.ID,
+				Label:        br.Label,
+				LabelClass:   branchLabelClass(n, br.ID),
+				BinPathsAttr: joinBinSet(branchBins[string(n.ID)+":"+br.ID]),
+			}
+			if br.Next != "" {
+				bvm.Child = build(br.Next, depth+1)
+			}
+			vm.Branches = append(vm.Branches, bvm)
+		}
+		return vm
+	}
+
+	return build(wf.RootID, 0)
+}
+
+func joinBinSet(set map[string]bool) string {
+	if len(set) == 0 {
+		return ""
+	}
+	items := make([]string, 0, len(set))
+	for k := range set {
+		items = append(items, k)
+	}
+	sort.Strings(items)
+	return strings.Join(items, "\x1f")
+}
+
+func branchLabelClass(n *ir.Node, branchID string) string {
+	switch branchID {
+	case ir.BranchYes:
+		return "lane-label--yes"
+	case ir.BranchNo:
+		return "lane-label--no"
+	case ir.BranchOther:
+		return "lane-label--other"
+	case ir.BranchHigh:
+		return "lane-label--high"
+	case ir.BranchLow:
+		return "lane-label--low"
+	default:
+		if n != nil && n.Type == ir.TypeDecider {
+			return "lane-label--bucket"
+		}
+		return "lane-label--no"
+	}
+}
+
+func summarizeNode(n *ir.Node, gal db.GALSummary) string {
+	switch {
+	case n.Type == ir.TypeRule && n.Rule != nil:
+		if n.Rule.Field == ir.FieldFromGroup {
+			return summarizeFromGroup(n.Rule.Value, gal)
+		}
+		lbl := ruleFieldLabels[n.Rule.Field]
+		if lbl == "" {
+			lbl = string(n.Rule.Field)
+		}
+		if n.Rule.Field.TakesValue() {
+			return lbl + ": " + n.Rule.Value
+		}
+		return lbl
+	case n.Type == ir.TypeDecider && n.Decider != nil:
+		switch n.Decider.Mode {
+		case ir.ModeChoice:
+			names := make([]string, 0, len(n.Decider.Buckets)+1)
+			for _, b := range n.Decider.Buckets {
+				names = append(names, b.Name)
+			}
+			names = append(names, "Other / Unsure")
+			return strings.Join(names, " · ")
+		case ir.ModeYesNo, ir.ModeScale:
+			return n.Decider.Question
+		}
+	case n.Type == ir.TypeAction && n.Action != nil:
+		a := n.Action
+		var parts []string
+		switch a.Placement {
+		case ir.PlacementKeepInbox:
+			parts = append(parts, "Keep in Inbox")
+		case ir.PlacementArchive:
+			parts = append(parts, "Archive")
+		case ir.PlacementDelete:
+			parts = append(parts, "Delete (Deleted Items)")
+		case ir.PlacementMoveFolder:
+			parts = append(parts, "Move to "+a.Folder)
+		case ir.PlacementNone:
+			parts = append(parts, "Modify only")
+		}
+		if a.Category != "" {
+			parts = append(parts, "Tag "+a.Category)
+		}
+		if a.Flag {
+			parts = append(parts, "Flag")
+		}
+		if a.MarkRead {
+			parts = append(parts, "Mark read")
+		}
+		if a.TrackThread {
+			parts = append(parts, "Replies follow here")
+		}
+		if a.ContinueNext {
+			parts = append(parts, "Continue")
+		} else {
+			parts = append(parts, "Stop")
+		}
+		return strings.Join(parts, " · ")
+	}
+	return ""
+}
+
+func summarizeFromGroup(val string, gal db.GALSummary) string {
+	trimmed := strings.TrimSpace(val)
+	low := strings.ToLower(trimmed)
+	switch {
+	case strings.HasPrefix(low, "dept:"):
+		deptName := strings.TrimSpace(trimmed[len("dept:"):])
+		for _, d := range gal.Departments {
+			if strings.EqualFold(d.Name, deptName) {
+				return fmt.Sprintf("From group: %s (%d people)", d.Name, d.MemberCount)
+			}
+		}
+		return "From group: " + deptName
+	case strings.HasPrefix(low, "group:"):
+		gid := strings.TrimSpace(trimmed[len("group:"):])
+		for _, g := range gal.Groups {
+			if strings.EqualFold(g.EntraID, gid) {
+				return fmt.Sprintf("From group: %s (%d people)", g.DisplayName, g.MemberCount)
+			}
+		}
+		return "From group: " + gid
+	default:
+		return "From group: " + trimmed
+	}
+}
+
+func buildGALGroupOptions(gal db.GALSummary) []galGroupOption {
+	out := make([]galGroupOption, 0, len(gal.Departments)+len(gal.Groups))
+	for _, d := range gal.Departments {
+		out = append(out, galGroupOption{
+			Value: "dept:" + d.Name,
+			Label: fmt.Sprintf("%s — %d people (Department)", d.Name, d.MemberCount),
+		})
+	}
+	for _, g := range gal.Groups {
+		out = append(out, galGroupOption{
+			Value: "group:" + g.EntraID,
+			Label: fmt.Sprintf("%s — %d members (Group)", g.DisplayName, g.MemberCount),
+		})
+	}
+	return out
+}
+
+func buildAssistantVM(dr db.Draft, wf *ir.Workflow, csrfTok string, forceOpen bool, errMsg string) assistantPanelVM {
+	st := decodeAssistantState(dr.AssistantStateJSON)
+	vm := assistantPanelVM{
+		CSRFToken:     csrfTok,
+		DraftRevision: dr.Revision,
+		Open:          forceOpen || len(st.Turns) > 0 || st.LastProposal != nil || len(st.LastQuestions) > 0 || errMsg != "",
+		Error:         errMsg,
+		Turns:         st.Turns,
+		Questions:     st.LastQuestions,
+		StaleRevision: st.SourceRevision != 0 && st.SourceRevision != dr.Revision,
+	}
+
+	if wf != nil {
+		for _, n := range wf.Nodes {
+			if n == nil {
+				continue
+			}
+			for _, br := range n.Branches() {
+				if br.Next == "" {
+					vm.OpenLanes = append(vm.OpenLanes, openLaneOption{
+						Value: string(n.ID) + ":" + br.ID,
+						Label: n.Title + " → " + br.Label,
+					})
+				}
+			}
+		}
+		sort.Slice(vm.OpenLanes, func(i, j int) bool {
+			return vm.OpenLanes[i].Label < vm.OpenLanes[j].Label
+		})
+	}
+
+	if st.LastProposal != nil {
+		vm.HasProposal = true
+		vm.ProposalMode = st.LastProposal.Mode
+		if vm.ProposalMode == "" {
+			vm.ProposalMode = "top"
+		}
+		if vm.ProposalMode == "insert_before" && wf != nil && wf.Nodes[st.LastProposal.TargetNodeID] != nil {
+			vm.ProposalTargetTitle = wf.Nodes[st.LastProposal.TargetNodeID].Title
+		}
+		vm.ProposalSum = st.LastProposal.Summary
+		ids := make([]string, 0, len(st.LastProposal.Nodes))
+		for id := range st.LastProposal.Nodes {
+			ids = append(ids, string(id))
+		}
+		sort.Strings(ids)
+		for _, idStr := range ids {
+			n := st.LastProposal.Nodes[ir.NodeID(idStr)]
+			if n == nil {
+				continue
+			}
+			vm.ProposalNodes = append(vm.ProposalNodes, assistantNodeSummaryVM{
+				ID:      n.ID,
+				Title:   n.Title,
+				Summary: summarizeNode(n, db.GALSummary{}),
+			})
+		}
+	}
+	return vm
+}
+
+func buildCoachDiffVM(p coach.Proposal, digest string) *coachDiffVM {
+	if p.Before == nil || p.After == nil || p.Before.Decider == nil || p.After.Decider == nil {
+		return nil
+	}
+	vm := &coachDiffVM{Digest: digest, Notes: p.Notes}
+	b := p.Before.Decider
+	a := p.After.Decider
+
+	addDiff := func(label, before, after string) {
+		if strings.TrimSpace(before) != strings.TrimSpace(after) {
+			vm.Changes = append(vm.Changes, coachDiffRow{
+				Label:  label,
+				Before: before,
+				After:  after,
+			})
+		}
+	}
+
+	switch a.Mode {
+	case ir.ModeChoice:
+		afterByID := make(map[string]ir.Bucket, len(a.Buckets))
+		for _, bk := range a.Buckets {
+			afterByID[bk.ID] = bk
+		}
+		for _, bk := range b.Buckets {
+			ab, ok := afterByID[bk.ID]
+			if !ok {
+				continue
+			}
+			addDiff(bk.Name+" · What belongs here", bk.Description, ab.Description)
+			addDiff(bk.Name+" · Example", bk.Example, ab.Example)
+			addDiff(bk.Name+" · Doesn't belong here", bk.NotHere, ab.NotHere)
+		}
+	case ir.ModeYesNo:
+		addDiff("Question", b.Question, a.Question)
+		addDiff("What counts as Yes", b.YesCriteria, a.YesCriteria)
+		addDiff("What counts as No", b.NoCriteria, a.NoCriteria)
+	case ir.ModeScale:
+		addDiff("Question", b.Question, a.Question)
+		addDiff("Levels", strings.Join(b.Levels, " | "), strings.Join(a.Levels, " | "))
+	}
+	return vm
+}
+
+func buildInspectorVM(em coach.SampleEmail, steps []engine.TraceStep, summary string) *inspectorVM {
+	var terms []string
+	for _, st := range steps {
+		terms = append(terms, st.MatchedTerms...)
+	}
+	return &inspectorVM{
+		Email:        em,
+		SubjectSpans: engine.BuildMarkedText(em.Subject, terms),
+		BodySpans:    engine.BuildMarkedText(em.Body, terms),
+		Steps:        steps,
+		Summary:      summary,
+	}
+}
+
+type storedDeckState struct {
+	Emails   []coach.SampleEmail `json:"emails"`
+	Landings map[string]string   `json:"landings,omitempty"`
+	LastDrop *storedDropTrace    `json:"last_drop,omitempty"`
+}
+
+type storedDropTrace struct {
+	Email   coach.SampleEmail  `json:"email"`
+	Steps   []engine.TraceStep `json:"steps"`
+	Folder  string             `json:"folder"`
+	Summary string             `json:"summary"`
+}
+
+type pendingCoachState struct {
+	NodeID         ir.NodeID      `json:"node_id"`
+	SourceRevision int64          `json:"source_revision"`
+	Proposal       coach.Proposal `json:"proposal"`
+	Digest         string         `json:"-"`
+}
+
+func decodeDeckState(raw []byte) storedDeckState {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return storedDeckState{Landings: map[string]string{}}
+	}
+	if trimmed[0] == '[' {
+		var emails []coach.SampleEmail
+		if json.Unmarshal(trimmed, &emails) == nil {
+			return storedDeckState{Emails: emails, Landings: map[string]string{}}
+		}
+	}
+	var st storedDeckState
+	if json.Unmarshal(trimmed, &st) == nil {
+		if st.Landings == nil {
+			st.Landings = map[string]string{}
+		}
+		return st
+	}
+	return storedDeckState{Landings: map[string]string{}}
+}
+
+func parseIntQuery(r *http.Request, name string, def int) int {
+	val := strings.TrimSpace(r.URL.Query().Get(name))
+	if val == "" {
+		return def
+	}
+	n, err := strconv.Atoi(val)
+	if err != nil {
+		return def
+	}
+	return n
+}

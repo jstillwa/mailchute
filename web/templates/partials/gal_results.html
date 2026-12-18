@@ -1,0 +1,21 @@
+{{define "gal_results"}}
+<div class="gal-results-list" role="listbox" aria-label="Directory matches">
+  {{if .HasAnyItems}}
+    {{range .Items}}
+      {{if .IsPerson}}
+      <button type="button" class="gal-option" data-gal-email="{{.Email}}" data-gal-name="{{.Label}}" data-gal-node="{{.NodeID}}">
+        <strong>{{.Label}}</strong>
+        <span class="gal-detail">{{.Detail}}</span>
+      </button>
+      {{else}}
+      <button type="button" class="gal-option" data-gal-ref="{{.Ref}}" data-gal-name="{{.Label}}" data-gal-node="{{.NodeID}}">
+        <strong>{{.Label}}</strong>
+        <span class="gal-detail">{{.Detail}}</span>
+      </button>
+      {{end}}
+    {{end}}
+  {{else if .Query}}
+    <p class="gal-empty">No directory matches for “{{.Query}}” — click <strong>Add sender</strong> to add it as an external address.</p>
+  {{end}}
+</div>
+{{end}}

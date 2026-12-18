@@ -1,0 +1,59 @@
+# Example Kamal 2 deployment configuration for Mailchute.
+# Copy to config/deploy.yml and adjust hosts, registry, and server IPs.
+
+service: mailchute
+image: ghcr.io/jstillwa/mailchute:latest
+
+servers:
+  web:
+    - 192.0.2.10
+
+proxy:
+  ssl: true
+  hosts:
+    - mailchute.example.com
+    - mailchute-hooks.example.com
+  healthcheck:
+    path: /health
+    interval: 10
+    timeout: 5
+
+registry:
+  server: ghcr.io
+  username: jstillwa
+  password:
+    - KAMAL_REGISTRY_PASSWORD
+
+builder:
+  arch: amd64
+  dockerfile: deploy/Dockerfile
+
+env:
+  clear:
+    ENV: production
+    LISTEN_ADDR: ":8080"
+    BASE_URL: https://mailchute.example.com
+    HOOKS_BASE_URL: https://mailchute-hooks.example.com
+    DB_PATH: /data/mailchute.db
+    ORG_NAME: Example Corp
+    OKTA_ISSUER: https://idp.example.com/oauth2/default
+    OKTA_ADMIN_GROUP: Mailchute Admins
+    GRAPH_CERT_PATH: /secrets/graph.pem
+    DECIDER_PROVIDER: typesafe_jev
+    DECIDER_MODEL: jev-1.14.0
+    LLM_BASE_URL: https://llm.example.com
+    COACH_MODEL: anthropic/claude-sonnet-5-5
+  secret:
+    - SESSION_SECRET
+    - OKTA_CLIENT_ID
+    - OKTA_CLIENT_SECRET
+    - GRAPH_TENANT_ID
+    - GRAPH_CLIENT_ID
+    - ENTRA_RBAC_GROUP_ID
+    - RBAC_CANARY_UPNS
+    - TYPESAFE_API_KEY
+    - LLM_API_KEY
+
+volumes:
+  - /srv/apps/mailchute/data:/data
+  - /srv/apps/mailchute/secrets:/secrets:ro

@@ -1,0 +1,50 @@
+{
+  "answers": {
+    "folder": {
+      "confidence": 0.9798236301767835,
+      "choice": "Invoices",
+      "probabilities": {
+        "Other": 0.006074407915661843,
+        "Invoices": 0.9798236301767835,
+        "People": 0.00826623005096567,
+        "Newsletters": 0.0058357318565889285
+      },
+      "type": "choice"
+    },
+    "urgency": {
+      "confidence": 0.7534426410685464,
+      "score": 1.3427769382819672,
+      "probabilities": {
+        "2": 0.34388355882822674,
+        "4": 0.0012208722651684367,
+        "3": 0.010442181252000911,
+        "0": 0.025653599845766702,
+        "1": 0.6187997878088373
+      },
+      "legend": {
+        "3": "High, act today",
+        "1": "Low urgency, act within weeks",
+        "2": "Moderate, act within days",
+        "4": "Critical, act immediately",
+        "0": "No action needed"
+      },
+      "type": "score"
+    },
+    "is_automated": {
+      "confidence": 0.8299552205922555,
+      "noul": 0.8299552205922555,
+      "type": "noul"
+    }
+  },
+  "usage": {
+    "total_tokens": 379,
+    "total_input_tokens": 379,
+    "input_tokens_by_modality": [
+      {
+        "modality": "text",
+        "tokens": 379
+      }
+    ],
+    "total_output_tokens": 0
+  }
+}

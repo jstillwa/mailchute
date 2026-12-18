@@ -1,0 +1,42 @@
+{{define "tutorial_dialog"}}
+{{if .ShowTutorial}}
+<dialog class="inspector tutorial-dialog" id="welcome-tutorial" open data-open="true" aria-labelledby="tutorial-title">
+  <div class="inspector-inner">
+    <div class="inspector-head">
+      <div class="inspector-heading">
+        <p class="inspector-kicker">Welcome to Mailchute</p>
+        <h2 id="tutorial-title">4-step quick tour</h2>
+      </div>
+      <a class="button-quiet button-sm" href="/help" title="Open the full plain-English Help guide.">Read full Help guide</a>
+    </div>
+
+    <ol class="tutorial-steps">
+      <li>
+        <strong>1. Every email starts at the top and follows your branches.</strong>
+        <p class="hint">Rules at the top run first. Put VIPs, teams, and urgent protections high up so they stay safely in your Inbox.</p>
+      </li>
+      <li>
+        <strong>2. Use “Ask Assistant” or click any card to edit in place.</strong>
+        <p class="hint">Describe a rule in plain English, or click any card on the board to change senders, AI descriptions, or folders.</p>
+      </li>
+      <li>
+        <strong>3. Click “Drop 1 email” or turn on Practice Mode to test safely.</strong>
+        <p class="hint">Draft edits and Practice Mode never move real Outlook emails until you publish and switch to Live moves.</p>
+      </li>
+      <li>
+        <strong>4. Undo any draft edit or restore moved emails anytime in Activity.</strong>
+        <p class="hint">Your <strong>Undo</strong> button reverts draft changes, and <strong>Activity</strong> lets you restore live moves in one click.</p>
+      </li>
+    </ol>
+
+    <div class="inspector-actions">
+      <form method="post" action="/tutorial/dismiss" hx-post="/tutorial/dismiss" hx-target="#board-fragment" hx-swap="outerHTML">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <button class="button-primary" type="submit" title="Close this tour and start building your sorting tree.">Got it, start building</button>
+      </form>
+      <a class="button-quiet" href="/help" title="Read the complete plain-English guide.">Read full Help guide</a>
+    </div>
+  </div>
+</dialog>
+{{end}}
+{{end}}

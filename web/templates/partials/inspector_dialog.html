@@ -1,0 +1,43 @@
+{{define "inspector_dialog"}}
+<dialog class="inspector" id="inspector" hx-ignore aria-labelledby="inspector-title"{{if .Inspector}} open data-open="true" data-populated="true" data-inspect-id="{{.Inspector.Email.ID}}"{{end}}>
+  {{if .Inspector}}
+  <div class="inspector-inner">
+    <div class="inspector-head">
+      <div class="inspector-heading">
+        <p class="inspector-kicker">Full email</p>
+        <h2 id="inspector-title">{{.Inspector.Email.Subject}}</h2>
+      </div>
+      <div class="form-actions">
+        <button class="button-quiet button-sm js-only" type="button" id="inspector-close" title="Close the email reader.">Close</button>
+        <a class="button-quiet button-sm js-hide" href="/" title="Close the email reader.">Close</a>
+      </div>
+    </div>
+    <dl class="inspector-fields">
+      <div class="inspector-field">
+        <dt>From</dt>
+        <dd>{{.Inspector.Email.FromName}} &lt;{{.Inspector.Email.FromEmail}}&gt;</dd>
+      </div>
+      <div class="inspector-field">
+        <dt>Subject</dt>
+        <dd>{{range .Inspector.SubjectSpans}}{{if .Marked}}<mark class="hit">{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</dd>
+      </div>
+      <div class="inspector-field">
+        <dt>Body</dt>
+        <dd class="inspector-body">{{range .Inspector.BodySpans}}{{if .Marked}}<mark class="hit">{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</dd>
+      </div>
+    </dl>
+    <section class="inspector-why" aria-labelledby="inspector-why-heading">
+      <h3 id="inspector-why-heading">What triggered what</h3>
+      <ol class="inspector-steps">
+        {{range .Inspector.Steps}}
+        <li>
+          <strong>{{.Title}}</strong> → <span class="trace-branch">{{.BranchLabel}}</span> ({{.SureWord}}): {{.Reason}}
+        </li>
+        {{end}}
+      </ol>
+      <p class="inspector-result">{{.Inspector.Summary}}</p>
+    </section>
+  </div>
+  {{end}}
+</dialog>
+{{end}}

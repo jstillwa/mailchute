@@ -1,0 +1,125 @@
+{{define "title"}}Activity Log · Mailchute{{end}}
+{{define "topbar_extra"}}{{end}}
+{{define "content"}}
+<section class="panel-card" aria-labelledby="activity-heading">
+  <div class="panel-head">
+    <div>
+      <h1 id="activity-heading">Activity Log</h1>
+      <p class="hint">Last 14 days of decisions across live sorting and practice mode. Undo restores only what the sorter changed.</p>
+    </div>
+    <div class="form-actions">
+      <a class="button-quiet button-sm" href="{{.TSVExportURL}}" title="Download this filtered activity table as a spreadsheet file.">Export TSV</a>
+    </div>
+  </div>
+
+  <form class="filter-bar" method="get" action="/activity">
+    <div class="field">
+      <label for="activity-search">Search</label>
+      <input id="activity-search" name="q" type="search" value="{{.Query.Search}}" placeholder="Sender, subject, or folder…" title="Filter decisions by sender, subject, or folder name.">
+    </div>
+    <div class="field">
+      <label for="activity-sort">Sort by</label>
+      <select id="activity-sort" name="sort" title="Choose how activity rows are ordered.">
+        <option value="decided_at"{{if eq .Query.Sort "decided_at"}} selected{{end}}>Newest decided</option>
+        <option value="received_at"{{if eq .Query.Sort "received_at"}} selected{{end}}>Received date</option>
+        <option value="sender"{{if eq .Query.Sort "sender"}} selected{{end}}>Sender</option>
+        <option value="subject"{{if eq .Query.Sort "subject"}} selected{{end}}>Subject</option>
+        <option value="destination_folder"{{if eq .Query.Sort "destination_folder"}} selected{{end}}>Destination folder</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="activity-limit">Per page</label>
+      <select id="activity-limit" name="limit" title="Choose how many activity rows to show per page.">
+        <option value="25"{{if eq .Query.Limit 25}} selected{{end}}>25</option>
+        <option value="50"{{if eq .Query.Limit 50}} selected{{end}}>50</option>
+        <option value="100"{{if eq .Query.Limit 100}} selected{{end}}>100</option>
+      </select>
+    </div>
+    <label class="check-row" title="Show only real Outlook moves and hide practice mode entries."><input type="checkbox" name="live" value="1"{{if .Query.LiveOnly}} checked{{end}}> Live moves only</label>
+    <label class="check-row" title="Hide entries that have already been restored."><input type="checkbox" name="unrestored" value="1"{{if .Query.UnrestoredOnly}} checked{{end}}> Un-restored only</label>
+    <button class="button-primary button-sm" type="submit" title="Refresh the activity table using these filters.">Apply filter</button>
+  </form>
+
+  {{if .Decisions}}
+  <form id="restore-form" method="post" action="/activity/restore" class="form-actions">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <button class="button-danger button-sm" type="submit" title="Move the checked emails back to where they came from and pause sorting so you can fix the rule."{{if not .HasRestorableLive}} disabled{{end}}>Undo selected moves &amp; pause sorting</button>
+    {{if not .HasRestorableLive}}
+    <span class="hint">Only live moves can be undone — practice rows never changed your Outlook mailbox.</span>
+    {{end}}
+  </form>
+  <div class="data-table-wrap" hx-ignore>
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th scope="col">Select</th>
+          <th scope="col">Decided</th>
+          <th scope="col">Sender</th>
+          <th scope="col">Subject</th>
+          <th scope="col">Destination</th>
+          <th scope="col">Mode / Status</th>
+          <th scope="col">Correct &amp; Teach</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Decisions}}
+        <tr>
+          <td>
+            {{if and (not .DryRun) (not .Restored)}}
+            <label class="visually-hidden" for="sel-{{.ID}}">Select decision {{.ID}}</label>
+            <input id="sel-{{.ID}}" type="checkbox" name="decision_id" value="{{.ID}}" form="restore-form" title="Select this live move to undo.">
+            {{else}}
+            <span title="{{if .Restored}}Already restored.{{else}}Practice mode did not move this email in Outlook.{{end}}">—</span>
+            {{end}}
+          </td>
+          <td class="mono">{{.DecidedLabel}}</td>
+          <td>{{.Sender}}</td>
+          <td>{{.Subject}}</td>
+          <td><strong>{{.DestinationFolder}}</strong></td>
+          <td>
+            {{if .Restored}}
+            <span class="badge badge--restored">Restored</span>
+            {{else if .DryRun}}
+            <span class="badge badge--dry">Practice</span>
+            {{else}}
+            <span class="badge badge--live">Live</span>
+            {{end}}
+          </td>
+          <td>
+            <details class="add-slot">
+              <summary class="button-quiet button-sm" title="Create a draft rule so future emails from this sender go to your chosen folder.">Move &amp; teach</summary>
+              <div class="add-menu">
+                <form method="post" action="/activity/correct" class="editor-form">
+                  <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                  <input type="hidden" name="decision_id" value="{{.ID}}">
+                  <input type="hidden" name="sender" value="{{.Sender}}">
+                  <div class="field">
+                    <label for="corr-folder-{{.ID}}">Always file sender to</label>
+                    <input id="corr-folder-{{.ID}}" type="text" name="folder" value="{{.DestinationFolder}}" title="Target Outlook folder for future mail from this sender." required>
+                  </div>
+                  <button class="button-primary button-sm" type="submit" title="Add this sender rule to the top of your draft tree.">Add rule to draft</button>
+                </form>
+              </div>
+            </details>
+          </td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+  <nav class="pagination-bar" aria-label="Activity pagination">
+    <span class="hint">Showing {{.StartRow}}–{{.EndRow}} of {{.TotalCount}} decisions (last 14 days)</span>
+    <div class="form-actions">
+      {{if .HasPrev}}
+      <a class="button-quiet button-sm" href="{{.PrevURL}}" title="Go to the previous page of decisions.">Previous</a>
+      {{end}}
+      {{if .HasNext}}
+      <a class="button-quiet button-sm" href="{{.NextURL}}" title="Go to the next page of decisions.">Next</a>
+      {{end}}
+    </div>
+  </nav>
+  {{else}}
+  <p class="empty-state">No recorded decisions in the last 14 days match your current filter yet.</p>
+  {{end}}
+</section>
+{{end}}

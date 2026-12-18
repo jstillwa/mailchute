@@ -1,0 +1,18 @@
+{{define "bins"}}
+<section class="bins-tray" aria-labelledby="bins-heading">
+  <div class="bins-head">
+    <h2 id="bins-heading">Destination bins</h2>
+    <p class="hint">Click a bin to trace its paths.</p>
+  </div>
+  <ul class="bins" id="bins">
+    {{range .Bins}}
+    <li class="bin" data-bin="{{.Name}}">
+      <button class="bin-button" type="button" data-bin="{{.Name}}" title="Highlight every path on the board that lands in {{.Name}}.">
+        <span class="bin-name">{{.Name}}</span>
+        <span class="bin-count"><span class="bin-number">{{.Count}}</span> {{if eq .Count 1}}email{{else}}emails{{end}}</span>
+      </button>
+    </li>
+    {{end}}
+  </ul>
+</section>
+{{end}}

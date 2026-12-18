@@ -1,0 +1,11 @@
+Atkinson Hyperlegible Next (SIL OFL 1.1)
+  source: https://github.com/googlefonts/atkinson-hyperlegible-next
+  commit: 7925f50f649b3813257faf2f4c0b381011f434f1 (fonts/webfonts/)
+  378aea0f5c1d179f4e0b5382c06bfc87571b98cfcc4fd1352bc979e2e2259c54  AtkinsonHyperlegibleNext-Regular.woff2
+  97f9cffe4912f3ceaa41583dca26ae4874b4847243a826c87203071d8ad601ad  AtkinsonHyperlegibleNext-Italic.woff2
+  dda449f0f556a595cffd0a9ce479bb1210beba286cb4c2f5aeca6975f9c85a3b  AtkinsonHyperlegibleNext-Bold.woff2
+
+Ioskeley Mono (SIL OFL 1.1)
+  source: https://github.com/ahatem/IoskeleyMono release v2.2.0, IoskeleyMono-Web.zip (WOFF2/)
+  zip sha256: 72884cbe990044a539791a503d35b396c82fbb0a6423ee633fc614325eb4afaf
+  d4b8c42ab99439052415485ff037f81b6e7eca860e4f8973f0799f0d24fada1c  IoskeleyMono-Regular.woff2

@@ -1,0 +1,739 @@
+package graph
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
+
+	"golang.org/x/net/html"
+)
+
+const (
+	MaxRawBodyBytes = 2 << 20
+	MaxBodyRunes    = 4000
+
+	// DeltaSelectFields contains no spaces so Graph never rejects the query with a control-character error.
+	DeltaSelectFields = "id,parentFolderId,internetMessageId,conversationId,subject,from,sender,toRecipients,ccRecipients,receivedDateTime,isRead,isDraft,hasAttachments,flag,categories,bodyPreview,internetMessageHeaders"
+)
+
+type EmailAddress struct {
+	Name    string `json:"name"`
+	Address string `json:"address"`
+}
+
+type Recipient struct {
+	EmailAddress EmailAddress `json:"emailAddress"`
+}
+
+type FollowupFlag struct {
+	FlagStatus string `json:"flagStatus"`
+}
+
+type InternetMessageHeader struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+type MessageSummary struct {
+	ID                     string                  `json:"id"`
+	ParentFolderID         string                  `json:"parentFolderId"`
+	InternetMessageID      string                  `json:"internetMessageId"`
+	ConversationID         string                  `json:"conversationId"`
+	Subject                string                  `json:"subject"`
+	From                   *Recipient              `json:"from,omitempty"`
+	Sender                 *Recipient              `json:"sender,omitempty"`
+	ToRecipients           []Recipient             `json:"toRecipients,omitempty"`
+	CcRecipients           []Recipient             `json:"ccRecipients,omitempty"`
+	ReceivedDateTime       time.Time               `json:"receivedDateTime"`
+	IsRead                 bool                    `json:"isRead"`
+	IsDraft                bool                    `json:"isDraft"`
+	HasAttachments         bool                    `json:"hasAttachments"`
+	Flag                   FollowupFlag            `json:"flag"`
+	Categories             []string                `json:"categories,omitempty"`
+	BodyPreview            string                  `json:"bodyPreview"`
+	InternetMessageHeaders []InternetMessageHeader `json:"internetMessageHeaders,omitempty"`
+}
+
+func (m MessageSummary) FromAddress() string {
+	if m.From != nil && strings.TrimSpace(m.From.EmailAddress.Address) != "" {
+		return strings.TrimSpace(m.From.EmailAddress.Address)
+	}
+	if m.Sender != nil {
+		return strings.TrimSpace(m.Sender.EmailAddress.Address)
+	}
+	return ""
+}
+
+func (m MessageSummary) FromName() string {
+	if m.From != nil && strings.TrimSpace(m.From.EmailAddress.Name) != "" {
+		return strings.TrimSpace(m.From.EmailAddress.Name)
+	}
+	if m.Sender != nil {
+		return strings.TrimSpace(m.Sender.EmailAddress.Name)
+	}
+	return ""
+}
+
+func (m MessageSummary) IsFlagged() bool {
+	return strings.EqualFold(strings.TrimSpace(m.Flag.FlagStatus), "flagged")
+}
+
+func (m MessageSummary) HeaderValues(name string) []string {
+	var out []string
+	for _, h := range m.InternetMessageHeaders {
+		if strings.EqualFold(strings.TrimSpace(h.Name), name) {
+			out = append(out, h.Value)
+		}
+	}
+	return out
+}
+
+func (m MessageSummary) HasUnsubscribeHeader() bool {
+	for _, v := range m.HeaderValues("List-Unsubscribe") {
+		if strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+type DeltaResult struct {
+	Messages          []MessageSummary
+	RemovedIDs        []string
+	DeltaLink         string
+	SelectFingerprint string
+}
+
+type MessagePatch struct {
+	IsRead             *bool
+	FlagStatus         *string
+	ExistingCategories []string
+	AddCategories      []string
+	RemoveCategories   []string
+}
+
+func DeltaSelectFingerprint() string {
+	sum := sha256.Sum256([]byte(DeltaSelectFields))
+	return hex.EncodeToString(sum[:8])
+}
+
+type deltaWireMessage struct {
+	MessageSummary
+	Removed json.RawMessage `json:"@removed"`
+}
+
+func (m deltaWireMessage) isRemoved() bool {
+	trimmed := bytes.TrimSpace(m.Removed)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+func (c *Client) DeltaInbox(ctx context.Context, mailboxID, deltaLink string) (DeltaResult, error) {
+	escapedMailbox, err := requirePathSegment("mailboxID", mailboxID)
+	if err != nil {
+		return DeltaResult{}, err
+	}
+
+	nextURL := strings.TrimSpace(deltaLink)
+	if nextURL != "" {
+		if _, err := c.validateGraphURL(nextURL); err != nil {
+			return DeltaResult{}, err
+		}
+	} else {
+		nextURL = c.endpointURL("/v1.0/users/" + escapedMailbox + "/mailFolders/Inbox/messages/delta?$select=" + DeltaSelectFields)
+	}
+
+	res := DeltaResult{
+		SelectFingerprint: DeltaSelectFingerprint(),
+	}
+
+	for page := 0; page < maxPaginationPages; page++ {
+		var wirePage struct {
+			Value     []deltaWireMessage `json:"value"`
+			NextLink  string             `json:"@odata.nextLink"`
+			DeltaLink string             `json:"@odata.deltaLink"`
+		}
+		if err := c.doJSON(ctx, mailboxID, http.MethodGet, nextURL, nil, &wirePage); err != nil {
+			if IsNeedsResync(err) {
+				return DeltaResult{}, fmt.Errorf("%w: %w", ErrResyncRequired, err)
+			}
+			return DeltaResult{}, err
+		}
+
+		for _, item := range wirePage.Value {
+			if item.isRemoved() {
+				if id := strings.TrimSpace(item.ID); id != "" {
+					res.RemovedIDs = append(res.RemovedIDs, id)
+				}
+				continue
+			}
+			res.Messages = append(res.Messages, item.MessageSummary)
+		}
+
+		if nl := strings.TrimSpace(wirePage.NextLink); nl != "" {
+			if _, err := c.validateGraphURL(nl); err != nil {
+				return DeltaResult{}, err
+			}
+			nextURL = nl
+			continue
+		}
+
+		if dl := strings.TrimSpace(wirePage.DeltaLink); dl != "" {
+			if _, err := c.validateGraphURL(dl); err != nil {
+				return DeltaResult{}, err
+			}
+			res.DeltaLink = dl
+		}
+		return res, nil
+	}
+
+	return DeltaResult{}, fmt.Errorf("graph: DeltaInbox exceeded %d pagination pages", maxPaginationPages)
+}
+
+func (c *Client) GetMessage(ctx context.Context, mailboxID, messageID string) (MessageSummary, error) {
+	escapedMailbox, err := requirePathSegment("mailboxID", mailboxID)
+	if err != nil {
+		return MessageSummary{}, err
+	}
+	escapedMsg, err := requirePathSegment("messageID", messageID)
+	if err != nil {
+		return MessageSummary{}, err
+	}
+
+	reqURL := c.endpointURL("/v1.0/users/" + escapedMailbox + "/messages/" + escapedMsg + "?$select=" + DeltaSelectFields)
+	var msg MessageSummary
+	if err := c.doJSON(ctx, mailboxID, http.MethodGet, reqURL, nil, &msg); err != nil {
+		return MessageSummary{}, err
+	}
+	if strings.TrimSpace(msg.ID) == "" {
+		return MessageSummary{}, errors.New("graph: GetMessage response missing message id")
+	}
+	return msg, nil
+}
+
+type messageBodyEnvelope struct {
+	ID   string `json:"id"`
+	Body struct {
+		ContentType string `json:"contentType"`
+		Content     string `json:"content"`
+	} `json:"body"`
+}
+
+func (c *Client) GetBodyPlainText(ctx context.Context, mailboxID, messageID string) (string, error) {
+	escapedMailbox, err := requirePathSegment("mailboxID", mailboxID)
+	if err != nil {
+		return "", err
+	}
+	escapedMsg, err := requirePathSegment("messageID", messageID)
+	if err != nil {
+		return "", err
+	}
+
+	reqURL := c.endpointURL("/v1.0/users/" + escapedMailbox + "/messages/" + escapedMsg + "?$select=id,body")
+	raw, _, err := c.doRaw(ctx, mailboxID, http.MethodGet, reqURL, nil, MaxRawBodyBytes, true)
+	if err != nil {
+		return "", err
+	}
+
+	contentType, content, err := decodeMessageBodyPayload(raw)
+	if err != nil {
+		return "", err
+	}
+
+	limitedContent := io.LimitReader(strings.NewReader(content), MaxRawBodyBytes)
+	if strings.EqualFold(strings.TrimSpace(contentType), "text") {
+		return extractPlainTextFromText(limitedContent, MaxBodyRunes), nil
+	}
+	return ExtractPlainTextFromHTML(limitedContent, MaxBodyRunes), nil
+}
+
+func decodeMessageBodyPayload(raw []byte) (contentType string, content string, err error) {
+	var env messageBodyEnvelope
+	if unmarshalErr := json.Unmarshal(raw, &env); unmarshalErr == nil {
+		return env.Body.ContentType, env.Body.Content, nil
+	} else if int64(len(raw)) < MaxRawBodyBytes {
+		return "", "", fmt.Errorf("graph: decode message body JSON: %w", unmarshalErr)
+	}
+
+	// Salvage truncated JSON when io.LimitReader(2<<20) cuts a >2 MiB Graph body mid-string.
+	ct, salvaged, ok := salvageTruncatedBodyJSON(raw)
+	if !ok {
+		return "", "", errors.New("graph: decode truncated 2 MiB message body JSON failed")
+	}
+	return ct, salvaged, nil
+}
+
+func salvageTruncatedBodyJSON(raw []byte) (contentType string, content string, ok bool) {
+	contentType = "html"
+	if ctIdx := bytes.Index(raw, []byte(`"contentType"`)); ctIdx >= 0 {
+		if val, _, parsed := parsePartialJSONStringField(raw[ctIdx+len(`"contentType"`):]); parsed {
+			contentType = val
+		}
+	}
+
+	search := raw
+	if bodyIdx := bytes.Index(raw, []byte(`"body"`)); bodyIdx >= 0 {
+		search = raw[bodyIdx+len(`"body"`):]
+	}
+	cIdx := bytes.Index(search, []byte(`"content"`))
+	if cIdx < 0 {
+		return "", "", false
+	}
+	val, _, parsed := parsePartialJSONStringField(search[cIdx+len(`"content"`):])
+	if !parsed {
+		return "", "", false
+	}
+	return contentType, val, true
+}
+
+func parsePartialJSONStringField(afterKey []byte) (string, int, bool) {
+	i := 0
+	for i < len(afterKey) && isJSONSpace(afterKey[i]) {
+		i++
+	}
+	if i >= len(afterKey) || afterKey[i] != ':' {
+		return "", 0, false
+	}
+	i++
+	for i < len(afterKey) && isJSONSpace(afterKey[i]) {
+		i++
+	}
+	if i >= len(afterKey) || afterKey[i] != '"' {
+		return "", 0, false
+	}
+	i++
+
+	var b strings.Builder
+	for i < len(afterKey) {
+		ch := afterKey[i]
+		if ch == '"' {
+			return b.String(), i + 1, true
+		}
+		if ch != '\\' {
+			r, width := utf8.DecodeRune(afterKey[i:])
+			if r == utf8.RuneError && width == 1 {
+				break
+			}
+			b.WriteRune(r)
+			i += width
+			continue
+		}
+		if i+1 >= len(afterKey) {
+			break
+		}
+		esc := afterKey[i+1]
+		switch esc {
+		case '"', '\\', '/':
+			b.WriteByte(esc)
+			i += 2
+		case 'b':
+			b.WriteByte('\b')
+			i += 2
+		case 'f':
+			b.WriteByte('\f')
+			i += 2
+		case 'n':
+			b.WriteByte('\n')
+			i += 2
+		case 'r':
+			b.WriteByte('\r')
+			i += 2
+		case 't':
+			b.WriteByte('\t')
+			i += 2
+		case 'u':
+			if i+6 > len(afterKey) {
+				return b.String(), i, true
+			}
+			u1, err := strconv.ParseUint(string(afterKey[i+2:i+6]), 16, 16)
+			if err != nil {
+				return b.String(), i, true
+			}
+			r1 := rune(u1)
+			i += 6
+			if utf16.IsSurrogate(r1) {
+				if i+6 <= len(afterKey) && afterKey[i] == '\\' && afterKey[i+1] == 'u' {
+					if u2, err2 := strconv.ParseUint(string(afterKey[i+2:i+6]), 16, 16); err2 == nil {
+						b.WriteRune(utf16.DecodeRune(r1, rune(u2)))
+						i += 6
+						continue
+					}
+				}
+			}
+			b.WriteRune(r1)
+		default:
+			b.WriteByte(esc)
+			i += 2
+		}
+	}
+	return b.String(), i, true
+}
+
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func extractPlainTextFromText(r io.Reader, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	raw, _ := io.ReadAll(io.LimitReader(r, MaxRawBodyBytes))
+	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	text = strings.TrimSpace(text)
+
+	if utf8.RuneCountInString(text) <= maxRunes {
+		return text
+	}
+	return truncateRunes(text, maxRunes)
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	count := 0
+	for idx := range s {
+		if count == maxRunes {
+			return s[:idx]
+		}
+		count++
+	}
+	return s
+}
+
+// ExtractPlainTextFromHTML streams HTML tokens from r (capped at 2 MiB), strips <head>,
+// <style>, <script>, and <title> subtrees, normalizes whitespace, and stops at maxRunes.
+func ExtractPlainTextFromHTML(r io.Reader, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+
+	z := html.NewTokenizer(io.LimitReader(r, MaxRawBodyBytes))
+	var out runeCappedTextBuilder
+	out.maxRunes = maxRunes
+
+	var headDepth, styleDepth, scriptDepth, titleDepth int
+
+	for !out.done {
+		tt := z.Next()
+		switch tt {
+		case html.ErrorToken:
+			return out.String()
+
+		case html.StartTagToken:
+			tn, _ := z.TagName()
+			tag := string(tn)
+			switch tag {
+			case "head":
+				headDepth++
+			case "style":
+				styleDepth++
+			case "script":
+				scriptDepth++
+			case "title":
+				titleDepth++
+			default:
+				if headDepth+styleDepth+scriptDepth+titleDepth == 0 {
+					out.noteTagBoundary(tag)
+				}
+			}
+
+		case html.EndTagToken:
+			tn, _ := z.TagName()
+			tag := string(tn)
+			switch tag {
+			case "head":
+				if headDepth > 0 {
+					headDepth--
+				}
+			case "style":
+				if styleDepth > 0 {
+					styleDepth--
+				}
+			case "script":
+				if scriptDepth > 0 {
+					scriptDepth--
+				}
+			case "title":
+				if titleDepth > 0 {
+					titleDepth--
+				}
+			default:
+				if headDepth+styleDepth+scriptDepth+titleDepth == 0 {
+					out.noteTagBoundary(tag)
+				}
+			}
+
+		case html.SelfClosingTagToken:
+			if headDepth+styleDepth+scriptDepth+titleDepth == 0 {
+				tn, _ := z.TagName()
+				out.noteTagBoundary(string(tn))
+			}
+
+		case html.TextToken:
+			if headDepth+styleDepth+scriptDepth+titleDepth > 0 {
+				continue
+			}
+			out.writeText(z.Token().Data)
+		}
+	}
+
+	return out.String()
+}
+
+type runeCappedTextBuilder struct {
+	buf          strings.Builder
+	runes        int
+	maxRunes     int
+	pendingBreak byte
+	hasContent   bool
+	done         bool
+}
+
+func (b *runeCappedTextBuilder) noteTagBoundary(tag string) {
+	if !b.hasContent {
+		return
+	}
+	switch tag {
+	case "br", "p", "div", "li", "tr", "ul", "ol", "table", "blockquote", "pre", "hr",
+		"h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "header", "footer":
+		b.pendingBreak = '\n'
+	case "td", "th":
+		if b.pendingBreak == 0 {
+			b.pendingBreak = ' '
+		}
+	}
+}
+
+func (b *runeCappedTextBuilder) writeText(text string) {
+	for _, r := range text {
+		if r == 0 || !utf8.ValidRune(r) {
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if !b.hasContent {
+				continue
+			}
+			if r == '\n' || r == '\r' {
+				b.pendingBreak = '\n'
+			} else if b.pendingBreak == 0 {
+				b.pendingBreak = ' '
+			}
+			continue
+		}
+
+		if b.pendingBreak != 0 {
+			if b.runes+2 > b.maxRunes {
+				b.done = true
+				return
+			}
+			b.buf.WriteByte(b.pendingBreak)
+			b.runes++
+			b.pendingBreak = 0
+		} else if b.runes >= b.maxRunes {
+			b.done = true
+			return
+		}
+
+		b.buf.WriteRune(r)
+		b.runes++
+		b.hasContent = true
+		if b.runes >= b.maxRunes {
+			b.done = true
+			return
+		}
+	}
+}
+
+func (b *runeCappedTextBuilder) String() string {
+	return b.buf.String()
+}
+
+func (c *Client) FindByInternetMessageID(ctx context.Context, mailboxID, internetMessageID string) ([]MessageSummary, error) {
+	escapedMailbox, err := requirePathSegment("mailboxID", mailboxID)
+	if err != nil {
+		return nil, err
+	}
+
+	trimmedMsgID := strings.TrimSpace(internetMessageID)
+	if trimmedMsgID == "" {
+		return nil, errors.New("graph: internetMessageID is required")
+	}
+	for _, r := range trimmedMsgID {
+		if r < 0x20 || r == 0x7f {
+			return nil, errors.New("graph: internetMessageID contains control character")
+		}
+	}
+
+	// Escape single quotes per OData v4 rules and percent-encode spaces as %20 so Graph never sees literal control/space chars.
+	odataEscaped := strings.ReplaceAll(trimmedMsgID, "'", "''")
+	filterExpr := "internetMessageId eq '" + odataEscaped + "'"
+	encodedFilter := strings.ReplaceAll(url.QueryEscape(filterExpr), "+", "%20")
+
+	nextURL := c.endpointURL("/v1.0/users/" + escapedMailbox + "/messages?$filter=" + encodedFilter + "&$select=" + DeltaSelectFields)
+	var matches []MessageSummary
+
+	for page := 0; page < maxPaginationPages; page++ {
+		var resp struct {
+			Value    []MessageSummary `json:"value"`
+			NextLink string           `json:"@odata.nextLink"`
+		}
+		if err := c.doJSON(ctx, mailboxID, http.MethodGet, nextURL, nil, &resp); err != nil {
+			return nil, err
+		}
+		matches = append(matches, resp.Value...)
+		if strings.TrimSpace(resp.NextLink) == "" {
+			return matches, nil
+		}
+		if _, err := c.validateGraphURL(resp.NextLink); err != nil {
+			return nil, err
+		}
+		nextURL = resp.NextLink
+	}
+
+	return nil, fmt.Errorf("graph: FindByInternetMessageID exceeded %d pagination pages", maxPaginationPages)
+}
+
+func (c *Client) MoveMessage(ctx context.Context, mailboxID, messageID, destinationFolderID string) (string, error) {
+	escapedMailbox, err := requirePathSegment("mailboxID", mailboxID)
+	if err != nil {
+		return "", err
+	}
+	escapedMsg, err := requirePathSegment("messageID", messageID)
+	if err != nil {
+		return "", err
+	}
+	dest := strings.TrimSpace(destinationFolderID)
+	if dest == "" {
+		return "", errors.New("graph: destinationFolderID is required")
+	}
+	for _, r := range dest {
+		if r < 0x20 || r == 0x7f {
+			return "", errors.New("graph: destinationFolderID contains control character")
+		}
+	}
+
+	reqURL := c.endpointURL("/v1.0/users/" + escapedMailbox + "/messages/" + escapedMsg + "/move")
+	payload := struct {
+		DestinationID string `json:"destinationId"`
+	}{
+		DestinationID: dest,
+	}
+	var moved struct {
+		ID string `json:"id"`
+	}
+	if err := c.doJSONNoAmbiguousRetry(ctx, mailboxID, http.MethodPost, reqURL, payload, &moved); err != nil {
+		return "", err
+	}
+	newID := strings.TrimSpace(moved.ID)
+	if newID == "" {
+		return "", errors.New("graph: MoveMessage response missing new message id")
+	}
+	return newID, nil
+}
+
+type patchMessageWirePayload struct {
+	IsRead     *bool         `json:"isRead,omitempty"`
+	Flag       *FollowupFlag `json:"flag,omitempty"`
+	Categories *[]string     `json:"categories,omitempty"`
+}
+
+func (c *Client) PatchMessage(ctx context.Context, mailboxID, messageID string, patch MessagePatch) error {
+	escapedMailbox, err := requirePathSegment("mailboxID", mailboxID)
+	if err != nil {
+		return err
+	}
+	escapedMsg, err := requirePathSegment("messageID", messageID)
+	if err != nil {
+		return err
+	}
+
+	hasCategoryMutations := len(patch.AddCategories) > 0 || len(patch.RemoveCategories) > 0
+	if patch.IsRead == nil && patch.FlagStatus == nil && !hasCategoryMutations {
+		return nil
+	}
+
+	var wire patchMessageWirePayload
+	wire.IsRead = patch.IsRead
+
+	if patch.FlagStatus != nil {
+		fs := strings.TrimSpace(*patch.FlagStatus)
+		if fs == "" {
+			return errors.New("graph: FlagStatus cannot be empty when set")
+		}
+		wire.Flag = &FollowupFlag{FlagStatus: fs}
+	}
+
+	if hasCategoryMutations {
+		base := patch.ExistingCategories
+		if base == nil {
+			catURL := c.endpointURL("/v1.0/users/" + escapedMailbox + "/messages/" + escapedMsg + "?$select=id,categories")
+			var current struct {
+				Categories []string `json:"categories"`
+			}
+			if err := c.doJSON(ctx, mailboxID, http.MethodGet, catURL, nil, &current); err != nil {
+				return err
+			}
+			base = current.Categories
+		}
+		merged := MergeCategories(base, patch.AddCategories, patch.RemoveCategories)
+		wire.Categories = &merged
+	}
+
+	reqURL := c.endpointURL("/v1.0/users/" + escapedMailbox + "/messages/" + escapedMsg)
+	return c.doJSON(ctx, mailboxID, http.MethodPatch, reqURL, wire, nil)
+}
+
+func MergeCategories(existing, add, remove []string) []string {
+	removed := make(map[string]bool, len(remove))
+	for _, r := range remove {
+		k := strings.ToLower(strings.TrimSpace(r))
+		if k != "" {
+			removed[k] = true
+		}
+	}
+
+	seen := make(map[string]bool, len(existing)+len(add))
+	out := make([]string, 0, len(existing)+len(add))
+
+	for _, c := range existing {
+		trimmed := strings.TrimSpace(c)
+		if trimmed == "" {
+			continue
+		}
+		key := strings.ToLower(trimmed)
+		if removed[key] || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, trimmed)
+	}
+
+	for _, c := range add {
+		trimmed := strings.TrimSpace(c)
+		if trimmed == "" {
+			continue
+		}
+		key := strings.ToLower(trimmed)
+		if removed[key] || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, trimmed)
+	}
+
+	return out
+}

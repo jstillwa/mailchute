@@ -1,0 +1,128 @@
+{{define "chute"}}
+<section class="chute" id="chute-section" aria-labelledby="chute-heading">
+  <details class="chute-details"{{if .ChuteOpen}} open{{end}}>
+    <summary class="chute-bar chute-toggle" id="chute-toggle" title="Show or hide your test emails and drop trace.">
+      <span class="chute-chevron" aria-hidden="true"></span>
+      <span class="chute-heading" id="chute-heading">Incoming email chute &amp; Drop trace</span>
+      <span class="deck-note" id="deck-note">{{.DeckSummary}}</span>
+    </summary>
+
+    <div class="chute-body" id="chute-body">
+      <div class="deck">
+        {{if .ChuteError}}
+        <div class="banner banner--error" role="alert"><span>{{.ChuteError}}</span></div>
+        {{end}}
+        <div class="deck-actions">
+          <form class="inline-form chute-async-form" method="post" action="/test/generate" hx-post="/test/generate" hx-target="#chute-section" hx-swap="outerHTML" data-thinking-msg="Generating sample emails for your tree…">
+            <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+            <button class="button-quiet button-sm" type="submit" id="deck-generate" title="Create realistic sample emails covering every branch of your draft tree.">Generate test emails</button>
+          </form>
+          <form class="inline-form chute-async-form" method="post" action="/test/drop" hx-post="/test/drop" hx-target="#board-fragment" hx-swap="outerHTML" data-thinking-msg="Dropping test email through your tree…">
+            <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+            <input type="hidden" name="mode" value="step">
+            <input type="hidden" name="step" value="{{.NextStep}}">
+            <input type="hidden" name="email_id" value="{{.SelectedEmailID}}">
+            <button class="button-quiet button-sm" type="submit" id="deck-step" title="Advance one card at a time to see how the selected email moves through your tree."{{if not .Deck}} disabled{{end}}>Step next</button>
+          </form>
+          <form class="inline-form chute-async-form" method="post" action="/test/drop" hx-post="/test/drop" hx-target="#board-fragment" hx-swap="outerHTML" data-thinking-msg="Dropping test email through your tree…">
+            <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+            <input type="hidden" name="mode" value="one">
+            <input type="hidden" name="email_id" value="{{.SelectedEmailID}}">
+            <button class="button-primary button-sm" type="submit" id="deck-drop-one" title="Test the selected email through your draft tree without touching Outlook."{{if not .Deck}} disabled{{end}}>Drop 1 email</button>
+          </form>
+          <form class="inline-form chute-async-form" method="post" action="/test/drop" hx-post="/test/drop" hx-target="#board-fragment" hx-swap="outerHTML" data-thinking-msg="Dropping test email through your tree…">
+            <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+            <input type="hidden" name="mode" value="all">
+            <button class="button-quiet button-sm" type="submit" id="deck-drop-all" title="Test every sample email in the deck and update the Destination bins counts."{{if not .Deck}} disabled{{end}}>Drop all</button>
+          </form>
+        </div>
+
+        {{if .Deck}}
+        <ul class="deck-chips" id="deck-strip" aria-label="Test emails">
+          {{range .Deck}}
+          <li class="chip{{if .Selected}} is-selected{{end}}{{if .LandedBin}} has-landed{{end}}">
+            <form class="chip-drop-form chute-async-form" method="post" action="/test/drop" hx-post="/test/drop" hx-target="#board-fragment" hx-swap="outerHTML" data-thinking-msg="Dropping test email through your tree…">
+              <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+              <input type="hidden" name="mode" value="one">
+              <input type="hidden" name="email_id" value="{{.Email.ID}}">
+              <button class="chip-pick" type="submit" title="Drop this sample email through your draft tree.">
+                <span class="chip-subject" hx-ignore>{{.Email.Subject}}</span>
+                <span class="chip-meta" hx-ignore>{{.Email.FromName}} · {{if .LandedBin}}Landed: {{.LandedBin}}{{else}}{{.Email.PathLabel}}{{end}}</span>
+              </button>
+            </form>
+            <a class="chip-read" href="/?inspect={{.Email.ID}}" data-open-inspector data-inspect-id="{{.Email.ID}}" title="Open the full email and see which words matched each card.">Read</a>
+          </li>
+          {{end}}
+        </ul>
+        {{else}}
+        <p class="hint">No test emails in deck yet — click <strong>Generate test emails</strong> or drop a custom email below.</p>
+        {{end}}
+
+        <details class="custom-email" id="custom-email">
+          <summary>Write custom email</summary>
+          <form class="custom-form chute-async-form" id="custom-form" method="post" action="/test/drop" hx-post="/test/drop" hx-target="#board-fragment" hx-swap="outerHTML" data-thinking-msg="Dropping test email through your tree…">
+            <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+            <input type="hidden" name="mode" value="custom">
+            <div class="field">
+              <label for="custom-from-name">From name</label>
+              <input id="custom-from-name" name="from_name" type="text" maxlength="80" autocomplete="off" value="United Airlines">
+            </div>
+            <div class="field">
+              <label for="custom-from-email">From address</label>
+              <input id="custom-from-email" name="from_email" type="email" maxlength="120" autocomplete="off" value="confirm@united.com">
+            </div>
+            <div class="field field-wide">
+              <label for="custom-subject">Subject</label>
+              <input id="custom-subject" name="subject" type="text" maxlength="160" autocomplete="off" value="Flight confirmation UA 418 to Denver — boarding pass inside">
+            </div>
+            <div class="field field-wide">
+              <label for="custom-body">Message</label>
+              <textarea id="custom-body" name="body" rows="3" maxlength="2000">Your flight to Denver and hotel booking are confirmed. Check in online for your boarding pass.</textarea>
+            </div>
+            <div class="field-wide form-actions">
+              <button class="button-primary button-sm" type="submit" id="custom-drop" title="Test this custom email through your draft tree without touching Outlook.">Drop this email</button>
+            </div>
+          </form>
+        </details>
+      </div>
+
+      <section class="trace" id="trace" hx-ignore aria-labelledby="trace-heading" data-shown="{{.ShownSteps}}"{{if .AutoAnimate}} data-auto-animate="true"{{end}}>
+        <div class="trace-head">
+          <h3 id="trace-heading" tabindex="-1">Drop trace</h3>
+          {{if .LastDrop}}
+          <div class="form-actions">
+            <button class="button-link js-only" type="button" id="trace-animate" title="Replay the pin-by-pin drop animation on the tree.">Replay</button>
+            <a class="button-link" href="/?inspect={{.LastDrop.Email.ID}}" data-open-inspector data-inspect-id="{{.LastDrop.Email.ID}}" title="Open the full email and see highlighted matching words.">Read full email</a>
+          </div>
+          {{end}}
+        </div>
+        {{if .LastDrop}}
+        <div class="trace-body" id="trace-body">
+          <div class="trace-email">
+            <strong>{{.LastDrop.Email.Subject}}</strong>
+            <span class="trace-from">{{.LastDrop.Email.FromName}} &lt;{{.LastDrop.Email.FromEmail}}&gt;</span>
+          </div>
+          <ol class="trace-steps">
+            {{range .LastDrop.VisibleSteps}}
+            <li class="trace-step" data-step-node="{{.NodeID}}" data-step-lane="{{.BranchID}}">
+              <div class="trace-step-head">
+                <strong>{{.Title}}</strong>
+                <span class="trace-branch">{{.BranchLabel}}</span>
+                <span class="trace-kind">{{.SureWord}}</span>
+              </div>
+              <p class="trace-reason">{{.Reason}}</p>
+            </li>
+            {{end}}
+          </ol>
+          <div class="trace-result" id="trace-result" data-step-bin="{{.LastDrop.Folder}}">
+            <p>{{.LastDrop.Summary}}</p>
+          </div>
+        </div>
+        {{else}}
+        <p class="trace-empty" id="trace-empty">No email dropped yet. Pick a test email, then press Step next or Drop 1 email to watch it fall through your tree.</p>
+        {{end}}
+      </section>
+    </div>
+  </details>
+</section>
+{{end}}

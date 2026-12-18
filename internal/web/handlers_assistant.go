@@ -1,0 +1,185 @@
+package web
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/jstillwa/mailchute/internal/coach"
+	"github.com/jstillwa/mailchute/internal/db"
+	"github.com/jstillwa/mailchute/internal/ir"
+)
+
+type persistedAssistantState struct {
+	SourceRevision int64                     `json:"source_revision"`
+	Turns          []coach.AssistantTurn     `json:"turns"`
+	LastQuestions  []coach.AssistantQuestion `json:"last_questions,omitempty"`
+	LastProposal   *coach.AssistantSubtree   `json:"last_proposal,omitempty"`
+}
+
+func decodeAssistantState(raw []byte) persistedAssistantState {
+	if len(raw) == 0 {
+		return persistedAssistantState{}
+	}
+	var st persistedAssistantState
+	if json.Unmarshal(raw, &st) != nil {
+		return persistedAssistantState{}
+	}
+	return st
+}
+
+func (s *Server) handleAssistantMessage(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
+	if s.coach == nil {
+		s.renderBoardWithStatus(w, r, user, sess, http.StatusServiceUnavailable, "", "Rule Assistant is not configured.", "")
+		return
+	}
+
+	prompt := strings.TrimSpace(r.FormValue("prompt"))
+	if prompt == "" {
+		if isHTMXPartial(r) {
+			s.renderAssistantOnly(w, r, user, sess, "Please describe the rule you want to build.")
+			return
+		}
+		http.Redirect(w, r, "/?assistant=open&err="+url.QueryEscape("Please describe the rule you want to build.")+"#assistant-panel", http.StatusSeeOther)
+		return
+	}
+
+	dr, wf, err := s.ensureDraft(r.Context(), user)
+	if err != nil {
+		http.Error(w, "load draft failed", http.StatusInternalServerError)
+		return
+	}
+	galSummary, err := s.db.ListGALSummary(r.Context())
+	if err != nil {
+		http.Error(w, "load GAL directory failed", http.StatusInternalServerError)
+		return
+	}
+
+	st := decodeAssistantState(dr.AssistantStateJSON)
+	resp, err := s.coach.BuildRuleTurn(r.Context(), user.ID, coach.AssistantRequest{
+		Workflow:   wf,
+		GALSummary: galSummary,
+		History:    st.Turns,
+		Message:    prompt,
+	})
+	if err != nil {
+		if isHTMXPartial(r) {
+			s.renderAssistantOnly(w, r, user, sess, "Assistant could not process that request: "+err.Error())
+			return
+		}
+		http.Redirect(w, r, "/?assistant=open&err="+url.QueryEscape("Assistant error: "+err.Error())+"#assistant-panel", http.StatusSeeOther)
+		return
+	}
+
+	st.Turns = append(st.Turns,
+		coach.AssistantTurn{Role: "user", Content: prompt},
+		coach.AssistantTurn{Role: "assistant", Content: resp.Reply},
+	)
+	st.LastQuestions = resp.Questions
+	st.LastProposal = resp.Proposal
+	st.SourceRevision = dr.Revision
+
+	raw, err := json.Marshal(st)
+	if err != nil {
+		http.Error(w, "encode assistant state failed", http.StatusInternalServerError)
+		return
+	}
+	if err := s.db.ForUser(user.ID).SaveAssistantState(r.Context(), string(raw)); err != nil {
+		http.Error(w, "save assistant state failed", http.StatusInternalServerError)
+		return
+	}
+
+	if isHTMXPartial(r) {
+		s.renderAssistantOnly(w, r, user, sess, "")
+		return
+	}
+	http.Redirect(w, r, "/?assistant=open#assistant-panel", http.StatusSeeOther)
+}
+
+func (s *Server) handleAssistantApply(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
+	dr, wf, err := s.ensureDraft(r.Context(), user)
+	if err != nil {
+		http.Error(w, "load draft failed", http.StatusInternalServerError)
+		return
+	}
+	expectedRev := parseDraftRevision(r)
+	st := decodeAssistantState(dr.AssistantStateJSON)
+	if st.LastProposal == nil {
+		s.renderBoardWithStatus(w, r, user, sess, http.StatusBadRequest, "", "No assistant rule proposal to apply.", "")
+		return
+	}
+	if expectedRev != dr.Revision || (st.SourceRevision != 0 && st.SourceRevision != dr.Revision) {
+		s.renderBoardWithStatus(w, r, user, sess, http.StatusConflict, "", "Draft changed after the assistant built this rule — please ask again or reset.", "")
+		return
+	}
+
+	mode := strings.TrimSpace(r.FormValue("mode"))
+	if mode == "" {
+		mode = st.LastProposal.Mode
+	}
+	targetNodeID := st.LastProposal.TargetNodeID
+	targetBranchID := st.LastProposal.TargetBranchID
+	if mode == "open_lane" {
+		if rawLane := strings.TrimSpace(r.FormValue("target_lane")); rawLane != "" {
+			if nid, bid, ok := strings.Cut(rawLane, ":"); ok {
+				targetNodeID = ir.NodeID(nid)
+				targetBranchID = bid
+			}
+		}
+	}
+
+	nextWF, err := ir.SpliceSubtree(wf, mode, targetNodeID, targetBranchID, st.LastProposal.SubRootID, st.LastProposal.Nodes)
+	if err != nil {
+		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", "Could not apply assistant rule: "+err.Error(), "")
+		return
+	}
+
+	irBytes, err := ir.Marshal(nextWF)
+	if err != nil {
+		http.Error(w, "marshal draft failed", http.StatusInternalServerError)
+		return
+	}
+
+	repo := s.db.ForUser(user.ID)
+	summary := "Assistant: " + st.LastProposal.Summary
+	if strings.TrimSpace(st.LastProposal.Summary) == "" {
+		summary = "Assistant rule"
+	}
+	if _, err := repo.SaveDraft(r.Context(), expectedRev, irBytes, summary); err != nil {
+		if errors.Is(err, db.ErrRevisionConflict) {
+			s.renderBoardWithStatus(w, r, user, sess, http.StatusConflict, "", "Another tab updated your draft — reloaded the latest version.", "")
+			return
+		}
+		s.renderBoardWithStatus(w, r, user, sess, http.StatusInternalServerError, "", "Could not save assistant rule.", "")
+		return
+	}
+	_ = repo.ClearAssistantState(r.Context())
+
+	s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{
+		Toast: "Applied assistant rule to draft",
+	}, "/?toast="+url.QueryEscape("Applied assistant rule to draft"))
+}
+
+func (s *Server) handleAssistantReset(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
+	if err := s.db.ForUser(user.ID).ClearAssistantState(r.Context()); err != nil {
+		http.Error(w, "reset assistant failed", http.StatusInternalServerError)
+		return
+	}
+	if isHTMXPartial(r) {
+		s.renderAssistantOnly(w, r, user, sess, "")
+		return
+	}
+	http.Redirect(w, r, "/?assistant=open#assistant-panel", http.StatusSeeOther)
+}
+
+func (s *Server) renderAssistantOnly(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session, errMsg string) {
+	dr, wf, err := s.ensureDraft(r.Context(), user)
+	if err != nil {
+		http.Error(w, "load draft failed", http.StatusInternalServerError)
+		return
+	}
+	vm := buildAssistantVM(dr, wf, s.sessions.CSRFToken(sess), true, errMsg)
+	s.templates.renderBlock(w, http.StatusOK, "board.html", "assistant", vm)
+}

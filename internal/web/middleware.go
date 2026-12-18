@@ -1,0 +1,144 @@
+package web
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/jstillwa/mailchute/internal/auth"
+	"github.com/jstillwa/mailchute/internal/db"
+)
+
+const maxUIBodyBytes = 256 << 10 // 256 KB
+
+type ctxKey int
+
+const (
+	ctxUserKey ctxKey = iota + 1
+	ctxSessionKey
+)
+
+func buildCSPHeader(oktaOrigin string) string {
+	formAction := "'self'"
+	if clean := sanitizeOriginForCSP(oktaOrigin); clean != "" {
+		formAction = "'self' " + clean
+	}
+	return "default-src 'self'; script-src 'self'; object-src 'none'; form-action " + formAction + "; base-uri 'none'; frame-ancestors 'none'"
+}
+
+func sanitizeOriginForCSP(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	if strings.ContainsAny(u.Host, "; \t\r\n") {
+		return ""
+	}
+	return "https://" + strings.ToLower(u.Host)
+}
+
+func (s *Server) withSecurityAndRecovery(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.logger.Error("web: recovered panic", "path", r.URL.Path, "panic", fmt.Sprint(rec))
+				http.Error(w, "internal server error", http.StatusInternalServerError)
+			}
+		}()
+
+		h := w.Header()
+		h.Set("Content-Security-Policy", s.cspHeader)
+		h.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+
+		isStatic := strings.HasPrefix(r.URL.Path, "/static/")
+		if !isStatic {
+			h.Set("Vary", "HX-Request, HX-Request-Type, HX-History-Restore-Request")
+			h.Set("Cache-Control", "no-store")
+		}
+
+		if r.Method == http.MethodPost && r.URL.Path != "/webhooks/graph" && r.URL.Path != "/webhooks/graph/lifecycle" {
+			r.Body = http.MaxBytesReader(w, r.Body, maxUIBodyBytes)
+			if r.URL.Path != "/dev/login" {
+				user, sess, err := s.sessions.Authenticate(r.Context(), r)
+				if err != nil {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+				if err := s.sessions.VerifyCSRF(r, sess); err != nil {
+					http.Error(w, "invalid csrf token", http.StatusForbidden)
+					return
+				}
+				ctx := context.WithValue(r.Context(), ctxUserKey, user)
+				ctx = context.WithValue(ctx, ctxSessionKey, sess)
+				r = r.WithContext(ctx)
+			}
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) requireSession(next func(http.ResponseWriter, *http.Request, db.User, db.Session)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if user, ok := r.Context().Value(ctxUserKey).(db.User); ok {
+			if sess, ok2 := r.Context().Value(ctxSessionKey).(db.Session); ok2 {
+				if !user.InRBACGroup && r.URL.Path != "/auth/logout" {
+					_ = s.sessions.DestroyAllSessions(r.Context(), user.ID)
+					http.Error(w, "forbidden: missing RBAC group membership", http.StatusForbidden)
+					return
+				}
+				next(w, r, user, sess)
+				return
+			}
+		}
+
+		user, sess, err := s.sessions.Authenticate(r.Context(), r)
+		if err != nil {
+			if errors.Is(err, auth.ErrNoSession) {
+				http.Redirect(w, r, "/login", http.StatusSeeOther)
+				return
+			}
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if !user.InRBACGroup && r.URL.Path != "/auth/logout" {
+			_ = s.sessions.DestroyAllSessions(r.Context(), user.ID)
+			http.Error(w, "forbidden: missing RBAC group membership", http.StatusForbidden)
+			return
+		}
+		next(w, r, user, sess)
+	}
+}
+
+func (s *Server) requireAdmin(next func(http.ResponseWriter, *http.Request, db.User, db.Session)) http.HandlerFunc {
+	return s.requireSession(func(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
+		if !user.IsAdmin {
+			http.Error(w, "forbidden: admin required", http.StatusForbidden)
+			return
+		}
+		next(w, r, user, sess)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(payload))
+}
+
+func logWarn(logger *slog.Logger, msg string, err error) {
+	if logger != nil && err != nil {
+		logger.Warn(msg, "error", err.Error())
+	}
+}

@@ -1,0 +1,504 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"math"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/jstillwa/mailchute/internal/ir"
+)
+
+var now = time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+func template(t *testing.T, id string) *ir.Workflow {
+	t.Helper()
+	w, err := ir.Template(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+// singleRule builds root rule -> yes: archive / no: keep_inbox.
+func singleRule(field ir.RuleField, value string) *ir.Workflow {
+	return &ir.Workflow{IRVersion: ir.Version, RootID: "r", Nodes: map[ir.NodeID]*ir.Node{
+		"r":   {ID: "r", Type: ir.TypeRule, Title: "check", Rule: &ir.Rule{Field: field, Value: value, YesNextID: "yes", NoNextID: "no"}},
+		"yes": {ID: "yes", Type: ir.TypeAction, Title: "Archive", Action: &ir.Action{Placement: ir.PlacementArchive}},
+		"no":  {ID: "no", Type: ir.TypeAction, Title: "Keep", Action: &ir.Action{Placement: ir.PlacementKeepInbox}},
+	}}
+}
+
+func fixedDecider(ans DeciderAnswer) DeciderFunc {
+	return func(context.Context, *ir.Node, Email) (DeciderAnswer, error) { return ans, nil }
+}
+
+func mustTrace(t *testing.T, w *ir.Workflow, e Email, deps Deps) Result {
+	t.Helper()
+	res, err := Trace(context.Background(), w, e, deps)
+	if err != nil {
+		t.Fatalf("Trace: %v", err)
+	}
+	return res
+}
+
+func TestRuleFields(t *testing.T) {
+	base := Email{
+		FromAddress:    "Elena.Park@Mail.Example.com",
+		To:             []string{"me@example.com"},
+		Cc:             []string{"IT-Team@example.com"},
+		Subject:        "Accepted: Invoice #4821 for Q3",
+		Body:           "Thanks for your order. Click here to Unsubscribe from these notices.",
+		HasAttachments: true,
+		ReceivedAt:     now.Add(-10 * 24 * time.Hour),
+		ConversationID: "conv-1",
+	}
+	route := ThreadRoute{OriginNodeID: "n_act", DestinationFolder: "Receipts", WorkflowVersionID: 3}
+	lookup := func(_ context.Context, id string) (ThreadRoute, bool, error) {
+		return route, id == "conv-1", nil
+	}
+	galLookup := func(_ context.Context, ref, sender string) (bool, error) {
+		return ref == "dept:Leadership" && strings.EqualFold(sender, "Elena.Park@Mail.Example.com"), nil
+	}
+	cases := []struct {
+		field ir.RuleField
+		value string
+		email func(e *Email)
+		want  bool
+		term  string
+	}{
+		{ir.FieldFrom, "nobody@x.y, elena.park@", nil, true, "elena.park@"},
+		{ir.FieldFrom, "boss@example.com", nil, false, ""},
+		{ir.FieldFromGroup, "dept:Leadership", nil, true, "Elena.Park@Mail.Example.com"},
+		{ir.FieldFromGroup, "dept:Finance", nil, false, ""},
+		{ir.FieldDomain, "example.com", nil, true, "example.com"},
+		{ir.FieldDomain, "@mail.example.com", nil, true, "@mail.example.com"},
+		{ir.FieldDomain, "ample.com", nil, false, ""},
+		{ir.FieldToCc, "it-team@", nil, true, "it-team@"},
+		{ir.FieldToCc, "ceo@", nil, false, ""},
+		{ir.FieldSubjectContains, "receipt, invoice", nil, true, "invoice"},
+		{ir.FieldSubjectContains, "receipt", nil, false, ""},
+		{ir.FieldSubjectStarts, "accepted:", func(e *Email) { e.Subject = "  " + e.Subject }, true, "accepted:"},
+		{ir.FieldSubjectStarts, "invoice", nil, false, ""},
+		{ir.FieldSubjectRegex, `Invoice #\d+`, nil, true, "Invoice #4821"},
+		{ir.FieldSubjectRegex, `(?i)^invoice`, nil, false, ""},
+		{ir.FieldIsRSVP, "", nil, true, "Accepted"},
+		{ir.FieldIsRSVP, "", func(e *Email) { e.Subject = "Re: Accepted: x" }, false, ""},
+		{ir.FieldIsRSVP, "", func(e *Email) { e.Subject = "Tentatively Accepted: Sync" }, true, "Tentatively Accepted"},
+		{ir.FieldHasAttachment, "", nil, true, ""},
+		{ir.FieldHasAttachment, "", func(e *Email) { e.HasAttachments = false }, false, ""},
+		{ir.FieldHasUnsubscribe, "", nil, true, "unsubscribe"},
+		{ir.FieldHasUnsubscribe, "", func(e *Email) { e.Body = "hi"; e.HasListUnsubscribe = true }, true, ""},
+		{ir.FieldHasUnsubscribe, "", func(e *Email) { e.Body = "hi" }, false, ""},
+		{ir.FieldAgeDays, "7", nil, true, ""},
+		{ir.FieldAgeDays, "11", nil, false, ""},
+		{ir.FieldPreviewContains, "unsubscribe", nil, true, "unsubscribe"},
+		{ir.FieldPreviewContains, "late word", func(e *Email) { e.Body = strings.Repeat("é", 400) + " late word" }, false, ""},
+		{ir.FieldKnownThread, "", nil, true, ""},
+		{ir.FieldKnownThread, "", func(e *Email) { e.ConversationID = "conv-2" }, false, ""},
+		{ir.FieldKnownThread, "", func(e *Email) { e.ConversationID = "" }, false, ""},
+	}
+	covered := map[ir.RuleField]bool{}
+	for _, c := range cases {
+		covered[c.field] = true
+		e := base
+		if c.email != nil {
+			c.email(&e)
+		}
+		res := mustTrace(t, singleRule(c.field, c.value), e, Deps{Now: now, KnownThread: lookup, GALMemberLookup: galLookup})
+		step := res.Steps[0]
+		if got := step.BranchID == ir.BranchYes; got != c.want {
+			t.Errorf("%s %q: matched=%v want %v (%s)", c.field, c.value, got, c.want, step.Reason)
+			continue
+		}
+		if c.term != "" && !slices.Equal(step.MatchedTerms, []string{c.term}) {
+			t.Errorf("%s %q: terms=%q want %q", c.field, c.value, step.MatchedTerms, c.term)
+		}
+		wantField := c.field
+		if c.field == ir.FieldFromGroup && c.want {
+			wantField = ir.FieldFrom
+		}
+		if step.MatchedField != wantField {
+			t.Errorf("%s: matched_field=%q want %q", c.field, step.MatchedField, wantField)
+		}
+	}
+	for _, f := range ir.RuleFields {
+		if !covered[f] {
+			t.Errorf("rule field %s not covered", f)
+		}
+	}
+}
+
+func TestMultiSenderFromAndFromGroupFailClosed(t *testing.T) {
+	// Multi-address FieldFrom matches any listed sender and marks matched term.
+	wMulti := singleRule(ir.FieldFrom, "alice@example.com, bob@example.com, carol@example.com")
+	res := mustTrace(t, wMulti, Email{FromAddress: "Bob@Example.com"}, Deps{})
+	if res.Steps[0].BranchID != ir.BranchYes || res.Steps[0].MatchedField != ir.FieldFrom ||
+		!slices.Equal(res.Steps[0].MatchedTerms, []string{"bob@example.com"}) {
+		t.Fatalf("unexpected multi-sender match: %+v", res.Steps[0])
+	}
+	spans := BuildMarkedText("Bob@Example.com", res.Steps[0].MatchedTerms)
+	if len(spans) != 1 || !spans[0].Marked {
+		t.Fatalf("expected From address marked, got %+v", spans)
+	}
+
+	// FieldFromGroup fails closed when GALMemberLookup is nil.
+	wGrp := singleRule(ir.FieldFromGroup, "dept:Software Engineering")
+	resNil := mustTrace(t, wGrp, Email{FromAddress: "dev@example.com"}, Deps{})
+	if resNil.Steps[0].BranchID != ir.BranchNo {
+		t.Fatalf("expected nil GALMemberLookup to fail closed to No, got %+v", resNil.Steps[0])
+	}
+}
+
+func TestAgeDaysNeedsClock(t *testing.T) {
+	_, err := Trace(context.Background(), singleRule(ir.FieldAgeDays, "1"), Email{ReceivedAt: now}, Deps{})
+	if !errors.Is(err, ErrNoClock) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestKnownThreadFollowsRouteOnOpenLane(t *testing.T) {
+	w := singleRule(ir.FieldKnownThread, "")
+	w.Nodes["r"].Rule.YesNextID = ""
+	delete(w.Nodes, "yes")
+	route := ThreadRoute{OriginNodeID: "n_old", DestinationFolder: "Projects/Alpha", WorkflowVersionID: 7}
+	lookup := func(context.Context, string) (ThreadRoute, bool, error) { return route, true, nil }
+	res := mustTrace(t, w, Email{ConversationID: "c"}, Deps{KnownThread: lookup})
+	e := res.Effects
+	if e.Placement != ir.PlacementMoveFolder || e.Folder != "Projects/Alpha" || e.FollowedThread == nil || *e.FollowedThread != route {
+		t.Fatalf("effects = %+v", e)
+	}
+	if len(res.Steps) != 2 || res.Steps[1].BranchID != BranchFollowThread || res.Steps[0].Thread == nil {
+		t.Fatalf("steps = %+v", res.Steps)
+	}
+	for folder, want := range map[string]ir.Placement{"Inbox": ir.PlacementKeepInbox, "archive": ir.PlacementArchive, "Deleted Items": ir.PlacementDelete} {
+		route.DestinationFolder = folder
+		if got := mustTrace(t, w, Email{ConversationID: "c"}, Deps{KnownThread: lookup}).Effects.Placement; got != want {
+			t.Errorf("%s -> %s, want %s", folder, got, want)
+		}
+	}
+
+	// A wired Yes lane wins over the route.
+	wired := singleRule(ir.FieldKnownThread, "")
+	res = mustTrace(t, wired, Email{ConversationID: "c"}, Deps{KnownThread: lookup})
+	if res.Effects.Placement != ir.PlacementArchive || res.Effects.FollowedThread != nil {
+		t.Fatalf("wired effects = %+v", res.Effects)
+	}
+
+	boom := errors.New("db down")
+	failing := func(context.Context, string) (ThreadRoute, bool, error) { return ThreadRoute{}, false, boom }
+	if _, err := Trace(context.Background(), w, Email{ConversationID: "c"}, Deps{KnownThread: failing}); !errors.Is(err, boom) {
+		t.Fatalf("lookup error = %v", err)
+	}
+}
+
+func TestEmptyWorkflowStaysInInbox(t *testing.T) {
+	for _, w := range []*ir.Workflow{nil, template(t, "empty")} {
+		res := mustTrace(t, w, Email{}, Deps{})
+		if res.Effects.Placement != ir.PlacementKeepInbox || res.Effects.Folder != "Inbox" || len(res.Steps) != 0 {
+			t.Fatalf("effects = %+v", res.Effects)
+		}
+		if !strings.Contains(res.Summary, "stays safely in Inbox") {
+			t.Fatalf("summary = %q", res.Summary)
+		}
+	}
+}
+
+func TestChoiceDecider(t *testing.T) {
+	w := template(t, "boss_jev")
+	email := Email{FromAddress: "orders@amazon.com", Subject: "Your order shipped"}
+	cases := []struct {
+		name   string
+		ans    DeciderAnswer
+		branch string
+		folder string
+	}{
+		{"confident bucket", DeciderAnswer{BucketID: "b_receipts", Confidence: 0.9}, "b_receipts", "Receipts & Bills"},
+		{"below balanced cutoff", DeciderAnswer{BucketID: "b_receipts", Confidence: 0.49}, ir.BranchOther, "Inbox"},
+		{"unknown bucket", DeciderAnswer{BucketID: "b_hacked", Confidence: 1}, ir.BranchOther, "Inbox"},
+		{"explicit other", DeciderAnswer{BucketID: "other", Confidence: 1}, ir.BranchOther, "Inbox"},
+		{"NaN confidence", DeciderAnswer{BucketID: "b_receipts", Confidence: math.NaN()}, ir.BranchOther, "Inbox"},
+	}
+	for _, c := range cases {
+		res := mustTrace(t, w, email, Deps{Decide: fixedDecider(c.ans)})
+		step := res.Steps[1]
+		if step.BranchID != c.branch || res.Effects.Folder != c.folder {
+			t.Errorf("%s: branch=%s folder=%s", c.name, step.BranchID, res.Effects.Folder)
+		}
+	}
+	w.Nodes["n_dec_main"].Decider.Caution = ir.CautionAssertive
+	res := mustTrace(t, w, email, Deps{Decide: fixedDecider(DeciderAnswer{BucketID: "b_news", Confidence: 0.4})})
+	if res.Steps[1].BranchID != "b_news" {
+		t.Fatalf("assertive cutoff: %s", res.Steps[1].BranchID)
+	}
+	w.Nodes["n_dec_main"].Decider.Caution = ir.CautionCautious
+	res = mustTrace(t, w, email, Deps{Decide: fixedDecider(DeciderAnswer{BucketID: "b_news", Confidence: 0.69,
+		Probabilities: map[string]float64{"b_news": 0.69, "b_receipts": 0.2, "b_quotes": 7}})})
+	if res.Steps[1].BranchID != ir.BranchOther {
+		t.Fatalf("cautious cutoff: %s", res.Steps[1].BranchID)
+	}
+	if s := res.Steps[1].Scores; len(s) != 2 || s[0].Name != "Newsletters" || s[0].Pct != 69 {
+		t.Fatalf("scores = %+v (out-of-range probability must be dropped)", s)
+	}
+}
+
+func TestYesNoAndScaleDeciders(t *testing.T) {
+	w := template(t, "boss_jev")
+	calls := 0
+	decide := func(_ context.Context, n *ir.Node, _ Email) (DeciderAnswer, error) {
+		calls++
+		if n.Decider.Mode == ir.ModeChoice {
+			return DeciderAnswer{BucketID: "b_quotes", Confidence: 0.8, Provider: "typesafe_jev", Model: "jev-1", InputTokens: 100, OutputTokens: 2}, nil
+		}
+		return DeciderAnswer{Probability: 0.55, Provider: "typesafe_jev", Model: "jev-1", InputTokens: 50, OutputTokens: 1}, nil
+	}
+	res := mustTrace(t, w, Email{Subject: "Quote"}, Deps{Decide: decide})
+	if res.Effects.Placement != ir.PlacementKeepInbox || res.Steps[2].BranchID != ir.BranchYes {
+		t.Fatalf("threshold 55 at p=0.55 must be yes: %+v", res.Steps[2])
+	}
+	if res.Usage.InputTokens != 150 || res.Usage.OutputTokens != 3 || res.Usage.Model != "jev-1" || calls != 2 {
+		t.Fatalf("usage = %+v calls=%d", res.Usage, calls)
+	}
+	if !slices.Equal(res.Effects.Categories, []string{"Needs Approval"}) || !res.Effects.Flag {
+		t.Fatalf("effects = %+v", res.Effects)
+	}
+
+	for _, p := range []float64{-0.1, 1.5, math.NaN()} {
+		bad := func(_ context.Context, n *ir.Node, _ Email) (DeciderAnswer, error) {
+			if n.Decider.Mode == ir.ModeChoice {
+				return DeciderAnswer{BucketID: "b_quotes", Confidence: 0.8}, nil
+			}
+			return DeciderAnswer{Probability: p}, nil
+		}
+		res, err := Trace(context.Background(), w, Email{}, Deps{Decide: bad})
+		var de *DeciderError
+		if !errors.As(err, &de) || de.NodeID != "n_dec_approve" || !errors.Is(err, ErrInvalidAnswer) {
+			t.Fatalf("p=%v err = %v", p, err)
+		}
+		if len(res.Steps) != 2 {
+			t.Fatalf("partial steps = %d", len(res.Steps))
+		}
+	}
+
+	scale := template(t, "urgency_scale")
+	for rating, want := range map[int]string{1: "low", 2: "low", 3: "high", 4: "high"} {
+		res, err := Trace(context.Background(), scale, Email{}, Deps{Decide: func(_ context.Context, n *ir.Node, _ Email) (DeciderAnswer, error) {
+			if n.Decider.Mode == ir.ModeScale {
+				return DeciderAnswer{Rating: rating}, nil
+			}
+			return DeciderAnswer{BucketID: "ub_fyi", Confidence: 0.9}, nil
+		}})
+		if err != nil || res.Steps[0].BranchID != want {
+			t.Fatalf("rating %d: branch=%s err=%v", rating, res.Steps[0].BranchID, err)
+		}
+		if res.Steps[0].SureWord != "Rated "+string(rune('0'+rating))+" of 4" {
+			t.Fatalf("sure word = %q", res.Steps[0].SureWord)
+		}
+	}
+	for _, r := range []int{0, 5} {
+		_, err := Trace(context.Background(), scale, Email{}, Deps{Decide: fixedDecider(DeciderAnswer{Rating: r})})
+		if !errors.Is(err, ErrInvalidAnswer) {
+			t.Fatalf("rating %d err = %v", r, err)
+		}
+	}
+}
+
+func TestDeciderFailures(t *testing.T) {
+	w := template(t, "boss_jev")
+	email := Email{FromAddress: "vendor@x.y"}
+	_, err := Trace(context.Background(), w, email, Deps{})
+	if !errors.Is(err, ErrNoDecider) {
+		t.Fatalf("nil decider err = %v", err)
+	}
+	outage := errors.New("503")
+	res, err := Trace(context.Background(), w, email, Deps{Decide: func(context.Context, *ir.Node, Email) (DeciderAnswer, error) {
+		return DeciderAnswer{}, outage
+	}})
+	if !errors.Is(err, outage) || len(res.Steps) != 1 || res.Effects.Placement != ir.PlacementKeepInbox {
+		t.Fatalf("outage: err=%v steps=%d effects=%+v", err, len(res.Steps), res.Effects)
+	}
+	// Deterministic rules alone never call the decider.
+	res = mustTrace(t, w, Email{FromAddress: "elena@example.com"}, Deps{})
+	if res.Effects.Placement != ir.PlacementKeepInbox || !res.Effects.Flag || !res.Effects.TrackThread || res.Effects.TrackNodeID != "n_act_boss" {
+		t.Fatalf("boss effects = %+v", res.Effects)
+	}
+}
+
+func TestStackableActions(t *testing.T) {
+	w := &ir.Workflow{IRVersion: ir.Version, RootID: "tag1", Nodes: map[ir.NodeID]*ir.Node{
+		"tag1": {ID: "tag1", Type: ir.TypeAction, Title: "Tag", Action: &ir.Action{Placement: ir.PlacementNone, Category: "Vendor", Flag: true, ContinueNext: true, NextID: "tag2"}},
+		"tag2": {ID: "tag2", Type: ir.TypeAction, Title: "Tag", Action: &ir.Action{Placement: ir.PlacementNone, Category: "Vendor", MarkRead: true, ContinueNext: true, NextID: "tag3"}},
+		"tag3": {ID: "tag3", Type: ir.TypeAction, Title: "Tag", Action: &ir.Action{Placement: ir.PlacementNone, Category: "Paid", ContinueNext: true, NextID: "move"}},
+		"move": {ID: "move", Type: ir.TypeAction, Title: "Move", Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Bills", TrackThread: true,
+			ContinueNext: true, NextID: "never"}}, // invalid IR: placements stay terminal anyway
+		"never": {ID: "never", Type: ir.TypeAction, Title: "Never", Action: &ir.Action{Placement: ir.PlacementDelete}},
+	}}
+	res := mustTrace(t, w, Email{}, Deps{})
+	e := res.Effects
+	if e.Placement != ir.PlacementMoveFolder || e.Folder != "Bills" || !e.Flag || !e.MarkRead || !e.TrackThread || e.TrackNodeID != "move" {
+		t.Fatalf("effects = %+v", e)
+	}
+	if !slices.Equal(e.Categories, []string{"Vendor", "Paid"}) {
+		t.Fatalf("categories = %v", e.Categories)
+	}
+	if len(res.Steps) != 4 || res.Steps[3].BranchID != BranchStop || res.Steps[0].BranchID != ir.BranchContinue {
+		t.Fatalf("steps = %+v", res.Steps)
+	}
+	if res.Summary != "Moves to Bills · Tag: Vendor, Paid · Flagged · Marked read" {
+		t.Fatalf("summary = %q", res.Summary)
+	}
+
+	// A modifier chain that ends on an open lane still stays in Inbox.
+	w.Nodes["tag3"].Action.NextID = ""
+	res = mustTrace(t, w, Email{}, Deps{})
+	if res.Effects.Placement != ir.PlacementKeepInbox || len(res.Effects.Categories) != 2 {
+		t.Fatalf("open-lane effects = %+v", res.Effects)
+	}
+}
+
+func TestPlacementsAndSummaries(t *testing.T) {
+	for p, want := range map[ir.Placement]string{
+		ir.PlacementArchive:   "Archived",
+		ir.PlacementDelete:    "Moved to Deleted Items",
+		ir.PlacementKeepInbox: "Stays in Inbox",
+	} {
+		w := singleRule(ir.FieldHasAttachment, "")
+		w.Nodes["yes"].Action.Placement = p
+		res := mustTrace(t, w, Email{HasAttachments: true}, Deps{})
+		if res.Summary != want || res.Effects.Placement != p {
+			t.Errorf("%s: summary=%q placement=%s", p, res.Summary, res.Effects.Placement)
+		}
+	}
+}
+
+func TestCycleAndShapeGuards(t *testing.T) {
+	w := &ir.Workflow{IRVersion: ir.Version, RootID: "a", Nodes: map[ir.NodeID]*ir.Node{
+		"a": {ID: "a", Type: ir.TypeRule, Title: "a", Rule: &ir.Rule{Field: ir.FieldHasAttachment, YesNextID: "b", NoNextID: "b"}},
+		"b": {ID: "b", Type: ir.TypeRule, Title: "b", Rule: &ir.Rule{Field: ir.FieldHasAttachment, YesNextID: "a", NoNextID: "a"}},
+	}}
+	if _, err := Trace(context.Background(), w, Email{}, Deps{}); !errors.Is(err, ErrCycle) {
+		t.Fatalf("cycle err = %v", err)
+	}
+	bad := &ir.Workflow{IRVersion: ir.Version, RootID: "x", Nodes: map[ir.NodeID]*ir.Node{"x": {ID: "x", Type: ir.TypeDecider}}}
+	if _, err := Trace(context.Background(), bad, Email{}, Deps{}); !errors.Is(err, ErrUnknownNodeShape) {
+		t.Fatalf("shape err = %v", err)
+	}
+	dangling := singleRule(ir.FieldHasAttachment, "")
+	delete(dangling.Nodes, "yes")
+	res := mustTrace(t, dangling, Email{HasAttachments: true}, Deps{})
+	if res.Effects.Placement != ir.PlacementKeepInbox {
+		t.Fatalf("dangling lane effects = %+v", res.Effects)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Trace(ctx, template(t, "boss_jev"), Email{}, Deps{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled err = %v", err)
+	}
+}
+
+func TestTemplatesTraceEndToEnd(t *testing.T) {
+	w := template(t, "it_ops")
+	res := mustTrace(t, w, Email{Subject: "Your payment was declined"}, Deps{})
+	if res.Effects.Categories[0] != "Urgent Guard" || res.Steps[0].MatchedTerms[0] != "payment was declined" {
+		t.Fatalf("guard: %+v", res)
+	}
+	res = mustTrace(t, w, Email{Subject: "Declined: Weekly sync"}, Deps{})
+	if res.Effects.Folder != "Calendar Responses" || res.Effects.TrackThread {
+		t.Fatalf("rsvp: %+v", res.Effects)
+	}
+	data, err := json.Marshal(res)
+	if err != nil || !strings.Contains(string(data), `"matched_field":"is_rsvp"`) {
+		t.Fatalf("trace json: %s %v", data, err)
+	}
+}
+
+func spansText(spans []TextSpan) string {
+	var b strings.Builder
+	for _, s := range spans {
+		b.WriteString(s.Text)
+	}
+	return b.String()
+}
+
+func marked(spans []TextSpan) []string {
+	var out []string
+	for _, s := range spans {
+		if s.Marked {
+			out = append(out, s.Text)
+		}
+	}
+	return out
+}
+
+func TestBuildMarkedText(t *testing.T) {
+	cases := []struct {
+		name  string
+		text  string
+		terms []string
+		want  []string
+	}{
+		{"case-insensitive", "Invoice paid; INVOICE attached", []string{"invoice"}, []string{"Invoice", "INVOICE"}},
+		{"longest term wins", "payment was declined", []string{"payment", "payment was declined"}, []string{"payment was declined"}},
+		{"overlap merges", "abcdef", []string{"abcd", "cdef"}, []string{"abcd"}},
+		{"adjacent merges", "foobar", []string{"foo", "bar"}, []string{"foobar"}},
+		{"empty and blank terms ignored", "anything", []string{"", "  ", "\t"}, nil},
+		{"regex metachars literal", "cost (USD) $5.00?", []string{"(usd)", "$5.00?"}, []string{"(USD)", "$5.00?"}},
+		{"multibyte", "Café crème — Ünïcödé 🚀 launch", []string{"crème", "ünïcödé", "🚀"}, []string{"crème", "Ünïcödé", "🚀"}},
+		{"absent term", "hello", []string{"bye"}, nil},
+		{"dotted capital I", "İstanbul office", []string{"office"}, []string{"office"}},
+	}
+	for _, c := range cases {
+		spans := BuildMarkedText(c.text, c.terms)
+		if got := marked(spans); !slices.Equal(got, c.want) {
+			t.Errorf("%s: marked=%q want %q", c.name, got, c.want)
+		}
+		if spansText(spans) != c.text {
+			t.Errorf("%s: spans do not reassemble text", c.name)
+		}
+	}
+	if got := BuildMarkedText("", []string{"x"}); got != nil {
+		t.Fatalf("empty text = %v", got)
+	}
+	invalid := "ok \xff\xfe bad"
+	spans := BuildMarkedText(invalid, []string{"bad"})
+	for _, s := range spans {
+		if !utf8.ValidString(s.Text) {
+			t.Fatalf("span %q is not valid UTF-8", s.Text)
+		}
+	}
+	if marked(spans)[0] != "bad" {
+		t.Fatalf("invalid utf8 spans = %v", spans)
+	}
+	many := make([]string, 100)
+	for i := range many {
+		many[i] = strings.Repeat("z", i+1)
+	}
+	if got := BuildMarkedText("zzz", many); len(got) != 1 || !got[0].Marked {
+		t.Fatalf("term cap spans = %v", got)
+	}
+}
+
+func FuzzBuildMarkedText(f *testing.F) {
+	f.Add("Café crème 🚀", "crème")
+	f.Add("aaaa", "")
+	f.Add("\xff\xfeİ", "i")
+	f.Fuzz(func(t *testing.T, text, term string) {
+		spans := BuildMarkedText(text, []string{term, strings.ToUpper(term)})
+		if spansText(spans) != strings.ToValidUTF8(text, "\uFFFD") {
+			t.Fatalf("spans lost text")
+		}
+		for i, s := range spans {
+			if s.Text == "" || !utf8.ValidString(s.Text) {
+				t.Fatalf("bad span %q", s.Text)
+			}
+			if i > 0 && spans[i-1].Marked == s.Marked {
+				t.Fatalf("adjacent spans with same mark state")
+			}
+		}
+	})
+}

@@ -1,0 +1,1 @@
+{"error":{"message":"* CreateDecisionRequest.questions[n].choice.criteria: missing field.\n* CreateDecisionRequest.questions[n].choice.criteria: must have between 2 and 255 options\n","code":"invalid_request"}}

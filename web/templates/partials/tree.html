@@ -1,0 +1,435 @@
+{{define "tree"}}
+<ul class="tree">
+  <li class="t-node t-start">
+    <article class="peg peg--start" data-node-id="start">
+      <h2 class="peg-heading"><span class="peg-kind">Start</span><span class="peg-title">Incoming Email</span></h2>
+      <p class="peg-summary">Every new email enters here.</p>
+    </article>
+    <ul class="lanes">
+      <li class="lane" data-parent-id="start" data-branch-id="root">
+        {{if .Root}}
+        <ul class="subtree">
+          {{template "tree_node" .Root}}
+        </ul>
+        {{else}}
+        <div class="lane-open">
+          <details class="add-slot" open>
+            <summary class="add-step">+ Add first step</summary>
+            <div class="add-menu">
+              <p class="add-menu-title">Choose your first step</p>
+              <form method="post" action="/draft/nodes" hx-post="/draft/nodes" hx-target="#board-fragment" hx-swap="outerHTML">
+                <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+                <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
+                <input type="hidden" name="parent_id" value="">
+                <input type="hidden" name="branch_id" value="">
+                <button class="add-kind" type="submit" name="kind" value="rule"><span class="add-kind-name">Rule Check</span><span class="add-kind-desc">Check sender, domain, subject, or thread.</span></button>
+                <button class="add-kind add-kind--ai" type="submit" name="kind" value="choice"><span class="add-kind-name">AI Pick One</span><span class="add-kind-desc">AI picks one folder from your buckets.</span></button>
+                <button class="add-kind add-kind--ai" type="submit" name="kind" value="yesno"><span class="add-kind-name">AI Yes / No</span><span class="add-kind-desc">AI answers one plain Yes/No question.</span></button>
+                <button class="add-kind add-kind--ai" type="submit" name="kind" value="scale"><span class="add-kind-name">AI Urgency Scale</span><span class="add-kind-desc">AI rates urgency and splits urgent vs. normal.</span></button>
+                <button class="add-kind add-kind--action" type="submit" name="kind" value="action"><span class="add-kind-name">Action</span><span class="add-kind-desc">Move to a folder, keep in Inbox, archive, or tag.</span></button>
+              </form>
+            </div>
+          </details>
+        </div>
+        {{end}}
+      </li>
+    </ul>
+  </li>
+</ul>
+{{end}}
+
+{{define "tree_node"}}
+<li class="t-node">
+  <div class="insert-slot">
+    <details class="add-slot">
+      <summary class="insert-step" title="Insert a new step right above {{.Node.Title}}.">+ Insert step</summary>
+      <div class="add-menu">
+        <p class="add-menu-title">Insert step above {{.Node.Title}}</p>
+        <form method="post" action="/draft/nodes/{{.Node.ID}}/insert-before" hx-post="/draft/nodes/{{.Node.ID}}/insert-before" hx-target="#board-fragment" hx-swap="outerHTML">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
+          <button class="add-kind" type="submit" name="kind" value="rule"><span class="add-kind-name">Rule Check</span><span class="add-kind-desc">Existing step goes on No lane.</span></button>
+          <button class="add-kind add-kind--ai" type="submit" name="kind" value="choice"><span class="add-kind-name">AI Pick One</span><span class="add-kind-desc">Existing step goes on Other / Unsure lane.</span></button>
+          <button class="add-kind add-kind--ai" type="submit" name="kind" value="yesno"><span class="add-kind-name">AI Yes / No</span><span class="add-kind-desc">Existing step goes on No lane.</span></button>
+          <button class="add-kind add-kind--ai" type="submit" name="kind" value="scale"><span class="add-kind-name">AI Urgency Scale</span><span class="add-kind-desc">Existing step goes on Low lane.</span></button>
+          <button class="add-kind add-kind--action" type="submit" name="kind" value="action"><span class="add-kind-name">Modify &amp; continue</span><span class="add-kind-desc">Tag/flag/mark read, then continue here.</span></button>
+        </form>
+      </div>
+    </details>
+  </div>
+
+  <article class="peg peg--{{.Family}}{{if .IsOpen}} is-open{{end}}" id="node-{{.Node.ID}}" data-node-id="{{.Node.ID}}" data-bin-paths="{{.BinPathsAttr}}">
+    <h3 class="peg-heading">
+      <a class="peg-toggle" href="{{if .IsOpen}}/?#node-{{.Node.ID}}{{else}}/?edit={{.Node.ID}}#node-{{.Node.ID}}{{end}}" title="{{if .IsOpen}}Collapse this card's editor.{{else}}Click to edit this card's settings.{{end}}">
+        <span class="peg-kind">{{.KindLabel}}</span>
+        <span class="peg-title">{{.Node.Title}}</span>
+      </a>
+    </h3>
+    <p class="peg-summary">{{.Summary}}</p>
+
+    {{if .IsOpen}}
+    <div class="peg-editor">
+      {{if .IsRule}}
+      <form class="editor-form" method="post" action="/draft/nodes/{{.Node.ID}}" hx-post="/draft/nodes/{{.Node.ID}}" hx-target="#board-fragment" hx-swap="outerHTML">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
+        <div class="field">
+          <label for="title-{{.Node.ID}}">Step title</label>
+          <input id="title-{{.Node.ID}}" name="title" type="text" value="{{.Node.Title}}"{{if index .FieldErrors "title"}} aria-invalid="true" aria-errormessage="err-title-{{.Node.ID}}"{{end}} required>
+          {{if index .FieldErrors "title"}}<p class="field-error" id="err-title-{{.Node.ID}}">{{index .FieldErrors "title"}}</p>{{end}}
+        </div>
+        <div class="field">
+          <label for="field-{{.Node.ID}}">Check what</label>
+          <select id="field-{{.Node.ID}}" name="field" class="js-rule-field-select" data-node-id="{{.Node.ID}}"{{if index .FieldErrors "field"}} aria-invalid="true" aria-errormessage="err-field-{{.Node.ID}}"{{end}}>
+            {{range .RuleFields}}
+            <option value="{{.Value}}"{{if eq $.Node.Rule.Field .Value}} selected{{end}}>{{.Label}}</option>
+            {{end}}
+          </select>
+          {{if index .FieldErrors "field"}}<p class="field-error" id="err-field-{{.Node.ID}}">{{index .FieldErrors "field"}}</p>{{end}}
+        </div>
+
+        {{if eq .Node.Rule.Field "from"}}
+        <div class="field">
+          <span class="field-label">Matched senders</span>
+          <ul class="sender-chips" id="sender-chips-{{.Node.ID}}" aria-label="Matched sender addresses">
+            {{range .FromChips}}
+            <li class="sender-chip" data-email="{{.Email}}">
+              {{if .DisplayName}}<strong>{{.DisplayName}}</strong> <span class="mono">&lt;{{.Email}}&gt;</span>{{else}}<span class="mono">{{.Email}}</span>{{end}}
+              <button type="button" class="sender-chip-remove js-only" data-remove-sender="{{.Email}}" data-target-input="val-{{$.Node.ID}}" data-chips-list="sender-chips-{{$.Node.ID}}" aria-label="Remove {{.Email}}">×</button>
+            </li>
+            {{end}}
+          </ul>
+        </div>
+        <div class="field gal-picker js-only">
+          <label for="gal-q-{{.Node.ID}}">Search company directory or add any email</label>
+          <div class="gal-input-row">
+            <input id="gal-q-{{.Node.ID}}" type="search" name="q" list="gal-people-{{.Node.ID}}" placeholder="Type name or email (e.g., elena or billing@cdw.com)" autocomplete="off" hx-get="/gal/search?mode=from&amp;node={{.Node.ID}}" hx-trigger="input changed delay:200ms" hx-target="#gal-results-{{.Node.ID}}" hx-swap="innerHTML">
+            <button type="button" class="button-quiet button-sm" data-add-sender-from="gal-q-{{.Node.ID}}" data-target-input="val-{{.Node.ID}}" data-chips-list="sender-chips-{{.Node.ID}}">Add sender</button>
+          </div>
+          <datalist id="gal-people-{{.Node.ID}}">
+            {{range .GALUsers}}
+            <option value="{{.Email}}">{{.DisplayName}}{{if .Department}} ({{.Department}}){{end}}</option>
+            {{end}}
+          </datalist>
+          <div class="gal-results" id="gal-results-{{.Node.ID}}" hx-ignore></div>
+        </div>
+        <div class="field">
+          <label for="val-{{.Node.ID}}">Sender addresses (comma-separated)</label>
+          <input id="val-{{.Node.ID}}" name="value" type="text" value="{{.Node.Rule.Value}}"{{if index .FieldErrors "value"}} aria-invalid="true" aria-errormessage="err-value-{{.Node.ID}}"{{end}}>
+          {{if index .FieldErrors "value"}}<p class="field-error" id="err-value-{{.Node.ID}}">{{index .FieldErrors "value"}}</p>{{end}}
+          <span class="field-hint">Separate multiple addresses with commas.</span>
+        </div>
+        {{else if eq .Node.Rule.Field "from_group"}}
+        <div class="field">
+          <label for="val-{{.Node.ID}}">Department or group (GAL)</label>
+          {{if .GALGroupOptions}}
+          <select id="val-{{.Node.ID}}" name="value"{{if index .FieldErrors "value"}} aria-invalid="true" aria-errormessage="err-value-{{.Node.ID}}"{{end}}>
+            <option value="">Choose a department or group…</option>
+            {{range .GALGroupOptions}}
+            <option value="{{.Value}}"{{if eq $.Node.Rule.Value .Value}} selected{{end}}>{{.Label}}</option>
+            {{end}}
+          </select>
+          {{else}}
+          <input id="val-{{.Node.ID}}" name="value" type="text" value="{{.Node.Rule.Value}}" placeholder="dept:Software Engineering or group:..."{{if index .FieldErrors "value"}} aria-invalid="true" aria-errormessage="err-value-{{.Node.ID}}"{{end}}>
+          {{end}}
+          {{if index .FieldErrors "value"}}<p class="field-error" id="err-value-{{.Node.ID}}">{{index .FieldErrors "value"}}</p>{{end}}
+          <span class="field-hint">Matches emails sent by any member of this directory department or group.</span>
+        </div>
+        {{else}}
+        <div class="field">
+          <label for="val-{{.Node.ID}}">Matches</label>
+          <input id="val-{{.Node.ID}}" name="value" type="text" value="{{.Node.Rule.Value}}"{{if index .FieldErrors "value"}} aria-invalid="true" aria-errormessage="err-value-{{.Node.ID}}"{{end}}>
+          {{if index .FieldErrors "value"}}<p class="field-error" id="err-value-{{.Node.ID}}">{{index .FieldErrors "value"}}</p>{{end}}
+          <span class="field-hint">Comma-separated for addresses, domains, or subject words.</span>
+          {{if .GALGroupOptions}}
+          <label for="group-ref-{{.Node.ID}}">Or pick GAL group (if switching to From team / group)</label>
+          <select id="group-ref-{{.Node.ID}}" name="group_ref">
+            <option value="">—</option>
+            {{range .GALGroupOptions}}
+            <option value="{{.Value}}">{{.Label}}</option>
+            {{end}}
+          </select>
+          {{end}}
+        </div>
+        {{end}}
+        <div class="editor-actions">
+          <button class="button-primary button-sm" type="submit" title="Save changes to this rule check in your draft.">Save step</button>
+        </div>
+      </form>
+      {{end}}
+
+      {{if .IsChoice}}
+      <form class="editor-form" method="post" action="/draft/nodes/{{.Node.ID}}" hx-post="/draft/nodes/{{.Node.ID}}" hx-target="#board-fragment" hx-swap="outerHTML">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
+        <div class="field">
+          <label for="title-{{.Node.ID}}">Step title</label>
+          <input id="title-{{.Node.ID}}" name="title" type="text" value="{{.Node.Title}}"{{if index .FieldErrors "title"}} aria-invalid="true" aria-errormessage="err-title-{{.Node.ID}}"{{end}} required>
+          {{if index .FieldErrors "title"}}<p class="field-error" id="err-title-{{.Node.ID}}">{{index .FieldErrors "title"}}</p>{{end}}
+        </div>
+        <div class="field">
+          <label for="caution-{{.Node.ID}}">Caution level</label>
+          <select id="caution-{{.Node.ID}}" name="caution">
+            <option value="cautious"{{if eq .Node.Decider.Caution "cautious"}} selected{{end}}>Cautious (only files when very sure)</option>
+            <option value="balanced"{{if eq .Node.Decider.Caution "balanced"}} selected{{end}}>Balanced (Inbox-safe default)</option>
+            <option value="assertive"{{if eq .Node.Decider.Caution "assertive"}} selected{{end}}>Assertive (also files close calls)</option>
+          </select>
+        </div>
+        <div class="bucket-list">
+          {{range .Node.Decider.Buckets}}
+          <details class="bucket" open>
+            <summary>{{.Name}}</summary>
+            <div class="bucket-fields">
+              <input type="hidden" name="bucket_id" value="{{.ID}}">
+              <div class="field">
+                <label for="bname-{{.ID}}">Bucket name</label>
+                <input id="bname-{{.ID}}" name="bucket_name_{{.ID}}" type="text" value="{{.Name}}"{{if bucketErr $.FieldErrors .ID "name"}} aria-invalid="true" aria-errormessage="err-bname-{{.ID}}"{{end}} required>
+                {{if bucketErr $.FieldErrors .ID "name"}}<p class="field-error" id="err-bname-{{.ID}}">{{bucketErr $.FieldErrors .ID "name"}}</p>{{end}}
+              </div>
+              <div class="field">
+                <label for="bdesc-{{.ID}}">What belongs here</label>
+                <textarea id="bdesc-{{.ID}}" name="bucket_desc_{{.ID}}" rows="2"{{if bucketErr $.FieldErrors .ID "description"}} aria-invalid="true" aria-errormessage="err-bdesc-{{.ID}}"{{end}} required>{{.Description}}</textarea>
+                {{if bucketErr $.FieldErrors .ID "description"}}<p class="field-error" id="err-bdesc-{{.ID}}">{{bucketErr $.FieldErrors .ID "description"}}</p>{{end}}
+              </div>
+              <div class="field">
+                <label for="bex-{{.ID}}">Example email</label>
+                <input id="bex-{{.ID}}" name="bucket_example_{{.ID}}" type="text" value="{{.Example}}"{{if bucketErr $.FieldErrors .ID "example"}} aria-invalid="true" aria-errormessage="err-bex-{{.ID}}"{{end}}>
+                {{if bucketErr $.FieldErrors .ID "example"}}<p class="field-error" id="err-bex-{{.ID}}">{{bucketErr $.FieldErrors .ID "example"}}</p>{{end}}
+              </div>
+              <div class="field">
+                <label for="bnot-{{.ID}}">Doesn't belong here</label>
+                <input id="bnot-{{.ID}}" name="bucket_nothere_{{.ID}}" type="text" value="{{.NotHere}}"{{if bucketErr $.FieldErrors .ID "not_here"}} aria-invalid="true" aria-errormessage="err-bnot-{{.ID}}"{{end}}>
+                {{if bucketErr $.FieldErrors .ID "not_here"}}<p class="field-error" id="err-bnot-{{.ID}}">{{bucketErr $.FieldErrors .ID "not_here"}}</p>{{end}}
+              </div>
+            </div>
+          </details>
+          {{end}}
+        </div>
+        <p class="other-note">When unsure, emails always go to the <strong>Other / Unsure</strong> lane.</p>
+        <div class="editor-actions">
+          <button class="button-primary button-sm" type="submit" title="Save folder bucket descriptions and boundaries in your draft.">Save buckets</button>
+        </div>
+      </form>
+
+      <div class="bucket-list">
+        {{range .Node.Decider.Buckets}}
+        {{if gt (len $.Node.Decider.Buckets) 2}}
+        <form class="inline-form" method="post" action="/draft/nodes/{{$.Node.ID}}/buckets" hx-post="/draft/nodes/{{$.Node.ID}}/buckets" hx-target="#board-fragment" hx-swap="outerHTML">
+          <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+          <input type="hidden" name="draft_revision" value="{{$.DraftRevision}}">
+          <input type="hidden" name="op" value="delete">
+          <input type="hidden" name="bucket_id" value="{{.ID}}">
+          <button class="button-danger button-sm" type="submit" title="Remove this folder bucket and any steps attached to its lane.">Remove bucket {{.Name}}</button>
+        </form>
+        {{end}}
+        {{end}}
+        <form class="add-bucket" method="post" action="/draft/nodes/{{.Node.ID}}/buckets" hx-post="/draft/nodes/{{.Node.ID}}/buckets" hx-target="#board-fragment" hx-swap="outerHTML">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
+          <input type="hidden" name="op" value="add">
+          <div class="field">
+            <label for="newb-{{.Node.ID}}">New bucket name</label>
+            <input id="newb-{{.Node.ID}}" name="name" type="text" placeholder="e.g., Travel" required>
+          </div>
+          <button class="button-quiet button-sm" type="submit" title="Add another destination folder choice to this AI card.">+ Add bucket</button>
+        </form>
+      </div>
+      {{end}}
+
+      {{if .IsYesNo}}
+      <form class="editor-form" method="post" action="/draft/nodes/{{.Node.ID}}" hx-post="/draft/nodes/{{.Node.ID}}" hx-target="#board-fragment" hx-swap="outerHTML">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
+        <div class="field">
+          <label for="title-{{.Node.ID}}">Step title</label>
+          <input id="title-{{.Node.ID}}" name="title" type="text" value="{{.Node.Title}}"{{if index .FieldErrors "title"}} aria-invalid="true" aria-errormessage="err-title-{{.Node.ID}}"{{end}} required>
+          {{if index .FieldErrors "title"}}<p class="field-error" id="err-title-{{.Node.ID}}">{{index .FieldErrors "title"}}</p>{{end}}
+        </div>
+        <div class="field">
+          <label for="q-{{.Node.ID}}">Question</label>
+          <textarea id="q-{{.Node.ID}}" name="question" rows="2"{{if index .FieldErrors "question"}} aria-invalid="true" aria-errormessage="err-question-{{.Node.ID}}"{{end}} required>{{.Node.Decider.Question}}</textarea>
+          {{if index .FieldErrors "question"}}<p class="field-error" id="err-question-{{.Node.ID}}">{{index .FieldErrors "question"}}</p>{{end}}
+        </div>
+        <div class="field">
+          <label for="yesc-{{.Node.ID}}">What counts as Yes</label>
+          <textarea id="yesc-{{.Node.ID}}" name="yes_criteria" rows="2"{{if index .FieldErrors "yes_criteria"}} aria-invalid="true" aria-errormessage="err-yesc-{{.Node.ID}}"{{end}} required>{{.Node.Decider.YesCriteria}}</textarea>
+          {{if index .FieldErrors "yes_criteria"}}<p class="field-error" id="err-yesc-{{.Node.ID}}">{{index .FieldErrors "yes_criteria"}}</p>{{end}}
+        </div>
+        <div class="field">
+          <label for="noc-{{.Node.ID}}">What counts as No</label>
+          <textarea id="noc-{{.Node.ID}}" name="no_criteria" rows="2"{{if index .FieldErrors "no_criteria"}} aria-invalid="true" aria-errormessage="err-noc-{{.Node.ID}}"{{end}} required>{{.Node.Decider.NoCriteria}}</textarea>
+          {{if index .FieldErrors "no_criteria"}}<p class="field-error" id="err-noc-{{.Node.ID}}">{{index .FieldErrors "no_criteria"}}</p>{{end}}
+        </div>
+        <div class="field">
+          <label for="thresh-{{.Node.ID}}">Yes certainty threshold (%)</label>
+          <input id="thresh-{{.Node.ID}}" name="threshold" type="number" min="30" max="90" value="{{.Node.Decider.Threshold}}"{{if index .FieldErrors "threshold"}} aria-invalid="true" aria-errormessage="err-thresh-{{.Node.ID}}"{{end}} required>
+          {{if index .FieldErrors "threshold"}}<p class="field-error" id="err-thresh-{{.Node.ID}}">{{index .FieldErrors "threshold"}}</p>{{end}}
+        </div>
+        <div class="editor-actions">
+          <button class="button-primary button-sm" type="submit" title="Save this Yes/No check in your draft.">Save Yes/No check</button>
+        </div>
+      </form>
+      {{end}}
+
+      {{if .IsScale}}
+      <form class="editor-form" method="post" action="/draft/nodes/{{.Node.ID}}" hx-post="/draft/nodes/{{.Node.ID}}" hx-target="#board-fragment" hx-swap="outerHTML">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
+        <div class="field">
+          <label for="title-{{.Node.ID}}">Step title</label>
+          <input id="title-{{.Node.ID}}" name="title" type="text" value="{{.Node.Title}}"{{if index .FieldErrors "title"}} aria-invalid="true" aria-errormessage="err-title-{{.Node.ID}}"{{end}} required>
+          {{if index .FieldErrors "title"}}<p class="field-error" id="err-title-{{.Node.ID}}">{{index .FieldErrors "title"}}</p>{{end}}
+        </div>
+        <div class="field">
+          <label for="q-{{.Node.ID}}">Question</label>
+          <input id="q-{{.Node.ID}}" name="question" type="text" value="{{.Node.Decider.Question}}"{{if index .FieldErrors "question"}} aria-invalid="true" aria-errormessage="err-question-{{.Node.ID}}"{{end}} required>
+          {{if index .FieldErrors "question"}}<p class="field-error" id="err-question-{{.Node.ID}}">{{index .FieldErrors "question"}}</p>{{end}}
+        </div>
+        <div class="field">
+          <label for="levels-{{.Node.ID}}">Rating levels (one per line, 2–10)</label>
+          <textarea id="levels-{{.Node.ID}}" name="levels" rows="4"{{if index .FieldErrors "levels"}} aria-invalid="true" aria-errormessage="err-levels-{{.Node.ID}}"{{end}} required>{{.LevelsText}}</textarea>
+          {{if index .FieldErrors "levels"}}<p class="field-error" id="err-levels-{{.Node.ID}}">{{index .FieldErrors "levels"}}</p>{{end}}
+        </div>
+        <div class="field">
+          <label for="split-{{.Node.ID}}">High lane starts at level</label>
+          <input id="split-{{.Node.ID}}" name="split_at" type="number" min="2" max="10" value="{{.Node.Decider.SplitAt}}"{{if index .FieldErrors "split_at"}} aria-invalid="true" aria-errormessage="err-split-{{.Node.ID}}"{{end}} required>
+          {{if index .FieldErrors "split_at"}}<p class="field-error" id="err-split-{{.Node.ID}}">{{index .FieldErrors "split_at"}}</p>{{end}}
+        </div>
+        <div class="field">
+          <label for="high-{{.Node.ID}}">High lane label</label>
+          <input id="high-{{.Node.ID}}" name="high_label" type="text" value="{{.Node.Decider.HighLabel}}">
+        </div>
+        <div class="field">
+          <label for="low-{{.Node.ID}}">Low lane label</label>
+          <input id="low-{{.Node.ID}}" name="low_label" type="text" value="{{.Node.Decider.LowLabel}}">
+        </div>
+        <div class="editor-actions">
+          <button class="button-primary button-sm" type="submit" title="Save this urgency scale in your draft.">Save scale</button>
+        </div>
+      </form>
+      {{end}}
+
+      {{if .IsDecider}}
+      <form class="inline-form coach-async-form" method="post" action="/draft/nodes/{{.Node.ID}}/improve" hx-post="/draft/nodes/{{.Node.ID}}/improve" hx-target="#board-fragment" hx-swap="outerHTML" data-thinking-msg="Reviewing this AI step for clearer wording…">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
+        <button class="button-quiet button-coach button-sm" type="submit" title="Ask the Coach to sharpen wording and examples with a Before/After preview.">Make this better</button>
+      </form>
+      {{if .CoachDiff}}
+      <section class="coach" aria-label="Coach suggestions">
+        <h4>Suggested wording improvements</h4>
+        <ul class="coach-notes">
+          {{range .CoachDiff.Notes}}
+          <li>{{.}}</li>
+          {{end}}
+        </ul>
+        {{range .CoachDiff.Changes}}
+        <div class="diff-row">
+          <span class="diff-label">{{.Label}}</span>
+          <div class="diff-before"><span class="diff-tag">Before</span><del>{{.Before}}</del></div>
+          <div class="diff-after"><span class="diff-tag">After</span><ins>{{.After}}</ins></div>
+        </div>
+        {{end}}
+        <form class="inline-form" method="post" action="/draft/nodes/{{.Node.ID}}/improve/apply" hx-post="/draft/nodes/{{.Node.ID}}/improve/apply" hx-target="#board-fragment" hx-swap="outerHTML">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
+          <input type="hidden" name="proposal_digest" value="{{.CoachDiff.Digest}}">
+          <button class="button-primary button-sm" type="submit" title="Apply these suggested wording improvements to your draft card.">Apply suggestions</button>
+        </form>
+      </section>
+      {{end}}
+      {{end}}
+
+      {{if .IsAction}}
+      <form class="editor-form" method="post" action="/draft/nodes/{{.Node.ID}}" hx-post="/draft/nodes/{{.Node.ID}}" hx-target="#board-fragment" hx-swap="outerHTML">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
+        <div class="field">
+          <label for="title-{{.Node.ID}}">Action title</label>
+          <input id="title-{{.Node.ID}}" name="title" type="text" value="{{.Node.Title}}"{{if index .FieldErrors "title"}} aria-invalid="true" aria-errormessage="err-title-{{.Node.ID}}"{{end}} required>
+          {{if index .FieldErrors "title"}}<p class="field-error" id="err-title-{{.Node.ID}}">{{index .FieldErrors "title"}}</p>{{end}}
+        </div>
+        <div class="field">
+          <label for="place-{{.Node.ID}}">Where to put it</label>
+          <select id="place-{{.Node.ID}}" name="placement"{{if index .FieldErrors "placement"}} aria-invalid="true" aria-errormessage="err-place-{{.Node.ID}}"{{end}}>
+            <option value="move_folder"{{if eq .Node.Action.Placement "move_folder"}} selected{{end}}>Move to folder</option>
+            <option value="keep_inbox"{{if eq .Node.Action.Placement "keep_inbox"}} selected{{end}}>Keep in Inbox</option>
+            <option value="archive"{{if eq .Node.Action.Placement "archive"}} selected{{end}}>Archive</option>
+            <option value="delete"{{if eq .Node.Action.Placement "delete"}} selected{{end}}>Delete (moves to Deleted Items)</option>
+            <option value="none"{{if eq .Node.Action.Placement "none"}} selected{{end}}>Modify only &amp; continue</option>
+          </select>
+          {{if index .FieldErrors "placement"}}<p class="field-error" id="err-place-{{.Node.ID}}">{{index .FieldErrors "placement"}}</p>{{end}}
+        </div>
+        <div class="field">
+          <label for="folder-{{.Node.ID}}">Outlook folder (for Move to folder)</label>
+          <input id="folder-{{.Node.ID}}" name="folder" type="text" value="{{.Node.Action.Folder}}" placeholder="e.g., Receipts & Bills"{{if index .FieldErrors "folder"}} aria-invalid="true" aria-errormessage="err-folder-{{.Node.ID}}"{{end}}>
+          {{if index .FieldErrors "folder"}}<p class="field-error" id="err-folder-{{.Node.ID}}">{{index .FieldErrors "folder"}}</p>{{end}}
+        </div>
+        <div class="field">
+          <label for="cat-{{.Node.ID}}">Outlook category tag (optional)</label>
+          <input id="cat-{{.Node.ID}}" name="category" type="text" value="{{.Node.Action.Category}}" placeholder="e.g., Paid"{{if index .FieldErrors "category"}} aria-invalid="true" aria-errormessage="err-cat-{{.Node.ID}}"{{end}}>
+          {{if index .FieldErrors "category"}}<p class="field-error" id="err-cat-{{.Node.ID}}">{{index .FieldErrors "category"}}</p>{{end}}
+        </div>
+        <label class="check-row"><input type="checkbox" name="mark_read" value="1"{{if .Node.Action.MarkRead}} checked{{end}}> Mark as read</label>
+        <label class="check-row"><input type="checkbox" name="flag" value="1"{{if .Node.Action.Flag}} checked{{end}}> Flag for follow-up</label>
+        <label class="check-row"><input type="checkbox" name="track_thread" value="1"{{if .Node.Action.TrackThread}} checked{{end}}> Replies follow here</label>
+        <label class="check-row"><input type="checkbox" name="continue_next" value="1"{{if .Node.Action.ContinueNext}} checked{{end}}> Continue to next step (Modify-only placement)</label>
+        <div class="editor-actions">
+          <button class="button-primary button-sm" type="submit" title="Save this action in your draft.">Save action</button>
+        </div>
+      </form>
+      {{end}}
+
+      <form class="inline-form" method="post" action="/draft/nodes/{{.Node.ID}}/delete" hx-post="/draft/nodes/{{.Node.ID}}/delete" hx-target="#board-fragment" hx-swap="outerHTML">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
+        <button class="button-danger button-sm" type="submit" title="Remove this step and any cards attached below it (can be undone).">Delete step &amp; below</button>
+      </form>
+    </div>
+    {{end}}
+  </article>
+
+  {{if .Branches}}
+  <ul class="lanes">
+    {{range .Branches}}
+    <li class="lane" data-parent-id="{{$.Node.ID}}" data-branch-id="{{.ID}}" data-bin-paths="{{.BinPathsAttr}}">
+      <span class="lane-label {{.LabelClass}}">{{.Label}}</span>
+      {{if .Child}}
+      <ul class="subtree">
+        {{template "tree_node" .Child}}
+      </ul>
+      {{else}}
+      <div class="lane-open">
+        <details class="add-slot">
+          <summary class="add-step" title="Add a new step on the {{.Label}} branch.">+ Add step</summary>
+          <div class="add-menu">
+            <p class="add-menu-title">Add step on {{.Label}}</p>
+            <form method="post" action="/draft/nodes" hx-post="/draft/nodes" hx-target="#board-fragment" hx-swap="outerHTML">
+              <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+              <input type="hidden" name="draft_revision" value="{{$.DraftRevision}}">
+              <input type="hidden" name="parent_id" value="{{$.Node.ID}}">
+              <input type="hidden" name="branch_id" value="{{.ID}}">
+              <button class="add-kind" type="submit" name="kind" value="rule"><span class="add-kind-name">Rule Check</span><span class="add-kind-desc">Check sender, domain, subject, or thread.</span></button>
+              <button class="add-kind add-kind--ai" type="submit" name="kind" value="choice"><span class="add-kind-name">AI Pick One</span><span class="add-kind-desc">AI picks one folder from your buckets.</span></button>
+              <button class="add-kind add-kind--ai" type="submit" name="kind" value="yesno"><span class="add-kind-name">AI Yes / No</span><span class="add-kind-desc">AI answers one plain Yes/No question.</span></button>
+              <button class="add-kind add-kind--ai" type="submit" name="kind" value="scale"><span class="add-kind-name">AI Urgency Scale</span><span class="add-kind-desc">AI rates urgency and splits urgent vs. normal.</span></button>
+              <button class="add-kind add-kind--action" type="submit" name="kind" value="action"><span class="add-kind-name">Action</span><span class="add-kind-desc">Move to a folder, keep in Inbox, archive, or tag.</span></button>
+            </form>
+          </div>
+        </details>
+      </div>
+      {{end}}
+    </li>
+    {{end}}
+  </ul>
+  {{else if .IsTerminalAction}}
+  <div class="stop-cap {{.StopClass}}" data-bin="{{.StopBin}}">
+    <button type="button" class="stop-pill" data-bin="{{.StopBin}}" title="Terminal destination: emails reaching this point stop here in {{.StopBin}}. Click to highlight all paths leading to {{.StopBin}}.">
+      <span class="stop-dot" aria-hidden="true">■</span>
+      <span class="stop-word">STOP</span>
+      <span class="stop-dest">{{.StopBin}}</span>
+    </button>
+  </div>
+  {{end}}
+</li>
+{{end}}

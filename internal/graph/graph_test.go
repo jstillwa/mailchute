@@ -1,0 +1,1494 @@
+package graph
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/jstillwa/mailchute/internal/ir"
+)
+
+func makeUnsignedTestJWT(t *testing.T, claims map[string]any) string {
+	t.Helper()
+	hdrBytes, err := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT"})
+	if err != nil {
+		t.Fatalf("marshal jwt header: %v", err)
+	}
+	payloadBytes, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatalf("marshal jwt claims: %v", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(hdrBytes) + "." +
+		base64.RawURLEncoding.EncodeToString(payloadBytes) + "." +
+		base64.RawURLEncoding.EncodeToString([]byte("sig-bytes"))
+}
+
+func generateTestCertPEM(t *testing.T, cn string, notBefore, notAfter time.Time) (certPEM []byte, keyPEM []byte) {
+	t.Helper()
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
+	if err != nil {
+		t.Fatalf("generate serial: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: cn},
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal pkcs8: %v", err)
+	}
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8})
+	return certPEM, keyPEM
+}
+
+func newTestClient(t *testing.T, srv *httptest.Server, configure func(*ClientConfig)) *Client {
+	t.Helper()
+	jwt := makeUnsignedTestJWT(t, map[string]any{
+		"roles": []string{"User.Read.All", "GroupMember.Read.All"},
+	})
+	cfg := ClientConfig{
+		TokenSource:       TokenFunc(func(context.Context) (string, error) { return jwt, nil }),
+		BaseURL:           srv.URL,
+		AllowInsecureHTTP: srv.TLS == nil,
+		HTTPClient:        srv.Client(),
+		BaseRetryDelay:    1 * time.Millisecond,
+		MaxRetryDelay:     5 * time.Millisecond,
+		Sleep:             func(context.Context, time.Duration) error { return nil },
+	}
+	if configure != nil {
+		configure(&cfg)
+	}
+	c, err := NewClient(cfg)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	return c
+}
+
+func TestVerifyNoEntraMailRoles(t *testing.T) {
+	t.Parallel()
+
+	allowedCases := []struct {
+		name   string
+		claims map[string]any
+	}{
+		{
+			name:   "no_roles_claim",
+			claims: map[string]any{"aud": "https://graph.microsoft.com"},
+		},
+		{
+			name:   "empty_roles",
+			claims: map[string]any{"roles": []string{}},
+		},
+		{
+			name:   "directory_only_roles",
+			claims: map[string]any{"roles": []string{"User.Read.All", "GroupMember.Read.All"}},
+		},
+	}
+
+	for _, tc := range allowedCases {
+		t.Run("allow_"+tc.name, func(t *testing.T) {
+			tok := makeUnsignedTestJWT(t, tc.claims)
+			if err := VerifyNoEntraMailRoles(tok); err != nil {
+				t.Fatalf("expected token to pass, got %v", err)
+			}
+		})
+	}
+
+	rejectedRoles := []string{
+		"Mail.Read",
+		"Mail.ReadWrite",
+		"mail.send",
+		"Mail.ReadBasic",
+		"Mail.ReadBasic.All",
+		"Mail.ReadWrite.Shared",
+		"Mail.Read.Shared",
+		"MailboxSettings.Read",
+		"MailboxSettings.ReadWrite",
+		"MailboxFolder.Read.All",
+		"MailboxItem.Read.All",
+		"full_access_as_app",
+	}
+
+	for _, badRole := range rejectedRoles {
+		t.Run("reject_role_"+badRole, func(t *testing.T) {
+			tok := makeUnsignedTestJWT(t, map[string]any{
+				"roles": []string{"User.Read.All", badRole},
+			})
+			err := VerifyNoEntraMailRoles(tok)
+			if !errors.Is(err, ErrForbiddenEntraRole) {
+				t.Fatalf("expected ErrForbiddenEntraRole for %q, got %v", badRole, err)
+			}
+			if strings.Contains(err.Error(), tok) {
+				t.Fatalf("error leaked raw JWT token")
+			}
+		})
+	}
+
+	t.Run("reject_delegated_mail_scp", func(t *testing.T) {
+		tok := makeUnsignedTestJWT(t, map[string]any{
+			"scp": "User.Read Mail.ReadWrite.Shared",
+		})
+		if err := VerifyNoEntraMailRoles(tok); !errors.Is(err, ErrForbiddenEntraRole) {
+			t.Fatalf("expected ErrForbiddenEntraRole for scp, got %v", err)
+		}
+	})
+
+	t.Run("reject_malformed_tokens", func(t *testing.T) {
+		for _, bad := range []string{"", "not-a-jwt", "a.b", "a.!!!.c", "a." + base64.RawURLEncoding.EncodeToString([]byte(`{"roles":123}`)) + ".c"} {
+			if err := VerifyNoEntraMailRoles(bad); err == nil {
+				t.Fatalf("expected error for malformed token %q", bad)
+			}
+		}
+	})
+}
+
+func TestCertAuthenticatorDualCertOverlapAndExpiry(t *testing.T) {
+	t.Parallel()
+
+	fixedNow := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+
+	writePEMPair := func(prefix string, notBefore, notAfter time.Time) (string, string) {
+		cPEM, kPEM := generateTestCertPEM(t, prefix, notBefore, notAfter)
+		cPath := filepath.Join(dir, prefix+".crt.pem")
+		kPath := filepath.Join(dir, prefix+".key.pem")
+		if err := os.WriteFile(cPath, cPEM, 0o600); err != nil {
+			t.Fatalf("write cert: %v", err)
+		}
+		if err := os.WriteFile(kPath, kPEM, 0o600); err != nil {
+			t.Fatalf("write key: %v", err)
+		}
+		return cPath, kPath
+	}
+
+	var rejectFirstAssertion atomic.Bool
+	var returnForbiddenRole atomic.Bool
+	var tokenCalls atomic.Int32
+
+	var stsURL string
+	sts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/v2.0/.well-known/openid-configuration") {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                 stsURL + "/00000000-0000-0000-0000-000000000001/v2.0",
+				"token_endpoint":         stsURL + "/00000000-0000-0000-0000-000000000001/oauth2/v2.0/token",
+				"authorization_endpoint": stsURL + "/00000000-0000-0000-0000-000000000001/oauth2/v2.0/authorize",
+			})
+			return
+		}
+		if !strings.HasSuffix(r.URL.Path, "/oauth2/v2.0/token") {
+			http.NotFound(w, r)
+			return
+		}
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "bad form", http.StatusBadRequest)
+			return
+		}
+		gotScopes := strings.Fields(r.Form.Get("scope"))
+		hasGraphScope := false
+		for _, s := range gotScopes {
+			if s == DefaultGraphScope {
+				hasGraphScope = true
+				break
+			}
+		}
+		if !hasGraphScope {
+			http.Error(w, "unexpected scope: "+r.Form.Get("scope"), http.StatusBadRequest)
+			return
+		}
+		if r.Form.Get("client_assertion_type") != "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" ||
+			r.Form.Get("client_assertion") == "" {
+			http.Error(w, "missing client_assertion", http.StatusBadRequest)
+			return
+		}
+
+		callNum := tokenCalls.Add(1)
+		if rejectFirstAssertion.Load() && callNum == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"invalid_client","error_description":"AADSTS700027: key thumbprint retired"}`))
+			return
+		}
+
+		roles := []string{"User.Read.All"}
+		if returnForbiddenRole.Load() {
+			roles = append(roles, "Mail.ReadWrite")
+		}
+		tok := makeUnsignedTestJWT(t, map[string]any{"roles": roles})
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"token_type":   "Bearer",
+			"expires_in":   3600,
+			"access_token": tok,
+		})
+	}))
+	defer sts.Close()
+	stsURL = sts.URL
+
+	curCert, curKey := writePEMPair("cur-5d", fixedNow.Add(-24*time.Hour), fixedNow.Add(5*24*time.Hour+2*time.Hour))
+	nextCert, nextKey := writePEMPair("next-180d", fixedNow.Add(-1*time.Hour), fixedNow.Add(180*24*time.Hour+2*time.Hour))
+
+	// Single cert expiring in 5 days -> critical_7d alert.
+	singleAuth, err := NewCertAuthenticator(CertAuthConfig{
+		TenantID:                 "00000000-0000-0000-0000-000000000001",
+		ClientID:                 "00000000-0000-0000-0000-000000000002",
+		AuthorityURL:             sts.URL + "/00000000-0000-0000-0000-000000000001",
+		CurrentCertPath:          curCert,
+		CurrentKeyPath:           curKey,
+		HTTPClient:               sts.Client(),
+		DisableInstanceDiscovery: true,
+		Now:                      func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("NewCertAuthenticator single: %v", err)
+	}
+	days, level := singleAuth.CertExpiryAlert()
+	if days != 5 || level != CertAlert7Days {
+		t.Fatalf("expected 5d / CertAlert7Days, got %dd / %s", days, level)
+	}
+
+	// Alert thresholds check: 45d -> warn_60d, 20d -> warn_30d, -1d -> expired.
+	c45, k45 := generateTestCertPEM(t, "c45", fixedNow.Add(-time.Hour), fixedNow.Add(45*24*time.Hour+time.Hour))
+	auth45, err := NewCertAuthenticator(CertAuthConfig{
+		AuthorityURL:             sts.URL + "/00000000-0000-0000-0000-000000000001",
+		ClientID:                 "00000000-0000-0000-0000-000000000002",
+		CurrentCertPEM:           c45,
+		CurrentKeyPEM:            k45,
+		HTTPClient:               sts.Client(),
+		DisableInstanceDiscovery: true,
+		Now:                      func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("auth45: %v", err)
+	}
+	if _, lvl := auth45.CertExpiryAlert(); lvl != CertAlert60Days {
+		t.Fatalf("expected CertAlert60Days, got %s", lvl)
+	}
+
+	c20, k20 := generateTestCertPEM(t, "c20", fixedNow.Add(-time.Hour), fixedNow.Add(20*24*time.Hour+time.Hour))
+	auth20, err := NewCertAuthenticator(CertAuthConfig{
+		AuthorityURL:             sts.URL + "/00000000-0000-0000-0000-000000000001",
+		ClientID:                 "00000000-0000-0000-0000-000000000002",
+		CurrentCertPEM:           c20,
+		CurrentKeyPEM:            k20,
+		HTTPClient:               sts.Client(),
+		DisableInstanceDiscovery: true,
+		Now:                      func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("auth20: %v", err)
+	}
+	if _, lvl := auth20.CertExpiryAlert(); lvl != CertAlert30Days {
+		t.Fatalf("expected CertAlert30Days, got %s", lvl)
+	}
+
+	// Dual-cert overlap: extends expiry horizon to 180d and fails over seamlessly when current cert is retired in Entra.
+	rejectFirstAssertion.Store(true)
+	tokenCalls.Store(0)
+	dualAuth, err := NewCertAuthenticator(CertAuthConfig{
+		AuthorityURL:             sts.URL + "/00000000-0000-0000-0000-000000000001",
+		ClientID:                 "00000000-0000-0000-0000-000000000002",
+		CurrentCertPath:          curCert,
+		CurrentKeyPath:           curKey,
+		NextCertPath:             nextCert,
+		NextKeyPath:              nextKey,
+		HTTPClient:               sts.Client(),
+		DisableInstanceDiscovery: true,
+		Now:                      func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("NewCertAuthenticator dual: %v", err)
+	}
+	if dualDays, dualLvl := dualAuth.CertExpiryAlert(); dualDays != 180 || dualLvl != CertAlertNone {
+		t.Fatalf("expected dual overlap horizon 180d / CertAlertNone, got %dd / %s", dualDays, dualLvl)
+	}
+
+	tok, err := dualAuth.Token(context.Background())
+	if err != nil {
+		t.Fatalf("dualAuth.Token failover failed: %v", err)
+	}
+	if tok == "" || tokenCalls.Load() != 2 {
+		t.Fatalf("expected failover on 2nd STS call, got calls=%d", tokenCalls.Load())
+	}
+
+	// Forbidden Entra Mail.* role returned by STS must fail hard without failover.
+	rejectFirstAssertion.Store(false)
+	returnForbiddenRole.Store(true)
+	tokenCalls.Store(0)
+	forbiddenAuth, err := NewCertAuthenticator(CertAuthConfig{
+		AuthorityURL:             sts.URL + "/00000000-0000-0000-0000-000000000001",
+		ClientID:                 "00000000-0000-0000-0000-000000000002",
+		CurrentCertPath:          curCert,
+		CurrentKeyPath:           curKey,
+		NextCertPath:             nextCert,
+		NextKeyPath:              nextKey,
+		HTTPClient:               sts.Client(),
+		DisableInstanceDiscovery: true,
+		Now:                      func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("forbiddenAuth: %v", err)
+	}
+	if _, err := forbiddenAuth.Token(context.Background()); !errors.Is(err, ErrForbiddenEntraRole) {
+		t.Fatalf("expected ErrForbiddenEntraRole, got %v", err)
+	}
+	if tokenCalls.Load() != 1 {
+		t.Fatalf("expected immediate abort without failover on forbidden role, got calls=%d", tokenCalls.Load())
+	}
+}
+
+func TestImmutableIDHeaderOnAllMailAndSubscriptionCalls(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var recordedPaths []string
+	var srvURL string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		prefer := r.Header.Get("Prefer")
+		if prefer != ImmutableIDPreferHeader {
+			t.Errorf("request %s %s missing exact Prefer header: got %q, want %q", r.Method, r.URL.Path, prefer, ImmutableIDPreferHeader)
+		}
+		mu.Lock()
+		recordedPaths = append(recordedPaths, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/v1.0/users/u1/mailFolders/deleteditems":
+			_, _ = w.Write([]byte(`{"id":"fld-del","displayName":"Deleted Items"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/users/u1/mailFolders":
+			_, _ = w.Write([]byte(`{"value":[{"id":"fld-in","displayName":"Inbox","childFolderCount":0}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.0/users/u1/mailFolders":
+			_, _ = w.Write([]byte(`{"id":"fld-new","displayName":"Receipts"}`))
+		case r.URL.Path == "/v1.0/users/u1/mailFolders/Inbox/messages/delta" && r.URL.Query().Get("page") == "":
+			_, _ = fmt.Fprintf(w, `{"value":[{"id":"m1","subject":"S1"}],"@odata.nextLink":%q}`, srvURL+"/v1.0/users/u1/mailFolders/Inbox/messages/delta?page=2")
+		case r.URL.Path == "/v1.0/users/u1/mailFolders/Inbox/messages/delta" && r.URL.Query().Get("page") == "2":
+			_, _ = fmt.Fprintf(w, `{"value":[{"id":"m2","subject":"S2"}],"@odata.deltaLink":%q}`, srvURL+"/v1.0/users/u1/mailFolders/Inbox/messages/delta?token=done")
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/users/u1/messages/m1":
+			if strings.Contains(r.URL.RawQuery, "body") {
+				_, _ = w.Write([]byte(`{"id":"m1","body":{"contentType":"html","content":"<p>Hello</p>"}}`))
+			} else {
+				_, _ = w.Write([]byte(`{"id":"m1","subject":"S1","categories":["Existing"]}`))
+			}
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/users/u1/messages":
+			_, _ = w.Write([]byte(`{"value":[{"id":"m1","internetMessageId":"<id@ex.com>"}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.0/users/u1/messages/m1/move":
+			_, _ = w.Write([]byte(`{"id":"m1-moved"}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1.0/users/u1/messages/m1":
+			_, _ = w.Write([]byte(`{"id":"m1"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.0/subscriptions":
+			_, _ = w.Write([]byte(`{"id":"sub-1","resource":"users/u1/mailFolders('Inbox')/messages","changeType":"created","notificationUrl":"https://mailchute-hooks.example.com/webhooks/graph","expirationDateTime":"2026-12-20T00:00:00Z"}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1.0/subscriptions/sub-1":
+			_, _ = w.Write([]byte(`{"id":"sub-1","expirationDateTime":"2026-12-21T00:00:00Z"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/subscriptions":
+			_, _ = w.Write([]byte(`{"value":[{"id":"sub-1"}]}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1.0/subscriptions/sub-1":
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasPrefix(r.URL.Path, "/v1.0/users/canary"):
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":"ErrorAccessDenied","message":"Access is denied."}}`))
+		default:
+			t.Errorf("unexpected endpoint: %s %s", r.Method, r.URL.String())
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	c := newTestClient(t, srv, nil)
+	ctx := context.Background()
+
+	if _, err := c.WalkFolders(ctx, "u1"); err != nil {
+		t.Fatalf("WalkFolders: %v", err)
+	}
+	if _, err := c.CreateFolder(ctx, "u1", "Receipts"); err != nil {
+		t.Fatalf("CreateFolder: %v", err)
+	}
+	if _, err := c.DeltaInbox(ctx, "u1", ""); err != nil {
+		t.Fatalf("DeltaInbox: %v", err)
+	}
+	if _, err := c.GetMessage(ctx, "u1", "m1"); err != nil {
+		t.Fatalf("GetMessage: %v", err)
+	}
+	if _, err := c.GetBodyPlainText(ctx, "u1", "m1"); err != nil {
+		t.Fatalf("GetBodyPlainText: %v", err)
+	}
+	if _, err := c.FindByInternetMessageID(ctx, "u1", "<id@ex.com>"); err != nil {
+		t.Fatalf("FindByInternetMessageID: %v", err)
+	}
+	if _, err := c.MoveMessage(ctx, "u1", "m1", "archive"); err != nil {
+		t.Fatalf("MoveMessage: %v", err)
+	}
+	if err := c.PatchMessage(ctx, "u1", "m1", MessagePatch{AddCategories: []string{"Triage:Processed"}}); err != nil {
+		t.Fatalf("PatchMessage: %v", err)
+	}
+	if _, err := c.CreateSubscription(ctx, CreateSubscriptionRequest{
+		Resource:           "users/u1/mailFolders('Inbox')/messages",
+		ChangeType:         "created",
+		NotificationURL:    "https://mailchute-hooks.example.com/webhooks/graph",
+		ExpirationDateTime: time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC),
+		ClientState:        "state-token",
+	}); err != nil {
+		t.Fatalf("CreateSubscription: %v", err)
+	}
+	if _, err := c.RenewSubscription(ctx, "sub-1", time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("RenewSubscription: %v", err)
+	}
+	if _, err := c.ListSubscriptions(ctx); err != nil {
+		t.Fatalf("ListSubscriptions: %v", err)
+	}
+	if err := c.DeleteSubscription(ctx, "sub-1"); err != nil {
+		t.Fatalf("DeleteSubscription: %v", err)
+	}
+	if err := c.RBACCanaryCheck(ctx, []string{"canary1@example.com", "canary2@example.com"}); err != nil {
+		t.Fatalf("RBACCanaryCheck: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(recordedPaths) < 15 {
+		t.Fatalf("expected >=15 requests verified for ImmutableId header, got %d", len(recordedPaths))
+	}
+}
+
+func TestNextLinkAndDeltaLinkSSRFRejection(t *testing.T) {
+	t.Parallel()
+
+	// Production default must reject http:// BaseURL unless AllowInsecureHTTP is explicitly set.
+	_, err := NewClient(ClientConfig{
+		TokenSource: TokenFunc(func(context.Context) (string, error) { return "tok", nil }),
+		BaseURL:     "http://graph.microsoft.com",
+	})
+	if !errors.Is(err, ErrUntrustedGraphURL) {
+		t.Fatalf("expected ErrUntrustedGraphURL on plain http BaseURL, got %v", err)
+	}
+
+	// Production default client only trusts https://graph.microsoft.com.
+	prodClient, err := NewClient(ClientConfig{
+		TokenSource: TokenFunc(func(context.Context) (string, error) { return "tok", nil }),
+	})
+	if err != nil {
+		t.Fatalf("NewClient default: %v", err)
+	}
+	if _, err := prodClient.validateGraphURL("https://graph.microsoft.com/v1.0/users/u1/messages"); err != nil {
+		t.Fatalf("expected graph.microsoft.com https URL to pass, got %v", err)
+	}
+	for _, bad := range []string{
+		"http://graph.microsoft.com/v1.0/users/u1/messages",
+		"https://graph.microsoft.com:8443/v1.0/users/u1/messages",
+		"https://graph.microsoft.com.evil.example/v1.0/users/u1/messages",
+		"https://graph.microsoft.com@evil.example/v1.0/users/u1/messages",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://localhost/v1.0/users/u1/messages",
+		"file:///etc/passwd",
+		"https://graph.microsoft.com//evil.example/path",
+	} {
+		if _, err := prodClient.validateGraphURL(bad); !errors.Is(err, ErrUntrustedGraphURL) {
+			t.Fatalf("expected ErrUntrustedGraphURL for %q, got %v", bad, err)
+		}
+	}
+
+	// Verify live @odata.nextLink and @odata.deltaLink SSRF rejection against a trap server.
+	var trapHits atomic.Int32
+	trap := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		trapHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer trap.Close()
+
+	var maliciousLink atomic.Value
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"value":[{"id":"m1"}],"@odata.nextLink":%q}`, maliciousLink.Load().(string))
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, nil)
+	for _, link := range []string{
+		trap.URL + "/v1.0/steal-token",
+		"http://169.254.169.254/latest/meta-data/",
+		"https://evil.example.com/v1.0/messages",
+		strings.Replace(srv.URL, "https://", "http://", 1) + "/v1.0/downgrade",
+	} {
+		maliciousLink.Store(link)
+		if _, err := c.DeltaInbox(context.Background(), "u1", ""); !errors.Is(err, ErrUntrustedGraphURL) {
+			t.Fatalf("expected DeltaInbox to reject nextLink %q with ErrUntrustedGraphURL, got %v", link, err)
+		}
+		if _, err := c.DeltaInbox(context.Background(), "u1", link); !errors.Is(err, ErrUntrustedGraphURL) {
+			t.Fatalf("expected DeltaInbox to reject stored deltaLink %q with ErrUntrustedGraphURL, got %v", link, err)
+		}
+	}
+	if trapHits.Load() != 0 {
+		t.Fatalf("SSRF trap server received %d requests, expected 0", trapHits.Load())
+	}
+}
+
+func TestRedirectRefusal(t *testing.T) {
+	t.Parallel()
+
+	var trapHits atomic.Int32
+	trap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		trapHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer trap.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", trap.URL+"/capture")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, nil)
+	_, err := c.GetMessage(context.Background(), "u1", "m1")
+	if !errors.Is(err, ErrUnexpectedRedirect) {
+		t.Fatalf("expected ErrUnexpectedRedirect, got %v", err)
+	}
+	if trapHits.Load() != 0 {
+		t.Fatalf("redirect target was contacted %d times, expected 0", trapHits.Load())
+	}
+}
+
+func TestDeltaInboxSkipsRemovedAnd410Resync(t *testing.T) {
+	t.Parallel()
+
+	var mode atomic.Int32
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch mode.Load() {
+		case 0:
+			if r.URL.Query().Get("page") == "" {
+				if strings.Contains(r.URL.RawQuery, " ") {
+					t.Errorf("delta query contained literal space: %s", r.URL.RawQuery)
+				}
+				_, _ = fmt.Fprintf(w, `{
+					"value":[
+						{"id":"m1","subject":"Invoice 1","from":{"emailAddress":{"name":"Vendor","address":"billing@vendor.com"}},"internetMessageHeaders":[{"name":"List-Unsubscribe","value":"<https://vendor.com/unsub>"}]},
+						{"id":"m-del-1","@removed":{"reason":"deleted"}}
+					],
+					"@odata.nextLink":%q
+				}`, srvURL+"/v1.0/users/u1/mailFolders/Inbox/messages/delta?page=2")
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{
+				"value":[
+					{"id":"m-del-2","@removed":{}},
+					{"id":"m2","subject":"Update 2","flag":{"flagStatus":"flagged"}}
+				],
+				"@odata.deltaLink":%q
+			}`, srvURL+"/v1.0/users/u1/mailFolders/Inbox/messages/delta?deltatoken=tok123")
+		case 1:
+			w.Header().Set("request-id", "req-410")
+			w.WriteHeader(http.StatusGone)
+			_, _ = w.Write([]byte(`{"error":{"code":"syncStateNotFound","message":"Sync state expired for user@secret.com"}}`))
+		case 2:
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":"BadRequest","message":"Sensitive detail","innerError":{"code":"syncStateInvalid","request-id":"req-inner"}}}`))
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	c := newTestClient(t, srv, nil)
+	res, err := c.DeltaInbox(context.Background(), "u1", "")
+	if err != nil {
+		t.Fatalf("DeltaInbox: %v", err)
+	}
+	if len(res.Messages) != 2 || res.Messages[0].ID != "m1" || res.Messages[1].ID != "m2" {
+		t.Fatalf("expected [m1, m2] with @removed skipped, got %+v", res.Messages)
+	}
+	if len(res.RemovedIDs) != 2 {
+		t.Fatalf("expected 2 RemovedIDs, got %+v", res.RemovedIDs)
+	}
+	if !res.Messages[0].HasUnsubscribeHeader() || res.Messages[0].FromAddress() != "billing@vendor.com" {
+		t.Fatalf("expected List-Unsubscribe header and sender address parsed on m1")
+	}
+	if !res.Messages[1].IsFlagged() {
+		t.Fatalf("expected m2 IsFlagged() == true")
+	}
+	if res.DeltaLink == "" || res.SelectFingerprint == "" {
+		t.Fatalf("expected DeltaLink and SelectFingerprint populated")
+	}
+
+	// 410 Gone -> ErrResyncRequired + IsNeedsResync + scrubbed error string.
+	mode.Store(1)
+	_, err = c.DeltaInbox(context.Background(), "u1", res.DeltaLink)
+	if !errors.Is(err, ErrResyncRequired) || !IsNeedsResync(err) {
+		t.Fatalf("expected ErrResyncRequired and IsNeedsResync on 410, got %v", err)
+	}
+	if strings.Contains(err.Error(), "user@secret.com") || strings.Contains(err.Error(), "tok123") {
+		t.Fatalf("GraphError leaked sensitive OData message or delta query token: %s", err.Error())
+	}
+
+	// 400 with innerError.code == syncStateInvalid -> ErrResyncRequired.
+	mode.Store(2)
+	_, err = c.DeltaInbox(context.Background(), "u1", res.DeltaLink)
+	if !errors.Is(err, ErrResyncRequired) || !IsNeedsResync(err) {
+		t.Fatalf("expected ErrResyncRequired on syncStateInvalid innerError, got %v", err)
+	}
+}
+
+func TestWalkFoldersNestedDeletedItemsParentChainAndCreateFolder(t *testing.T) {
+	t.Parallel()
+
+	var createAttempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/users/u1/mailFolders/deleteditems":
+			// Localized display name ("פריטים שנמחקו") resolved via well-known endpoint!
+			_, _ = w.Write([]byte(`{"id":"fld-trash-root","displayName":"פריטים שנמחקו","parentFolderId":"root"}`))
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/users/u1/mailFolders":
+			_, _ = w.Write([]byte(`{"value":[
+				{"id":"fld-inbox","displayName":"Inbox","parentFolderId":"root","childFolderCount":1,"totalItemCount":12},
+				{"id":"fld-trash-root","displayName":"פריטים שנמחקו","parentFolderId":"root","childFolderCount":1,"totalItemCount":0},
+				{"id":"fld-archive","displayName":"Archive","parentFolderId":"root","childFolderCount":0,"totalItemCount":99}
+			]}`))
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/users/u1/mailFolders/fld-inbox/childFolders":
+			_, _ = w.Write([]byte(`{"value":[
+				{"id":"fld-fin","displayName":"Finance","parentFolderId":"fld-inbox","childFolderCount":0,"totalItemCount":5}
+			]}`))
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/users/u1/mailFolders/fld-trash-root/childFolders":
+			// Zero-item intermediate folder inside Deleted Items holding nested children!
+			_, _ = w.Write([]byte(`{"value":[
+				{"id":"fld-trash-l1","displayName":"2025","parentFolderId":"fld-trash-root","childFolderCount":1,"totalItemCount":0}
+			]}`))
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/users/u1/mailFolders/fld-trash-l1/childFolders":
+			_, _ = w.Write([]byte(`{"value":[
+				{"id":"fld-trash-l2","displayName":"Vendors","parentFolderId":"fld-trash-l1","childFolderCount":1,"totalItemCount":3}
+			]}`))
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/users/u1/mailFolders/fld-trash-l2/childFolders":
+			_, _ = w.Write([]byte(`{"value":[
+				{"id":"fld-trash-l3","displayName":"Invoices","parentFolderId":"fld-trash-l2","childFolderCount":0,"totalItemCount":7}
+			]}`))
+
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.0/users/u1/mailFolders/fld-inbox/childFolders":
+			n := createAttempts.Add(1)
+			if n == 1 {
+				_, _ = w.Write([]byte(`{"id":"fld-rec","displayName":"Receipts","parentFolderId":"fld-inbox"}`))
+				return
+			}
+			http.NotFound(w, r)
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, nil)
+	folders, err := c.WalkFolders(context.Background(), "u1")
+	if err != nil {
+		t.Fatalf("WalkFolders: %v", err)
+	}
+
+	byID := make(map[string]Folder, len(folders))
+	for _, f := range folders {
+		byID[f.ID] = f
+	}
+
+	for _, id := range []string{"fld-trash-root", "fld-trash-l1", "fld-trash-l2", "fld-trash-l3"} {
+		f, ok := byID[id]
+		if !ok {
+			t.Fatalf("missing expected folder %s", id)
+		}
+		if !f.IsUnderDeletedItems {
+			t.Fatalf("expected folder %s (%s) IsUnderDeletedItems=true across parent chain", id, f.Path)
+		}
+	}
+	if byID["fld-trash-l3"].Path != "פריטים שנמחקו/2025/Vendors/Invoices" {
+		t.Fatalf("unexpected nested path: %q", byID["fld-trash-l3"].Path)
+	}
+	for _, safeID := range []string{"fld-inbox", "fld-fin", "fld-archive"} {
+		if byID[safeID].IsUnderDeletedItems {
+			t.Fatalf("expected folder %s IsUnderDeletedItems=false", safeID)
+		}
+	}
+
+	// CreateFolder resolves existing parent "Inbox" and creates child "Receipts" without creating a slash-named root folder.
+	created, err := c.CreateFolder(context.Background(), "u1", "Inbox/Receipts")
+	if err != nil {
+		t.Fatalf("CreateFolder Inbox/Receipts: %v", err)
+	}
+	if created.ID != "fld-rec" || created.Path != "Inbox/Receipts" {
+		t.Fatalf("unexpected created folder: %+v", created)
+	}
+
+	// Refuses creating folders under Deleted Items (both English name and localized root!).
+	if _, err := c.CreateFolder(context.Background(), "u1", "Deleted Items/Sub"); !errors.Is(err, ErrDeletedItemsDestination) {
+		t.Fatalf("expected ErrDeletedItemsDestination, got %v", err)
+	}
+	if _, err := c.CreateFolder(context.Background(), "u1", "פריטים שנמחקו/Sub"); !errors.Is(err, ErrDeletedItemsDestination) {
+		t.Fatalf("expected ErrDeletedItemsDestination for localized Deleted Items root, got %v", err)
+	}
+}
+
+func TestGetBodyPlainTextStreamingHTMLStripAndCaps(t *testing.T) {
+	t.Parallel()
+
+	// Build a multi-byte UTF-8 body exceeding 4,000 runes with <head>, <style>, <script>, comments, and malformed tag nesting.
+	repeated := strings.Repeat("שלום🚀", 1000) // 5,000 runes (each rune is 2-4 UTF-8 bytes)
+	htmlContent := `<!DOCTYPE html><html>
+		<head><title>Hidden Title</title><style>.x{display:none;} /* noise */</style><script>window.alert("PROMPT_INJECT_1");</script></head>
+		<body>
+			<!--[if mso]><style>PROMPT_INJECT_2</style><![endif]-->
+			<style></head>PROMPT_INJECT_3</style>
+			<script></div>PROMPT_INJECT_4</script>
+			<div>Order &amp; Receipt</div>
+			<table><tr><td>Amount:</td><td>$99.00</td></tr></table>
+			<p>` + repeated + `</p>
+		</body></html>`
+
+	// Also build an oversized >2.5 MiB Graph JSON body to prove io.LimitReader(2<<20) truncates safely and still extracts text.
+	hugePadding := strings.Repeat("<span>A</span>", 200_000) // ~2.8 MB of HTML
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1.0/users/u1/messages/msg-html":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "msg-html",
+				"body": map[string]string{
+					"contentType": "html",
+					"content":     htmlContent,
+				},
+			})
+		case "/v1.0/users/u1/messages/msg-huge":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "msg-huge",
+				"body": map[string]string{
+					"contentType": "html",
+					"content":     "<head><style>" + strings.Repeat("b{color:red}", 40_000) + "</style></head><body>VisibleStart " + hugePadding + "</body>",
+				},
+			})
+		case "/v1.0/users/u1/messages/msg-text":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "msg-text",
+				"body": map[string]string{
+					"contentType": "text",
+					"content":     "Plain reply from <alice@example.com> " + strings.Repeat("ב", 4500),
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, nil)
+
+	gotHTML, err := c.GetBodyPlainText(context.Background(), "u1", "msg-html")
+	if err != nil {
+		t.Fatalf("GetBodyPlainText html: %v", err)
+	}
+	for _, forbidden := range []string{"Hidden Title", "PROMPT_INJECT_1", "PROMPT_INJECT_2", "PROMPT_INJECT_3", "PROMPT_INJECT_4", "display:none"} {
+		if strings.Contains(gotHTML, forbidden) {
+			t.Fatalf("stripped HTML leaked %q in output", forbidden)
+		}
+	}
+	if !strings.HasPrefix(gotHTML, "Order & Receipt\nAmount: $99.00\nשלום🚀") {
+		t.Fatalf("unexpected extracted prefix: %q", gotHTML[:min(len(gotHTML), 80)])
+	}
+	if !utf8.ValidString(gotHTML) {
+		t.Fatalf("output contains invalid split UTF-8 rune")
+	}
+	if rc := utf8.RuneCountInString(gotHTML); rc != MaxBodyRunes {
+		t.Fatalf("expected exact %d runes cap, got %d", MaxBodyRunes, rc)
+	}
+
+	gotHuge, err := c.GetBodyPlainText(context.Background(), "u1", "msg-huge")
+	if err != nil {
+		t.Fatalf("GetBodyPlainText >2MiB huge: %v", err)
+	}
+	if !strings.HasPrefix(gotHuge, "VisibleStart ") || utf8.RuneCountInString(gotHuge) != MaxBodyRunes {
+		t.Fatalf("unexpected >2MiB extracted result: len_runes=%d prefix=%q", utf8.RuneCountInString(gotHuge), gotHuge[:min(len(gotHuge), 40)])
+	}
+
+	gotText, err := c.GetBodyPlainText(context.Background(), "u1", "msg-text")
+	if err != nil {
+		t.Fatalf("GetBodyPlainText text: %v", err)
+	}
+	if !strings.Contains(gotText, "<alice@example.com>") {
+		t.Fatalf("plain-text mode stripped angle-bracket email address: %q", gotText[:40])
+	}
+	if rc := utf8.RuneCountInString(gotText); rc != MaxBodyRunes {
+		t.Fatalf("expected %d runes cap on plain text, got %d", MaxBodyRunes, rc)
+	}
+}
+
+func TestEdgeCasesSalvage409AndExpiredCert(t *testing.T) {
+	t.Parallel()
+
+	// 1. Expired certificate alert & Token() refusal.
+	fixedNow := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	expCert, expKey := generateTestCertPEM(t, "expired", fixedNow.Add(-10*24*time.Hour), fixedNow.Add(-2*24*time.Hour))
+	expAuth, err := NewCertAuthenticator(CertAuthConfig{
+		TenantID:                 "00000000-0000-0000-0000-000000000001",
+		ClientID:                 "00000000-0000-0000-0000-000000000002",
+		CurrentCertPEM:           expCert,
+		CurrentKeyPEM:            expKey,
+		DisableInstanceDiscovery: true,
+		Now:                      func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("NewCertAuthenticator expired: %v", err)
+	}
+	if days, lvl := expAuth.CertExpiryAlert(); days >= 0 || lvl != CertAlertExpired {
+		t.Fatalf("expected negative days and CertAlertExpired, got %d / %s", days, lvl)
+	}
+	if _, err := expAuth.Token(context.Background()); err == nil {
+		t.Fatalf("expected error acquiring token with expired certificate")
+	}
+	if _, ok := expAuth.NextCertExpiryDays(); ok {
+		t.Fatalf("expected NextCertExpiryDays ok=false when no next cert configured")
+	}
+
+	// 2. Truncated JSON salvage with escape sequences (\n, \", surrogate pair \uD83D\uDE80).
+	rawPrefix := []byte(`{"id":"m","body":{"contentType":"html","content":"<p>Line1\n\"Quoted\" \uD83D\uDE80</p>`)
+	ct, salvaged, ok := salvageTruncatedBodyJSON(rawPrefix)
+	if !ok || ct != "html" {
+		t.Fatalf("expected salvageTruncatedBodyJSON success, got ok=%v ct=%q", ok, ct)
+	}
+	plain := ExtractPlainTextFromHTML(strings.NewReader(salvaged), MaxBodyRunes)
+	if plain != "Line1\n\"Quoted\" 🚀" {
+		t.Fatalf("unexpected salvaged plain text: %q", plain)
+	}
+
+	// 3. Flat out-of-order parent-chain propagation for Deleted Items + CreateFolder 409 race recovery + ListSubscriptions nextLink.
+	var createCalls atomic.Int32
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/v1.0/users/u1/mailFolders/deleteditems":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":"ErrorItemNotFound"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/users/u1/mailFolders":
+			if createCalls.Load() == 0 {
+				_, _ = w.Write([]byte(`{"value":[
+					{"id":"f-grandchild","displayName":"GrandChild","parentFolderId":"f-child"},
+					{"id":"f-child","displayName":"Child","parentFolderId":"f-del"},
+					{"id":"f-del","displayName":"Deleted Items","parentFolderId":"root"}
+				]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"value":[{"id":"f-projects","displayName":"Projects","parentFolderId":"root"}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.0/users/u1/mailFolders":
+			createCalls.Add(1)
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":{"code":"ErrorFolderExists"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/subscriptions":
+			if r.URL.Query().Get("page") == "" {
+				_, _ = fmt.Fprintf(w, `{"value":[{"id":"s1"}],"@odata.nextLink":%q}`, srvURL+"/v1.0/subscriptions?page=2")
+				return
+			}
+			_, _ = w.Write([]byte(`{"value":[{"id":"s2"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	c := newTestClient(t, srv, nil)
+	folders, err := c.WalkFolders(context.Background(), "u1")
+	if err != nil {
+		t.Fatalf("WalkFolders flat chain: %v", err)
+	}
+	for _, f := range folders {
+		if !f.IsUnderDeletedItems {
+			t.Fatalf("expected out-of-order descendant %s (%s) IsUnderDeletedItems=true", f.ID, f.Path)
+		}
+	}
+
+	adopted, err := c.CreateFolder(context.Background(), "u1", "Projects")
+	if err != nil || adopted.ID != "f-projects" {
+		t.Fatalf("expected 409 ErrorFolderExists to adopt existing folder, got %+v err=%v", adopted, err)
+	}
+
+	subs, err := c.ListSubscriptions(context.Background())
+	if err != nil || len(subs) != 2 {
+		t.Fatalf("expected 2 paginated subscriptions, got %+v err=%v", subs, err)
+	}
+}
+
+func TestMovePatchAndFindByInternetMessageID(t *testing.T) {
+	t.Parallel()
+
+	var lastPatchBody patchMessageWirePayload
+	var observedRawQuery string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.0/users/u1/messages/orig-imm-id/move":
+			var body struct {
+				DestinationID string `json:"destinationId"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.DestinationID == "stale-folder" {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":{"code":"ErrorFolderNotFound","message":"Target folder deleted"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":"new-archive-imm-id","parentFolderId":"archive"}`))
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/users/u1/messages/new-archive-imm-id":
+			_, _ = w.Write([]byte(`{"id":"new-archive-imm-id","categories":["VIP","Customer"]}`))
+
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1.0/users/u1/messages/new-archive-imm-id":
+			if err := json.NewDecoder(r.Body).Decode(&lastPatchBody); err != nil {
+				t.Errorf("decode patch body: %v", err)
+			}
+			_, _ = w.Write([]byte(`{"id":"new-archive-imm-id"}`))
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/users/u1/messages":
+			observedRawQuery = r.URL.RawQuery
+			_, _ = w.Write([]byte(`{"value":[{"id":"new-archive-imm-id","parentFolderId":"archive","internetMessageId":"<o'brien@example.com>"}]}`))
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, nil)
+	ctx := context.Background()
+
+	// MoveMessage returns the new ID from Graph move response.
+	newID, err := c.MoveMessage(ctx, "u1", "orig-imm-id", "archive")
+	if err != nil {
+		t.Fatalf("MoveMessage: %v", err)
+	}
+	if newID != "new-archive-imm-id" {
+		t.Fatalf("expected new-archive-imm-id, got %q", newID)
+	}
+
+	// MoveMessage to deleted destination folder classifies as IsStaleDestination (and NOT IsNotFound!).
+	_, err = c.MoveMessage(ctx, "u1", "orig-imm-id", "stale-folder")
+	if !IsStaleDestination(err) || IsNotFound(err) {
+		t.Fatalf("expected IsStaleDestination=true and IsNotFound=false, got err=%v", err)
+	}
+
+	// PatchMessage fetches and preserves existing categories ("VIP", "Customer") while deduplicating case-insensitively.
+	markRead := true
+	err = c.PatchMessage(ctx, "u1", newID, MessagePatch{
+		IsRead:        &markRead,
+		AddCategories: []string{"vip", "Paid", "Triage:Processed"},
+	})
+	if err != nil {
+		t.Fatalf("PatchMessage add: %v", err)
+	}
+	if lastPatchBody.Categories == nil || strings.Join(*lastPatchBody.Categories, ",") != "VIP,Customer,Paid,Triage:Processed" {
+		t.Fatalf("unexpected merged categories: %+v", lastPatchBody.Categories)
+	}
+
+	// Bulk Undo removing all categories must serialize an explicit empty JSON array ("categories": []), not omit it.
+	err = c.PatchMessage(ctx, "u1", newID, MessagePatch{
+		ExistingCategories: []string{"Paid"},
+		RemoveCategories:   []string{"Paid"},
+	})
+	if err != nil {
+		t.Fatalf("PatchMessage clear: %v", err)
+	}
+	if lastPatchBody.Categories == nil || len(*lastPatchBody.Categories) != 0 {
+		t.Fatalf("expected explicit empty categories slice, got %+v", lastPatchBody.Categories)
+	}
+
+	// FindByInternetMessageID escapes OData single quotes and encodes spaces as %20 with zero literal spaces.
+	matches, err := c.FindByInternetMessageID(ctx, "u1", "<o'brien@example.com>")
+	if err != nil {
+		t.Fatalf("FindByInternetMessageID: %v", err)
+	}
+	if len(matches) != 1 || matches[0].ID != "new-archive-imm-id" {
+		t.Fatalf("unexpected matches: %+v", matches)
+	}
+	if strings.Contains(observedRawQuery, " ") || strings.Contains(observedRawQuery, "+") {
+		t.Fatalf("raw query contained literal space or '+': %s", observedRawQuery)
+	}
+	if !strings.Contains(observedRawQuery, "o%27%27brien") {
+		t.Fatalf("expected doubled single-quote OData escaping in raw query: %s", observedRawQuery)
+	}
+}
+
+func TestRBACCanaryCheck(t *testing.T) {
+	t.Parallel()
+
+	responses := map[string]struct {
+		status int
+		body   string
+	}{}
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/v1.0/users/"), "/")
+		upn := parts[0]
+		mu.Lock()
+		cfg, ok := responses[upn]
+		mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":"ErrorItemNotFound"}}`))
+			return
+		}
+		w.WriteHeader(cfg.status)
+		_, _ = w.Write([]byte(cfg.body))
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, func(cfg *ClientConfig) {
+		cfg.MaxAttempts = 2
+	})
+	ctx := context.Background()
+
+	// Fewer than 2 distinct canary mailboxes must fail closed.
+	if err := c.RBACCanaryCheck(ctx, []string{"canary1@example.com"}); !errors.Is(err, ErrCanaryFailed) {
+		t.Fatalf("expected ErrCanaryFailed for 1 canary, got %v", err)
+	}
+	if err := c.RBACCanaryCheck(ctx, []string{"canary1@example.com", "CANARY1@example.com"}); !errors.Is(err, ErrCanaryFailed) {
+		t.Fatalf("expected ErrCanaryFailed for duplicate canary UPNs, got %v", err)
+	}
+
+	// Exact 403 ErrorAccessDenied + 403 ErrorAccessDenied -> PASS.
+	mu.Lock()
+	responses["canary1@example.com"] = struct {
+		status int
+		body   string
+	}{http.StatusForbidden, `{"error":{"code":"ErrorAccessDenied","message":"Access is denied."}}`}
+	responses["canary2@example.com"] = struct {
+		status int
+		body   string
+	}{http.StatusForbidden, `{"error":{"code":"ErrorAccessDenied","message":"Access is denied."}}`}
+	mu.Unlock()
+
+	if err := c.RBACCanaryCheck(ctx, []string{"canary1@example.com", "canary2@example.com"}); err != nil {
+		t.Fatalf("expected 403+403 ErrorAccessDenied to pass, got %v", err)
+	}
+
+	// 403 + 200 -> fatal ErrCanaryFailed.
+	mu.Lock()
+	responses["canary2@example.com"] = struct {
+		status int
+		body   string
+	}{http.StatusOK, `{"value":[{"id":"breach-msg"}]}`}
+	mu.Unlock()
+	if err := c.RBACCanaryCheck(ctx, []string{"canary1@example.com", "canary2@example.com"}); !errors.Is(err, ErrCanaryFailed) {
+		t.Fatalf("expected ErrCanaryFailed on 200 breach, got %v", err)
+	}
+
+	// 403 + 404 -> fatal ErrCanaryFailed.
+	mu.Lock()
+	responses["canary2@example.com"] = struct {
+		status int
+		body   string
+	}{http.StatusNotFound, `{"error":{"code":"ErrorItemNotFound","message":"Not found"}}`}
+	mu.Unlock()
+	if err := c.RBACCanaryCheck(ctx, []string{"canary1@example.com", "canary2@example.com"}); !errors.Is(err, ErrCanaryFailed) {
+		t.Fatalf("expected ErrCanaryFailed on 404 broken canary, got %v", err)
+	}
+
+	// 403 with wrong OData error code (not ErrorAccessDenied) -> fatal ErrCanaryFailed.
+	mu.Lock()
+	responses["canary2@example.com"] = struct {
+		status int
+		body   string
+	}{http.StatusForbidden, `{"error":{"code":"Authorization_RequestDenied"}}`}
+	mu.Unlock()
+	if err := c.RBACCanaryCheck(ctx, []string{"canary1@example.com", "canary2@example.com"}); !errors.Is(err, ErrCanaryFailed) {
+		t.Fatalf("expected ErrCanaryFailed on non-ErrorAccessDenied 403, got %v", err)
+	}
+
+	// 503 on canary 1 + 200 breach on canary 2 -> fatal ErrCanaryFailed must take precedence over transient!
+	mu.Lock()
+	responses["canary1@example.com"] = struct {
+		status int
+		body   string
+	}{http.StatusServiceUnavailable, `{"error":{"code":"ErrorServerBusy"}}`}
+	responses["canary2@example.com"] = struct {
+		status int
+		body   string
+	}{http.StatusOK, `{"value":[]}`}
+	mu.Unlock()
+	if err := c.RBACCanaryCheck(ctx, []string{"canary1@example.com", "canary2@example.com"}); !errors.Is(err, ErrCanaryFailed) {
+		t.Fatalf("expected ErrCanaryFailed to beat ErrCanaryTransient when canary2 returns 200, got %v", err)
+	}
+
+	// 503 + 403 ErrorAccessDenied -> ErrCanaryTransient.
+	mu.Lock()
+	responses["canary2@example.com"] = struct {
+		status int
+		body   string
+	}{http.StatusForbidden, `{"error":{"code":"ErrorAccessDenied"}}`}
+	mu.Unlock()
+	if err := c.RBACCanaryCheck(ctx, []string{"canary1@example.com", "canary2@example.com"}); !errors.Is(err, ErrCanaryTransient) {
+		t.Fatalf("expected ErrCanaryTransient on 503+403, got %v", err)
+	}
+}
+
+func TestRetryAfter429And5xxAndConcurrencySemaphores(t *testing.T) {
+	t.Parallel()
+
+	fixedNow := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
+	var attempts atomic.Int32
+	var sleepsMu sync.Mutex
+	var recordedSleeps []time.Duration
+
+	var activeGlobal atomic.Int32
+	var maxGlobal atomic.Int32
+	var mbMu sync.Mutex
+	activePerMB := map[string]int{}
+	maxPerMB := map[string]int{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1.0/users/retry-user/checkMemberGroups" {
+			n := attempts.Add(1)
+			switch n {
+			case 1:
+				w.Header().Set("Retry-After", "3")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":{"code":"ApplicationThrottled"}}`))
+				return
+			case 2:
+				w.Header().Set("Retry-After", fixedNow.Add(4*time.Second).UTC().Format(http.TimeFormat))
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":{"code":"ApplicationThrottled"}}`))
+				return
+			case 3, 4, 5:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"code":"UnknownError"}}`))
+				return
+			default:
+				var body struct {
+					GroupIDs []string `json:"groupIds"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if len(body.GroupIDs) != 1 || body.GroupIDs[0] != "grp-1" {
+					t.Errorf("POST body lost across retries: %+v", body)
+				}
+				_, _ = w.Write([]byte(`{"value":["grp-1"]}`))
+				return
+			}
+		}
+
+		if strings.HasPrefix(r.URL.Path, "/v1.0/users/exhaust-user") {
+			attempts.Add(1)
+			w.Header().Set("request-id", "req-503")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":"ServiceUnavailable"}}`))
+			return
+		}
+
+		// Semaphore concurrency probe endpoint.
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/v1.0/users/"), "/")
+		mb := parts[0]
+
+		g := activeGlobal.Add(1)
+		for {
+			cur := maxGlobal.Load()
+			if g <= cur || maxGlobal.CompareAndSwap(cur, g) {
+				break
+			}
+		}
+		mbMu.Lock()
+		activePerMB[mb]++
+		if activePerMB[mb] > maxPerMB[mb] {
+			maxPerMB[mb] = activePerMB[mb]
+		}
+		mbMu.Unlock()
+
+		time.Sleep(12 * time.Millisecond)
+
+		mbMu.Lock()
+		activePerMB[mb]--
+		mbMu.Unlock()
+		activeGlobal.Add(-1)
+
+		_, _ = fmt.Fprintf(w, `{"id":%q,"userPrincipalName":%q,"accountEnabled":true}`, mb, mb+"@example.com")
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, func(cfg *ClientConfig) {
+		cfg.Now = func() time.Time { return fixedNow }
+		cfg.BaseRetryDelay = 10 * time.Millisecond
+		cfg.MaxRetryDelay = 10 * time.Second
+		cfg.Sleep = func(_ context.Context, d time.Duration) error {
+			sleepsMu.Lock()
+			recordedSleeps = append(recordedSleeps, d)
+			sleepsMu.Unlock()
+			return nil
+		}
+	})
+
+	// 5 failures (429 seconds, 429 HTTP-date, 3x 503) followed by 6th attempt success.
+	ok, err := c.CheckGroupMember(context.Background(), "retry-user", "grp-1")
+	if err != nil || !ok {
+		t.Fatalf("expected 6th attempt to succeed, got ok=%v err=%v", ok, err)
+	}
+	if attempts.Load() != 6 {
+		t.Fatalf("expected 6 total attempts, got %d", attempts.Load())
+	}
+	sleepsMu.Lock()
+	if len(recordedSleeps) != 5 || recordedSleeps[0] < 3*time.Second || recordedSleeps[1] < 4*time.Second {
+		t.Fatalf("expected Retry-After seconds (>=3s) and HTTP-date (>=4s) honored, got %v", recordedSleeps)
+	}
+	sleepsMu.Unlock()
+
+	// Exhausting all 6 attempts returns *GraphError.
+	attempts.Store(0)
+	_, err = c.ResolveUser(context.Background(), "exhaust-user")
+	var ge *GraphError
+	if !errors.As(err, &ge) || ge.Status != http.StatusServiceUnavailable || ge.RequestID != "req-503" {
+		t.Fatalf("expected 503 GraphError after 6 attempts, got %v", err)
+	}
+	if attempts.Load() != DefaultMaxAttempts {
+		t.Fatalf("expected %d attempts on exhaustion, got %d", DefaultMaxAttempts, attempts.Load())
+	}
+
+	// Concurrency test: 30 goroutines across 5 mailboxes -> global <= 8 and per-mailbox <= 2.
+	var wg sync.WaitGroup
+	for i := 0; i < 30; i++ {
+		mb := fmt.Sprintf("mb-%d", i%5)
+		wg.Add(1)
+		go func(mailbox string) {
+			defer wg.Done()
+			if _, err := c.ResolveUser(context.Background(), mailbox); err != nil {
+				t.Errorf("concurrent ResolveUser(%s): %v", mailbox, err)
+			}
+		}(mb)
+	}
+	wg.Wait()
+
+	if gotGlobal := maxGlobal.Load(); gotGlobal > DefaultGlobalConcurrency {
+		t.Fatalf("global semaphore exceeded %d: got %d", DefaultGlobalConcurrency, gotGlobal)
+	}
+	mbMu.Lock()
+	for mb, peak := range maxPerMB {
+		if peak > DefaultPerMailboxConcurrency {
+			t.Fatalf("per-mailbox semaphore for %s exceeded %d: got %d", mb, DefaultPerMailboxConcurrency, peak)
+		}
+	}
+	mbMu.Unlock()
+}
+
+func TestCanaryTopCodeAndOpaqueTokenRejection(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		// Top-level code is BadRequest while innerError.code is ErrorAccessDenied:
+		// TopCode must stay BadRequest and RBACCanaryCheck must fail closed.
+		_, _ = w.Write([]byte(`{"error":{"code":"BadRequest","innerError":{"code":"ErrorAccessDenied"}}}`))
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, nil)
+	if err := c.RBACCanaryCheck(context.Background(), []string{"c1@example.com", "c2@example.com"}); !errors.Is(err, ErrCanaryFailed) {
+		t.Fatalf("expected ErrCanaryFailed when top-level code is BadRequest, got %v", err)
+	}
+
+	// Non-JWT / unparseable tokens must never silently bypass VerifyNoEntraMailRoles.
+	for _, badTok := range []string{"opaque-not-a-jwt", "hdr.not_base64!@#$.sig"} {
+		badClient := newTestClient(t, srv, func(cfg *ClientConfig) {
+			cfg.TokenSource = TokenFunc(func(context.Context) (string, error) { return badTok, nil })
+		})
+		if err := badClient.RBACCanaryCheck(context.Background(), []string{"c1@example.com", "c2@example.com"}); !errors.Is(err, ErrCanaryFailed) {
+			t.Fatalf("expected ErrCanaryFailed for unparseable token %q, got %v", badTok, err)
+		}
+	}
+}
+
+func TestMoveMessageNoAmbiguousRetry(t *testing.T) {
+	t.Parallel()
+
+	t.Run("committed move before connection drop returns ErrAmbiguousOutcome without retry", func(t *testing.T) {
+		var moveHits atomic.Int32
+		var committed atomic.Bool
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			moveHits.Add(1)
+			committed.Store(true) // move happened server-side before socket dropped
+			if hj, ok := w.(http.Hijacker); ok {
+				conn, _, err := hj.Hijack()
+				if err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer srv.Close()
+
+		c := newTestClient(t, srv, nil)
+		_, err := c.MoveMessage(context.Background(), "u1", "msg-1", "archive")
+		if !errors.Is(err, ErrAmbiguousOutcome) {
+			t.Fatalf("expected ErrAmbiguousOutcome, got %v", err)
+		}
+		if !committed.Load() {
+			t.Fatal("expected server move to have committed")
+		}
+		if moveHits.Load() != 1 {
+			t.Fatalf("expected exactly 1 HTTP attempt on ambiguous drop, got %d", moveHits.Load())
+		}
+	})
+
+	t.Run("503 on move returns ErrAmbiguousOutcome without retry", func(t *testing.T) {
+		var moveHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			moveHits.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":"ErrorServerBusy"}}`))
+		}))
+		defer srv.Close()
+
+		c := newTestClient(t, srv, nil)
+		_, err := c.MoveMessage(context.Background(), "u1", "msg-1", "archive")
+		if !errors.Is(err, ErrAmbiguousOutcome) {
+			t.Fatalf("expected ErrAmbiguousOutcome on 503, got %v", err)
+		}
+		if moveHits.Load() != 1 {
+			t.Fatalf("expected 1 attempt on 503 move, got %d", moveHits.Load())
+		}
+	})
+
+	t.Run("429 before execution retries and succeeds", func(t *testing.T) {
+		var moveHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if moveHits.Add(1) == 1 {
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":{"code":"ApplicationThrottled"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"moved-after-429"}`))
+		}))
+		defer srv.Close()
+
+		c := newTestClient(t, srv, nil)
+		id, err := c.MoveMessage(context.Background(), "u1", "msg-1", "archive")
+		if err != nil || id != "moved-after-429" {
+			t.Fatalf("expected 429 retry to succeed, got id=%q err=%v", id, err)
+		}
+		if moveHits.Load() != 2 {
+			t.Fatalf("expected 2 attempts for 429 recovery, got %d", moveHits.Load())
+		}
+	})
+}
+
+func TestCreateFolderValidatesFullPathBeforeGraphCalls(t *testing.T) {
+	t.Parallel()
+
+	var httpHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, nil)
+
+	tooDeep := make([]string, ir.MaxFolderDepth+1)
+	for i := range tooDeep {
+		tooDeep[i] = "sub"
+	}
+	for _, invalid := range []string{
+		strings.Join(tooDeep, "/"),
+		"Receipts/../Secret",
+		"Receipts//Sub",
+		"",
+	} {
+		if _, err := c.CreateFolder(context.Background(), "u1", invalid); err == nil {
+			t.Fatalf("expected CreateFolder(%q) to fail validation", invalid)
+		}
+	}
+	if httpHits.Load() != 0 {
+		t.Fatalf("expected 0 Graph HTTP calls on invalid folder path, got %d", httpHits.Load())
+	}
+}
+
+func TestListGALUsersAndGroupsPagination(t *testing.T) {
+	t.Parallel()
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/v1.0/users" && r.URL.Query().Get("page") == "":
+			if sel := r.URL.Query().Get("$select"); !strings.Contains(sel, "jobTitle") || !strings.Contains(sel, "country") {
+				t.Fatalf("expected jobTitle and country in $select, got %q", sel)
+			}
+			_, _ = fmt.Fprintf(w, `{"value":[{"id":"u1","displayName":"Maya","mail":"Maya@example.com","department":"Software Engineering","jobTitle":"Eng","country":"United States"}],"@odata.nextLink":%q}`, srvURL+"/v1.0/users?page=2")
+		case r.URL.Path == "/v1.0/users" && r.URL.Query().Get("page") == "2":
+			_, _ = w.Write([]byte(`{"value":[{"id":"u2","displayName":"Jordan","userPrincipalName":"jvance@example.com","department":"Leadership","jobTitle":"CEO","country":"Israel"}]}`))
+		case r.URL.Path == "/v1.0/groups":
+			_, _ = w.Write([]byte(`{"value":[{"id":"grp-1","displayName":"Software Team","mail":"sw@example.com"}]}`))
+		case r.URL.Path == "/v1.0/groups/grp-1/members" && r.URL.Query().Get("page") == "":
+			_, _ = fmt.Fprintf(w, `{"value":[{"mail":"Maya@example.com"}],"@odata.nextLink":%q}`, srvURL+"/v1.0/groups/grp-1/members?page=2")
+		case r.URL.Path == "/v1.0/groups/grp-1/members" && r.URL.Query().Get("page") == "2":
+			_, _ = w.Write([]byte(`{"value":[{"userPrincipalName":"liam@example.com"},{"mail":"maya@example.com"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	c := newTestClient(t, srv, nil)
+	users, err := c.ListGALUsers(context.Background())
+	if err != nil {
+		t.Fatalf("ListGALUsers: %v", err)
+	}
+	if len(users) != 2 || users[0].Email != "maya@example.com" || users[0].JobTitle != "Eng" || users[0].Country != "United States" || users[1].Email != "jvance@example.com" || users[1].Country != "Israel" {
+		t.Fatalf("unexpected GAL users: %+v", users)
+	}
+
+	groups, members, err := c.ListGALGroupsWithMembers(context.Background())
+	if err != nil {
+		t.Fatalf("ListGALGroupsWithMembers: %v", err)
+	}
+	if len(groups) != 1 || len(members["grp-1"]) != 2 {
+		t.Fatalf("unexpected GAL groups/members: groups=%+v members=%+v", groups, members)
+	}
+}

@@ -1,0 +1,19 @@
+{{define "title"}}Sign in · Mailchute{{end}}
+{{define "topbar_extra"}}{{end}}
+{{define "content"}}
+<div class="login-wrap">
+  <section class="login-card" aria-labelledby="login-heading">
+    <div>
+      <p class="eyebrow">{{if .OrgName}}{{.OrgName}} {{end}}Microsoft 365</p>
+      <h1 id="login-heading">Sign in to Mailchute</h1>
+    </div>
+    <p class="hint">Design your personal sorting tree in plain English, test changes on sample emails before anything moves, and keep urgent messages in Inbox automatically.</p>
+    {{if .OIDCEnabled}}
+    <a class="button-primary" href="/auth/login" title="Sign in with your SSO account.">Sign in with SSO</a>
+    {{end}}
+    {{if .DevLoginEnabled}}
+    <a class="button-quiet" href="/dev/login" title="Sign in as a local development test user.">Development User Switcher</a>
+    {{end}}
+  </section>
+</div>
+{{end}}

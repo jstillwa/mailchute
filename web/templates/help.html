@@ -1,0 +1,92 @@
+{{define "title"}}Help Guide · Mailchute{{end}}
+{{define "topbar_extra"}}{{end}}
+{{define "content"}}
+<article class="panel-card help-page" aria-labelledby="help-heading">
+  <div class="panel-head">
+    <div>
+      <h1 id="help-heading">How Mail Sorter works</h1>
+      <p class="hint">Build, test, and operate your email sorting tree.</p>
+    </div>
+    <div class="form-actions">
+      <form method="post" action="/tutorial/reset" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <button class="button-primary button-sm" type="submit" title="Open the 4-step welcome tour on your sorting board.">Replay quick welcome tour</button>
+      </form>
+      <a class="button-quiet button-sm" href="/" title="Return to your sorting board.">Back to Sorting Board</a>
+    </div>
+  </div>
+
+  <section class="help-section" aria-labelledby="help-metaphor">
+    <h2 id="help-metaphor">1. How the sorting tree works</h2>
+    <p>Each new email enters at the <strong>Start</strong> card at the top of the board. The email moves down through your cards until it reaches a <strong>STOP</strong> bin.</p>
+    <p>The first matching card decides the result. Put your top rules near the top of the tree, such as mail from your boss, your team, or urgent alerts. Those rules keep important mail in your Inbox before lower cards can file it.</p>
+  </section>
+
+  <section class="help-section" aria-labelledby="help-switches">
+    <h2 id="help-switches">2. Controls: Draft, Publish, Practice Mode, and Sorting</h2>
+    <div class="data-table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th scope="col">Control</th>
+            <th scope="col">What it does</th>
+            <th scope="col">Moves Outlook mail?</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Draft</strong></td>
+            <td>Stores your private working copy of the tree. Edit cards, add folders, and drop test emails here.</td>
+            <td>No. Draft edits never touch your Outlook mailbox.</td>
+          </tr>
+          <tr>
+            <td><strong>Publish draft</strong></td>
+            <td>Copies your draft to your active sorting tree.</td>
+            <td>Yes, for new mail after you publish, when Sorting is On and Practice Mode is Off.</td>
+          </tr>
+          <tr>
+            <td><strong>Practice mode</strong></td>
+            <td>Tests your active tree on real new mail and logs each result in <strong>Activity</strong>.</td>
+            <td>No. Practice mode leaves every email untouched in Outlook.</td>
+          </tr>
+          <tr>
+            <td><strong>Sorting: On / Off</strong></td>
+            <td>Starts or pauses automatic sorting for your mailbox.</td>
+            <td>Yes, when Sorting is <strong>On</strong> and Practice Mode is <strong>Off</strong>.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="help-section" aria-labelledby="help-cards">
+    <h2 id="help-cards">3. The three card types</h2>
+    <ul class="help-list">
+      <li><strong>Rule Check:</strong> Matches exact email facts. Match a sender, a company team, a domain, subject words, calendar replies, attachments, or known threads.</li>
+      <li><strong>AI Step:</strong> Reads the email text when exact rules are not enough. Use <strong>AI Pick One</strong> to choose a folder. Use <strong>AI Yes / No</strong> to answer one plain question. Use <strong>AI Urgency Scale</strong> to separate urgent mail from routine mail. Unsure emails go to <em>Other / Unsure</em>.</li>
+      <li><strong>Action:</strong> Sets the final result for the email. Choose <strong>Move to folder</strong>, <strong>Keep in Inbox</strong>, <strong>Archive</strong>, or <strong>Delete</strong> (moves to Deleted Items). Choose <strong>Modify only &amp; continue</strong> to tag, flag, or mark read, then continue down the tree.</li>
+    </ul>
+  </section>
+
+  <section class="help-section" aria-labelledby="help-assistant">
+    <h2 id="help-assistant">4. Rule Assistant and Make this better</h2>
+    <p>Open <strong>Ask Assistant</strong> in the top bar to open the side drawer. Type the rule you want in plain words. Example: If anyone from the software team sends me an email, and it is important, keep it in the inbox.</p>
+    <p>The Assistant reads the company staff list to match people, teams, titles, and countries. If a detail is missing, the Assistant asks a short question. Review the proposed cards before you click <strong>Apply to Draft</strong>.</p>
+    <p>Inside any AI card, click <strong>Make this better</strong> to get clearer wording. Compare the before and after text before you apply the change.</p>
+  </section>
+
+  <section class="help-section" aria-labelledby="help-testing">
+    <h2 id="help-testing">5. Test your tree before moving mail</h2>
+    <p>Open the <strong>Incoming email chute</strong> at the top of the board. Click <strong>Generate test emails</strong> to create sample emails for every branch, or write your own test email.</p>
+    <p>Click <strong>Drop 1 email</strong> or <strong>Step next</strong> to watch the path light up card by card. Inspect the <strong>Destination bins</strong> tray at the bottom. Click <strong>Read</strong> on any test email to view the full text and the exact words that matched each card.</p>
+  </section>
+
+  <section class="help-section" aria-labelledby="help-undo">
+    <h2 id="help-undo">6. Undo mistakes</h2>
+    <ul class="help-list">
+      <li><strong>Undo a draft edit:</strong> Click <strong>Undo</strong> in the top bar to reverse your last draft edit. Click <strong>Revert</strong> to return to the prior published tree.</li>
+      <li><strong>Undo a live Outlook move:</strong> Open <strong>Activity</strong> to see the last 14 days of results. Select the moved emails, then click <strong>Undo selected moves &amp; pause sorting</strong>. Mailchute reverses only its own changes and pauses sorting until you fix the rule.</li>
+    </ul>
+  </section>
+</article>
+{{end}}
