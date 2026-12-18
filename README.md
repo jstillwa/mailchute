@@ -1,26 +1,99 @@
 # Mailchute
 
-**Mailchute** is a visual, branching AI email classifier and background inbox runner for **Microsoft 365** built in Go with SQLite WAL, HTML-first templates, and htmx 4.
+Mailchute sorts Microsoft 365 email through a visual branching tree. It runs as one Go binary with SQLite WAL, server-rendered HTML, and htmx 4.
 
-Every incoming email enters at the top of your personal sorting tree and cascades downward through deterministic rule checks, AI classification cards, and safe actions until it reaches a destination bin.
+Every new email enters at the top of a user's tree. The email moves down through rule cards, AI cards, and actions until it reaches a destination bin.
 
-## Features
+## Capabilities
 
-- **Visual Pachinko Sorting Tree**: Build top-to-bottom workflows combining exact rules (sender, GAL team/group, domain, subject, attachments, RSVP, conversation thread) with AI steps (**Pick One**, **Yes / No**, **Urgency Scale**).
-- **Safe Rehearsal Before Live Sorting**: Generate path-coverage test emails, step through traces pin-by-pin, inspect highlighted trigger words, and run **Practice mode** on real mail before ever moving a message.
-- **Plain-English Rule Assistant & Coach**: Describe rules in everyday English with cached Microsoft Entra GAL context (`User.Read.All`, `Group.Read.All`, `GroupMember.Read.All`), or click **Make this better** for a Before/After wording preview.
-- **Recoverable by Design**:
-  - Draft edits are versioned with 20-step **Undo** and one-click **Revert** across published versions.
-  - All deletions move to `Deleted Items` via Graph `/move` (never HTTP `DELETE`), and moves into folders under `Deleted Items` are blocked.
-  - **Activity Log** retains 14 days of decisions with conflict-aware **Bulk Undo** that restores only what Mailchute changed and pauses sorting automatically.
-- **Strict Tenant Isolation & Exchange RBAC Guardrails**:
-  - Zero `Mail.*` application permissions in Microsoft Entra ID; mailbox access is scoped via an Exchange Online RBAC Application Access Policy to a single opted-in security group.
-  - Startup and hourly **RBAC Canary Check** verifies `403` against out-of-scope mailboxes and halts all sorting and recovery if permissions widen.
-  - Host-split ingress isolates public Graph webhooks (`/webhooks/graph`, `/webhooks/graph/lifecycle`, `/readyz`) from the authenticated UI console.
+- **Branching Sorting Tree**: Build top-to-bottom trees with exact rules and AI steps. Match a sender, team, domain, subject word, file, RSVP, or thread. Add **AI Pick One**, **AI Yes / No**, and **AI Urgency Scale** cards when exact rules are not enough.
+- **Fit-to-Width Canvas**: View wide trees with no side scrolling. Mailchute scales the tree to fit the board width and offers a **Fit to width** / **Zoom: 100%** button.
+- **Safe Rehearsal Chute**: Open the **Incoming email chute** to build sample emails for each branch. Drop one email, step card by card, or drop the whole deck. Click **Read** to view the full email and see which card matched.
+- **Rule Assistant**: Open the **Rule Assistant** side panel and type a rule in plain words. The Assistant reads the cached Entra staff list (`User.Read.All`, `Group.Read.All`, `GroupMember.Read.All`) to find people, teams, titles, and countries. Review each proposed card before applying it to your draft.
+- **Prompt Coach (`Make this better`)**: Open any AI card and click **Make this better**. Compare the old and new wording before you save.
+- **Practice Mode and 14-Day Bulk Undo**: New users start in **Practice mode**. Practice mode logs decisions without moving mail in Outlook. You can undo live moves for 14 days in the **Activity Log**. Bulk Undo restores only fields Mailchute changed and pauses sorting at once.
+- **Soft Delete Only**: Delete actions move mail to `Deleted Items` through Graph `/move`. Mailchute never sends HTTP `DELETE`, and checks block custom folders under `Deleted Items`.
+- **Exchange RBAC and Canary Probes**: The Entra app holds zero `Mail.*` roles. Mailbox access comes only from an Exchange Online RBAC policy scoped to opted-in mailboxes. Mailchute checks two out-of-scope canary mailboxes at start and every hour. If either canary fails to return `403`, Mailchute halts all sorting and recovery.
+- **Split-Ingress Webhooks and Delta Sync**: Public Graph webhooks (`/webhooks/graph`, `/webhooks/graph/lifecycle`, `/readyz`) bind to one public host. The UI, Activity Log, Admin view, and OIDC callback stay on an internal host. A 2-minute delta sync catches any missed webhook event.
 
-## Quickstart (Local Development Mode)
+## Screenshots
 
-Run Mailchute completely offline with mock Microsoft 365 mailboxes, a mock GAL directory, and a deterministic local decider/coach:
+### Branching Sorting Board
+
+![Mailchute sorting board with branching tree, closed chute, and bins.](docs/images/board.png)
+
+*The board opens with the chute closed so the full tree stays in view. Click any card to open its inline editor.*
+
+### Incoming Email Chute and Drop Trace
+
+![Incoming email chute open with test emails, trace steps, and lit path.](docs/images/drop-trace.png)
+
+*Drop test emails to light up the winning path card by card. The trace shows each step on the right and updates the bin counts at the bottom.*
+
+### Full-Email Inspector Dialog
+
+![Full-email dialog with headers, body text, and matched cards.](docs/images/inspector-dialog.png)
+
+*Click Read on any test email to open the full text and see each card that fired along the path.*
+
+### Rule Assistant
+
+![Rule Assistant side panel beside the auto-fitted tree.](docs/images/assistant.png)
+
+*The Assistant reads your staff list and asks short questions with quick-reply buttons. The tree fits beside the panel with no side scrolling.*
+
+### Inline Wording Coach (`Make this better`)
+
+![AI card editor with old and new wording from the Coach.](docs/images/card-coach.png)
+
+*Click Make this better inside any AI card to view an old-and-new wording diff tied to your draft.*
+
+### Activity Log and Bulk Undo
+
+![Activity Log table with live rows, practice rows, and Undo boxes.](docs/images/activity.png)
+
+*The Activity Log keeps 14 days of results. Search, sort, page through 25, 50, or 100 rows, export TSV, or undo live moves.*
+
+### Operations and Admin Console
+
+![Admin view with user counts, system health, and pause buttons.](docs/images/admin.png)
+
+*The Admin view shows counts, AI token totals, RBAC status, and pause buttons. Email subjects, senders, and bodies never appear here.*
+
+See the [User and Operator Guide](docs/USER-GUIDE.md) for card types, Exchange RBAC setup, OIDC group claims, and deploy steps.
+
+## Architecture
+
+```text
++-------------------------------------------------------------------+
+| Internal Network / VPN                                            |
+|                                                                   |
+|  Browser (HTML-first + htmx 4, strict CSP)                        |
+|      |  HTTPS (BASE_URL: /, /activity, /admin, /help, /auth/*)    |
+|      v                                                            |
+|  +-------------------------------------------------------------+  |
+|  | Mailchute Go Binary (cmd/mailchute, single container)       |  |
+|  |                                                             |  |
+|  |  Web UI & OIDC PKCE       SQLite WAL (/data/mailchute.db)   |  |
+|  |  Workflow IR & Engine     Durable Execution Intents         |  |
+|  |  Hourly GAL Cache         14-Day Activity & Undo Ledger     |  |
+|  +--------+---------------------+--------------------+---------+  |
++-----------|---------------------|--------------------|------------+
+            |                     |                    |
+   HTTPS    |            HTTPS    |           HTTPS    |
+            v                     v                    v
+   Microsoft Graph        Decider API          OpenAI-Compatible LLM
+   (Cert Auth +           (Google Gemini       (Rule Assistant,
+    Exchange RBAC +        Decisions or         Wording Coach,
+    2 Canary Probes)       TypeSafe Jev)        Test Email Deck)
+            ^
+            |  HTTPS POST (HOOKS_BASE_URL: /webhooks/graph*)
+   Microsoft Graph Webhooks (public reverse proxy, UI routes return 404)
+```
+
+## Quickstart (Local Dev Mode)
+
+Run Mailchute offline with mock mailboxes, a mock staff list, and a local decider.
 
 ```bash
 ENV=development \
@@ -31,71 +104,87 @@ SESSION_SECRET=dev-session-secret-must-be-at-least-32-bytes \
 go run -tags devmode ./cmd/mailchute
 ```
 
-Open `http://localhost:8080` and click **Development User Switcher** to sign in as a test user.
+Open `http://localhost:8080` and sign in with the dev user picker.
 
-> Production binaries built without `-tags devmode` compile out `/dev/*` routes and refuse `DEV_MODE=1`.
+Release builds omit `-tags devmode`. Those builds compile out `/dev/*` routes and fail to start if you set `DEV_MODE=1`.
 
 ## Container Deployment (GHCR)
 
-Pre-built images are published to GitHub Container Registry:
+Pull the release image from GitHub Container Registry.
 
 ```bash
 docker pull ghcr.io/jstillwa/mailchute:latest
 ```
 
-Or build locally:
+Build the image from source.
 
 ```bash
 docker build -f deploy/Dockerfile -t mailchute:local .
 ```
 
-See `config/deploy.example.yml` and `.kamal/secrets.example` for a ready-to-adapt Kamal 2 deployment layout.
+Copy `config/deploy.example.yml` and `.kamal/secrets.example` to deploy with Kamal 2. Mount `/data` writable by UID `1000` for SQLite WAL. Mount `/secrets` read-only for the Graph PEM cert.
 
 ## Configuration Reference
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `ENV` | Yes | — | `production` or `development` |
-| `DEV_MODE` | No | unset | Set to `1` in `-tags devmode` builds for local mock login & decider |
-| `LISTEN_ADDR` | No | `:8080` | HTTP listen address |
-| `BASE_URL` | Yes | — | Public/internal HTTPS URL for the UI host |
-| `HOOKS_BASE_URL` | No | — | Separate HTTPS host URL for Graph webhook ingress |
-| `DB_PATH` | Yes | — | SQLite database file path (mode `0600`, WAL enabled) |
-| `SESSION_SECRET` | Yes | — | HMAC/session secret (`>= 32` bytes) |
-| `ORG_NAME` | No | `""` | Optional organization label shown on the sign-in screen |
-| `OKTA_ISSUER` | Prod | — | OIDC issuer URL |
-| `OKTA_CLIENT_ID` | Prod | — | OIDC client ID |
-| `OKTA_CLIENT_SECRET` | Prod | — | OIDC client secret |
-| `OKTA_ADMIN_GROUP` | Prod | — | OIDC group granting `/admin` access |
-| `GRAPH_TENANT_ID` | Prod | — | Microsoft Entra tenant ID |
-| `GRAPH_CLIENT_ID` | Prod | — | Microsoft Entra application client ID |
-| `GRAPH_CERT_PATH` | Prod | — | Path to PEM certificate + private key for Graph client assertions |
-| `GRAPH_NEXT_CERT_PATH` | No | — | Optional overlap PEM path during certificate rotation |
-| `ENTRA_RBAC_GROUP_ID` | Prod | — | Entra security group ID scoped for Exchange RBAC mailbox access |
-| `RBAC_CANARY_UPNS` | Prod | — | Comma-separated (`>= 2`) out-of-scope mailboxes expected to return `403` |
-| `DECIDER_PROVIDER` | Prod | `local_dev` (dev) | `typesafe_jev` or `google_decisions` |
-| `DECIDER_MODEL` | Prod | — | Classifier model identifier |
-| `TYPESAFE_API_KEY` | Conditional | — | Required when `DECIDER_PROVIDER=typesafe_jev` |
-| `TYPESAFE_BASE_URL` | No | — | Optional custom endpoint for TypeSafe-compatible hosts |
-| `GOOGLE_DECISIONS_API_KEY` | Conditional | — | Required when `DECIDER_PROVIDER=google_decisions` |
-| `LLM_BASE_URL` | Prod | — | OpenAI-compatible LLM gateway base URL (`BIFROST_BASE_URL` accepted as fallback) |
-| `LLM_API_KEY` | Prod | — | OpenAI-compatible LLM gateway API key (`BIFROST_API_KEY` accepted as fallback) |
-| `COACH_MODEL` | No | `anthropic/claude-sonnet-5-5` | Model ID for Rule Assistant and wording Coach |
-| `SLACK_WEBHOOK_URL` | No | — | Optional HTTPS webhook URL for operational alerts |
+| `ENV` | Yes | none | Set `production` or `development`. |
+| `DEV_MODE` | No | unset | Set `1` in `-tags devmode` builds for local mock auth and decider. |
+| `LISTEN_ADDR` | No | `:8080` | HTTP listen address inside the container. |
+| `BASE_URL` | Yes | none | HTTPS origin for the web UI host. |
+| `HOOKS_BASE_URL` | No | none | Separate HTTPS origin for public Graph webhooks. |
+| `DB_PATH` | Yes | none | SQLite database file path (mode `0600`, WAL mode). |
+| `SESSION_SECRET` | Yes | none | Session HMAC secret (at least 32 bytes). |
+| `CSRF_SECRET` | No | derived | Dedicated CSRF secret (recommended in production). |
+| `ORG_NAME` | No | empty | Optional company label shown on the sign-in page. |
+| `OKTA_ISSUER` | Prod | none | OIDC issuer URL (use the Org server URL for app-level group claims). |
+| `OKTA_CLIENT_ID` | Prod | none | OIDC client ID. |
+| `OKTA_CLIENT_SECRET` | Prod | none | OIDC client secret. |
+| `OKTA_ADMIN_GROUP` | Prod | none | Group name in the OIDC `groups` claim granting `/admin` access. |
+| `GRAPH_TENANT_ID` | Prod | none | Microsoft Entra tenant ID. |
+| `GRAPH_CLIENT_ID` | Prod | none | Microsoft Entra application client ID. |
+| `GRAPH_CERT_PATH` | Prod | none | Path to PEM cert and private key for Graph auth. |
+| `GRAPH_NEXT_CERT_PATH` | No | none | Overlap PEM path for zero-downtime cert rotation. |
+| `ENTRA_RBAC_GROUP_ID` | Prod | none | Entra security group ID gating live mailbox access. |
+| `RBAC_CANARY_UPNS` | Prod | none | At least two comma-separated out-of-scope mailboxes expected to return `403`. |
+| `DECIDER_PROVIDER` | Prod | `local_dev` (dev) | Choose `google_decisions` or `typesafe_jev`. |
+| `DECIDER_MODEL` | Prod | none | Classifier model ID (for example `gemini-decision-2` or `jev-1.14.0`). |
+| `GOOGLE_DECISIONS_API_KEY` | Conditional | none | Required when `DECIDER_PROVIDER=google_decisions`. |
+| `TYPESAFE_API_KEY` | Conditional | none | Required when `DECIDER_PROVIDER=typesafe_jev`. |
+| `TYPESAFE_BASE_URL` | No | none | Optional custom base URL for TypeSafe-compatible hosts. |
+| `LLM_BASE_URL` | Prod | none | OpenAI-compatible gateway URL (`BIFROST_BASE_URL` works as fallback). |
+| `LLM_API_KEY` | Prod | none | OpenAI-compatible gateway key (`BIFROST_API_KEY` works as fallback). |
+| `COACH_MODEL` | No | `anthropic/claude-sonnet-5-5` | Model ID for the Rule Assistant, Coach, and test deck. |
+| `SLACK_WEBHOOK_URL` | No | none | Optional HTTPS webhook URL for canary halt and system alerts. |
 
-## Architecture
+## Verification
 
-- `cmd/mailchute/`: Binary entry point and build-tagged production/dev wiring (`wire_prod.go`, `wire_dev.go`).
-- `internal/ir/`: Strict versioned workflow IR (`ir_version: 1`), validator, subtree splicer, and starter templates.
-- `internal/engine/`: Pure deterministic + AI workflow evaluator and text-span highlighter.
-- `internal/decider/`: Bounded, HTTPS-validated adapters for TypeSafe Jev, Google Decisions, and `local_dev`.
-- `internal/coach/`: Rule Assistant and prompt Coach over OpenAI-compatible `/v1/chat/completions` gateways.
-- `internal/graph/`: Microsoft Graph certificate auth, folder cache, delta queries, GAL sync, and RBAC canary checks.
-- `internal/mailrun/`: Lease-fenced runner, durable intent state machine (`planned -> moving -> patching -> done`), deferred replay, webhook handler, and conflict-aware bulk restore.
-- `internal/db/`: SQLite WAL persistence, expand-only migrations, and `UserRepo`-scoped isolation.
-- `internal/auth/`: OIDC PKCE + RS256 login, immutable identity binding, and CSRF-protected sessions.
-- `internal/web/` & `web/`: HTML-first Go templates, self-hosted `htmx 4.0.2`, self-hosted fonts, and modular CSS/JS.
+Run the release and dev test suites.
+
+```bash
+go vet ./...
+go vet -tags devmode ./...
+go test -race -count=1 ./...
+go test -tags devmode -race -count=1 ./...
+node --check web/static/js/pachinko-ui.js
+```
+
+## Repository Layout
+
+| Path | Role |
+| --- | --- |
+| `cmd/mailchute/` | Main entry point and build-tagged release or dev wiring (`wire_prod.go`, `wire_dev.go`). |
+| `internal/ir/` | Tree schema (`ir_version: 1`), checker, fallback splicer, and starter templates. |
+| `internal/engine/` | Pure rule matcher, decider runner, and text highlighter. |
+| `internal/decider/` | HTTPS clients for Google Gemini Decisions, TypeSafe Jev, and `local_dev`. |
+| `internal/coach/` | Rule Assistant, wording Coach, and test deck client over `/v1/chat/completions`. |
+| `internal/graph/` | Cert auth, folder cache, delta sync, staff sync, and canary probes. |
+| `internal/mailrun/` | Lease runner, durable intents, webhook handler, retry queue, and bulk undo. |
+| `internal/db/` | SQLite WAL store, expand-only schema updates, and `UserRepo`-scoped queries. |
+| `internal/auth/` | OIDC PKCE sign-in, Entra user binding, and CSRF sessions. |
+| `internal/web/` & `web/` | Go HTML templates, self-hosted `htmx 4.0.2`, self-hosted fonts, and CSS/JS. |
+| `deploy/` | Multi-stage Dockerfile (`golang:1.27-alpine` to `alpine:3.24`) and SQLite backup script. |
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
