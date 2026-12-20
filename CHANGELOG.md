@@ -1,6 +1,19 @@
 # Changelog
 
-All notable changes to this project are documented in this file.
+All notable changes to this project will be documented in this file.
+
+## [1.1.0] - 2026-12-20
+
+### Added
+- Parallel **`And` ("Do all")** workflow node (`internal/ir`, `internal/engine`, `web/templates/partials/tree.html`, `web/static/js/pachinko-ui.js`) supporting 2–4 parallel lanes with single-placement enforcement, no nesting, bounded cost accounting (`depth <= 12`, `deciders <= 3`, `integrations <= 4`), multi-lane Pachinko trace highlighting, and `.peg-token` deduplication.
+- User-owned **Integrations** layer (`internal/integration/`, `internal/web/handlers_integrations.go`, `web/templates/integrations.html`) behind a 6-method compile-time `Provider` registry with 4 built-in providers: **Generic HTTPS Webhook** (Standard Webhooks v1 HMAC `whsec_` or Bearer), **Slack Workflow Builder webhook**, **Microsoft Teams Workflows Adaptive Card v1.4 webhook**, and **Jira Cloud REST v3** ticket creation (scoped/classic auto-detect, ADF v1, `createmeta` label caching, and JQL retry deduplication).
+- AES-256-GCM connection and delivery payload encryption (`INTEGRATION_ENCRYPTION_KEY`) with origin-bound `ConnAAD` and `DeliveryAAD`, SSRF-hardened `SafeHTTPClient` (`ControlContext`, `Unmap()`, RFC 6890/8190/NetBird/deprecated IPv6 prefix blocking, redirect refusal, 64 KiB body cap, scrubbed static errors), and fresh-credential enforcement on destination/auth changes.
+- Expand-only SQLite migration v5 (`integration_connections`, `integration_deliveries`, composite same-user foreign keys), transactional outbox in `CompleteIntentWithDecision`, lease-fenced 4-worker `Dispatcher` with per-user hourly quota reservation, circuit breakers, 24-hour payload scrubbing, 14-day pruning, and lease-coordinated shutdown within Kamal's 20-second drain window.
+- Lazy post-move `MoveResult.WebLink` and `GetWebLink` retrieval (leaving `DeltaSelectFields` and `DeltaSelectFingerprint()` unchanged), Activity Log delivery status badges with Go-validated `https://` links, hardened TSV formula sanitization, numeric-only Admin delivery counters, and atomic Admin kill-switch pausing of both sorting and active connections.
+
+### Security
+- Widened global authentication, CSRF, and body-size middleware to all non-safe HTTP methods (`PUT`, `PATCH`, `DELETE`, `POST`), kept `/integrations*` routes strictly off `hooksHost`, and added session-HMAC-signed authenticated redirect banners and allowlisted `/login` errors.
+- Scrubbed integration templates/params from Bifrost coach prompts, blocked assistant-proposed integration nodes, prevented `CreateFolder` mutations in Shadow Mode, and enforced `users.enabled_at` advancement when toggling Practice Mode to Live Mode.
 
 ## [1.0.0] - 2026-12-17
 
