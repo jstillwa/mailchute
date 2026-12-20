@@ -72,6 +72,22 @@ func (s *Server) handleTestGenerate(w http.ResponseWriter, r *http.Request, user
 	http.Redirect(w, r, s.signedRedirectURL(sess, "/", url.Values{"chute": {"open"}}, "toast", "Generated fresh test emails"), http.StatusSeeOther)
 }
 
+func (s *Server) renderDropError(
+	w http.ResponseWriter,
+	r *http.Request,
+	user db.User,
+	sess db.Session,
+	status int,
+	msg string,
+) {
+	s.renderBoardView(w, r, user, sess, boardRenderOpts{
+		Status:      status,
+		ChuteErrMsg: msg,
+		ChuteOpen:   true,
+		EditID:      ir.NodeID(strings.TrimSpace(r.URL.Query().Get("edit"))),
+	})
+}
+
 func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
 	dr, wf, err := s.ensureDraft(r.Context(), user)
 	if err != nil {
@@ -92,7 +108,7 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 		for _, em := range st.Emails {
 			res, tErr := s.traceSampleEmail(r.Context(), user.ID, wf, em)
 			if tErr != nil {
-				s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", "Test drop failed: "+tErr.Error(), "")
+				s.renderDropError(w, r, user, sess, http.StatusUnprocessableEntity, "Test drop failed: "+tErr.Error())
 				return
 			}
 			st.Landings[em.ID] = res.Effects.Folder
@@ -132,7 +148,7 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 		}
 		res, tErr := s.traceSampleEmail(r.Context(), user.ID, wf, em)
 		if tErr != nil {
-			s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", "Test drop failed: "+tErr.Error(), "")
+			s.renderDropError(w, r, user, sess, http.StatusUnprocessableEntity, "Test drop failed: "+tErr.Error())
 			return
 		}
 		st.Emails = append([]coach.SampleEmail{em}, st.Emails...)
@@ -178,7 +194,7 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 		if mode != "step" || st.LastDrop == nil || st.LastDrop.Email.ID != picked.ID {
 			res, tErr := s.traceSampleEmail(r.Context(), user.ID, wf, *picked)
 			if tErr != nil {
-				s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", "Test drop failed: "+tErr.Error(), "")
+				s.renderDropError(w, r, user, sess, http.StatusUnprocessableEntity, "Test drop failed: "+tErr.Error())
 				return
 			}
 			st.Landings[picked.ID] = res.Effects.Folder
@@ -216,7 +232,7 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 		}, "/?"+q.Encode())
 
 	default:
-		s.renderBoardWithStatus(w, r, user, sess, http.StatusBadRequest, "", "Unknown test drop mode.", "")
+		s.renderDropError(w, r, user, sess, http.StatusBadRequest, "Unknown test drop mode.")
 	}
 }
 

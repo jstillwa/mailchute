@@ -77,21 +77,20 @@ func (s *Server) handleBoardGet(w http.ResponseWriter, r *http.Request, user db.
 }
 
 type boardRenderOpts struct {
-	Status       int
-	OKMsg        string
-	ErrMsg       string
-	ChuteErrMsg  string
-	ChuteOpen    bool
-	Warn         string
-	Toast        string
-	Tpl          string
-	Email        string
-	Step         int
-	Drop         bool
-	EditID       ir.NodeID
-	OverrideWF   *ir.Workflow
-	FieldErrors  map[string]string
-	ForcePartial bool
+	Status      int
+	OKMsg       string
+	ErrMsg      string
+	ChuteErrMsg string
+	ChuteOpen   bool
+	Warn        string
+	Toast       string
+	Tpl         string
+	Email       string
+	Step        int
+	Drop        bool
+	EditID      ir.NodeID
+	OverrideWF  *ir.Workflow
+	FieldErrors map[string]string
 }
 
 func isHTMXPartial(r *http.Request) bool {
@@ -310,11 +309,13 @@ func (s *Server) renderBoardView(
 		return
 	}
 
+	w.Header().Set("Cache-Control", "private, no-store")
+
 	status := opts.Status
 	if status == 0 {
 		status = http.StatusOK
 	}
-	if opts.ForcePartial || isHTMXPartial(r) {
+	if isHTMXPartial(r) {
 		s.templates.renderBlock(w, status, "board.html", "board_fragment", vm)
 		return
 	}
@@ -331,11 +332,41 @@ func (s *Server) respondBoardSuccess(
 ) {
 	if isHTMXPartial(r) {
 		opts.Status = http.StatusOK
-		opts.ForcePartial = true
 		s.renderBoardView(w, r, user, sess, opts)
 		return
 	}
 	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+}
+
+func (s *Server) existingDraftNodeID(ctx context.Context, user db.User, nodeID ir.NodeID) ir.NodeID {
+	if nodeID == "" {
+		return ""
+	}
+	if _, wf, err := s.ensureDraft(ctx, user); err == nil && wf.Nodes[nodeID] != nil {
+		return nodeID
+	}
+	return ""
+}
+
+func (s *Server) renderNodeBoardError(
+	w http.ResponseWriter,
+	r *http.Request,
+	user db.User,
+	sess db.Session,
+	status int,
+	errMsg string,
+	nodeID ir.NodeID,
+	wf *ir.Workflow,
+) {
+	editID := ir.NodeID("")
+	if nodeID != "" && wf != nil && wf.Nodes[nodeID] != nil {
+		editID = nodeID
+	}
+	s.renderBoardView(w, r, user, sess, boardRenderOpts{
+		Status: status,
+		ErrMsg: errMsg,
+		EditID: editID,
+	})
 }
 
 func (s *Server) saveDraftOrConflict(
@@ -349,18 +380,29 @@ func (s *Server) saveDraftOrConflict(
 	opts boardRenderOpts,
 	redirectTarget string,
 ) {
+	renderErr := func(status int, msg string) {
+		editID := ir.NodeID(strings.TrimSpace(r.URL.Query().Get("edit")))
+		if opts.EditID != "" {
+			editID = s.existingDraftNodeID(r.Context(), user, opts.EditID)
+		}
+		s.renderBoardView(w, r, user, sess, boardRenderOpts{
+			Status: status,
+			ErrMsg: msg,
+			EditID: editID,
+		})
+	}
 	irBytes, err := ir.Marshal(nextWF)
 	if err != nil {
-		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", err.Error(), "")
+		renderErr(http.StatusUnprocessableEntity, err.Error())
 		return
 	}
 	repo := s.db.ForUser(user.ID)
 	if _, err := repo.SaveDraft(r.Context(), expectedRev, irBytes, summary); err != nil {
 		if errors.Is(err, db.ErrRevisionConflict) {
-			s.renderBoardWithStatus(w, r, user, sess, http.StatusConflict, "", "Another tab updated your draft — reloaded the latest version.", "")
+			renderErr(http.StatusConflict, "Another tab updated your draft — reloaded the latest version.")
 			return
 		}
-		s.renderBoardWithStatus(w, r, user, sess, http.StatusInternalServerError, "", "Could not save draft.", "")
+		renderErr(http.StatusInternalServerError, "Could not save draft.")
 		return
 	}
 	s.respondBoardSuccess(w, r, user, sess, opts, redirectTarget)
@@ -484,7 +526,7 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 	}
 	expectedRev := parseDraftRevision(r)
 	if err := r.ParseForm(); err != nil {
-		s.renderBoardWithStatus(w, r, user, sess, http.StatusBadRequest, "", "Invalid form input.", "")
+		s.renderNodeBoardError(w, r, user, sess, http.StatusBadRequest, "Invalid form input.", nodeID, wf)
 		return
 	}
 
@@ -797,7 +839,7 @@ func (s *Server) handleNodeBuckets(w http.ResponseWriter, r *http.Request, user 
 	case "add":
 		name := strings.TrimSpace(r.FormValue("name"))
 		if name == "" {
-			s.renderBoardWithStatus(w, r, user, sess, http.StatusBadRequest, "", "Bucket name is required.", "")
+			s.renderNodeBoardError(w, r, user, sess, http.StatusBadRequest, "Bucket name is required.", nodeID, wf)
 			return
 		}
 		nextWF, err = ir.AddBucket(wf, nodeID, ir.Bucket{
@@ -811,11 +853,11 @@ func (s *Server) handleNodeBuckets(w http.ResponseWriter, r *http.Request, user 
 		nextWF, err = ir.DeleteBucket(wf, nodeID, bid)
 		summary = "Remove bucket " + bid
 	default:
-		s.renderBoardWithStatus(w, r, user, sess, http.StatusBadRequest, "", "Unknown bucket operation.", "")
+		s.renderNodeBoardError(w, r, user, sess, http.StatusBadRequest, "Unknown bucket operation.", nodeID, wf)
 		return
 	}
 	if err != nil {
-		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", err.Error(), "")
+		s.renderNodeBoardError(w, r, user, sess, http.StatusUnprocessableEntity, err.Error(), nodeID, wf)
 		return
 	}
 
@@ -858,11 +900,11 @@ func (s *Server) handleNodeAndBranches(w http.ResponseWriter, r *http.Request, u
 		nextWF, err = ir.DeleteAndBranch(wf, nodeID, bid)
 		summary = "Remove branch " + bid
 	default:
-		s.renderBoardWithStatus(w, r, user, sess, http.StatusBadRequest, "", "Unknown branch operation.", "")
+		s.renderNodeBoardError(w, r, user, sess, http.StatusBadRequest, "Unknown branch operation.", nodeID, wf)
 		return
 	}
 	if err != nil {
-		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", err.Error(), "")
+		s.renderNodeBoardError(w, r, user, sess, http.StatusUnprocessableEntity, err.Error(), nodeID, wf)
 		return
 	}
 
@@ -874,8 +916,13 @@ func (s *Server) handleNodeAndBranches(w http.ResponseWriter, r *http.Request, u
 }
 
 func (s *Server) handleNodeImprove(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
+	nodeID := ir.NodeID(strings.TrimSpace(r.PathValue("id")))
 	if s.coach == nil {
-		s.renderBoardWithStatus(w, r, user, sess, http.StatusServiceUnavailable, "", "Coach is not configured.", "")
+		s.renderBoardView(w, r, user, sess, boardRenderOpts{
+			Status: http.StatusServiceUnavailable,
+			ErrMsg: "Coach is not configured.",
+			EditID: s.existingDraftNodeID(r.Context(), user, nodeID),
+		})
 		return
 	}
 	dr, wf, err := s.ensureDraft(r.Context(), user)
@@ -883,11 +930,10 @@ func (s *Server) handleNodeImprove(w http.ResponseWriter, r *http.Request, user 
 		http.Error(w, "load draft failed", http.StatusInternalServerError)
 		return
 	}
-	nodeID := ir.NodeID(strings.TrimSpace(r.PathValue("id")))
 
 	prop, err := s.coach.ImproveNode(r.Context(), user.ID, wf, nodeID)
 	if err != nil {
-		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", "Coach error: "+err.Error(), "")
+		s.renderNodeBoardError(w, r, user, sess, http.StatusUnprocessableEntity, "Coach error: "+err.Error(), nodeID, wf)
 		return
 	}
 
@@ -931,37 +977,46 @@ func (s *Server) handleNodeImproveApply(w http.ResponseWriter, r *http.Request, 
 
 	var pc pendingCoachState
 	if len(dr.PendingCoachJSON) == 0 || json.Unmarshal(dr.PendingCoachJSON, &pc) != nil || pc.NodeID != nodeID || pc.Proposal.After == nil {
-		s.renderBoardWithStatus(w, r, user, sess, http.StatusBadRequest, "", "No pending coach proposal for this step.", "")
+		s.renderNodeBoardError(w, r, user, sess, http.StatusBadRequest, "No pending coach proposal for this step.", nodeID, wf)
 		return
 	}
 	if pc.SourceRevision != dr.Revision || expectedRev != pc.SourceRevision {
-		s.renderBoardWithStatus(w, r, user, sess, http.StatusConflict, "", "Coach suggestions are out of date because your draft changed — run Make this better again.", "")
+		s.renderNodeBoardError(w, r, user, sess, http.StatusConflict, "Coach suggestions are out of date because your draft changed — run Make this better again.", nodeID, wf)
 		return
 	}
 	actualDigest := pendingCoachDigest(dr.PendingCoachJSON)
 	if submittedDigest == "" || subtle.ConstantTimeCompare([]byte(submittedDigest), []byte(actualDigest)) != 1 {
-		s.renderBoardWithStatus(w, r, user, sess, http.StatusConflict, "", "Coach suggestions changed because a newer suggestion was generated — review the latest suggestion and apply again.", "")
+		s.renderNodeBoardError(w, r, user, sess, http.StatusConflict, "Coach suggestions changed because a newer suggestion was generated — review the latest suggestion and apply again.", nodeID, wf)
 		return
 	}
 
 	nextWF := wf.Clone()
 	nextWF.Nodes[nodeID] = pc.Proposal.After.Clone()
 	if err := ir.Validate(nextWF); err != nil {
-		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", err.Error(), "")
+		s.renderNodeBoardError(w, r, user, sess, http.StatusUnprocessableEntity, err.Error(), nodeID, wf)
 		return
 	}
 
 	irBytes, err := ir.Marshal(nextWF)
 	if err != nil {
-		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", err.Error(), "")
+		s.renderNodeBoardError(w, r, user, sess, http.StatusUnprocessableEntity, err.Error(), nodeID, wf)
 		return
 	}
 	if _, err := s.db.ForUser(user.ID).ApplyCoachProposal(r.Context(), expectedRev, dr.PendingCoachJSON, irBytes, "Apply coach suggestions"); err != nil {
+		editID := s.existingDraftNodeID(r.Context(), user, nodeID)
 		if errors.Is(err, db.ErrRevisionConflict) || errors.Is(err, db.ErrStaleProposal) {
-			s.renderBoardWithStatus(w, r, user, sess, http.StatusConflict, "", "Coach suggestions are out of date because your draft changed — run Make this better again.", "")
+			s.renderBoardView(w, r, user, sess, boardRenderOpts{
+				Status: http.StatusConflict,
+				ErrMsg: "Coach suggestions are out of date because your draft changed — run Make this better again.",
+				EditID: editID,
+			})
 			return
 		}
-		s.renderBoardWithStatus(w, r, user, sess, http.StatusInternalServerError, "", "Could not apply coach suggestions.", "")
+		s.renderBoardView(w, r, user, sess, boardRenderOpts{
+			Status: http.StatusInternalServerError,
+			ErrMsg: "Could not apply coach suggestions.",
+			EditID: editID,
+		})
 		return
 	}
 
@@ -983,10 +1038,32 @@ func (s *Server) handleNodeDelete(w http.ResponseWriter, r *http.Request, user d
 
 	nextWF, err := ir.DeleteSubtree(wf, nodeID)
 	if err != nil {
-		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", err.Error(), "")
+		s.renderNodeBoardError(w, r, user, sess, http.StatusUnprocessableEntity, err.Error(), nodeID, wf)
 		return
 	}
-	s.saveDraftOrConflict(w, r, user, sess, expectedRev, nextWF, "Delete step "+string(nodeID), boardRenderOpts{
+	irBytes, err := ir.Marshal(nextWF)
+	if err != nil {
+		s.renderNodeBoardError(w, r, user, sess, http.StatusUnprocessableEntity, err.Error(), nodeID, wf)
+		return
+	}
+	if _, err := s.db.ForUser(user.ID).SaveDraft(r.Context(), expectedRev, irBytes, "Delete step "+string(nodeID)); err != nil {
+		editID := s.existingDraftNodeID(r.Context(), user, nodeID)
+		if errors.Is(err, db.ErrRevisionConflict) {
+			s.renderBoardView(w, r, user, sess, boardRenderOpts{
+				Status: http.StatusConflict,
+				ErrMsg: "Another tab updated your draft — reloaded the latest version.",
+				EditID: editID,
+			})
+			return
+		}
+		s.renderBoardView(w, r, user, sess, boardRenderOpts{
+			Status: http.StatusInternalServerError,
+			ErrMsg: "Could not save draft.",
+			EditID: editID,
+		})
+		return
+	}
+	s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{
 		Toast: "Removed step",
 	}, s.signedRedirectURL(sess, "/", nil, "toast", "Removed step"))
 }

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/jstillwa/mailchute/internal/auth"
 	"github.com/jstillwa/mailchute/internal/db"
@@ -76,6 +77,12 @@ func (s *Server) withSecurityAndRecovery(next http.Handler) http.Handler {
 			if r.URL.Path != "/dev/login" {
 				user, sess, err := s.sessions.Authenticate(r.Context(), r)
 				if err != nil {
+					if errors.Is(err, auth.ErrNoSession) && r.Header.Get("HX-Request") == "true" {
+						w.Header().Set("Cache-Control", "private, no-store")
+						w.Header().Set("HX-Redirect", "/login")
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
 					http.Error(w, "unauthorized", http.StatusUnauthorized)
 					return
 				}
@@ -93,13 +100,34 @@ func (s *Server) withSecurityAndRecovery(next http.Handler) http.Handler {
 	})
 }
 
+func (s *Server) handleMissingRBAC(w http.ResponseWriter, r *http.Request, userID string) {
+	_ = s.sessions.DestroyAllSessions(r.Context(), userID)
+	cookieName := s.sessions.CookieName()
+	http.SetCookie(w, &http.Cookie{
+		Name:     cookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0).UTC(),
+		HttpOnly: true,
+		Secure:   strings.HasPrefix(cookieName, "__Host-"),
+		SameSite: http.SameSiteLaxMode,
+	})
+	if r.Header.Get("HX-Request") == "true" {
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("HX-Redirect", "/login?err=missing_rbac")
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	http.Error(w, "forbidden: missing RBAC group membership", http.StatusForbidden)
+}
+
 func (s *Server) requireSession(next func(http.ResponseWriter, *http.Request, db.User, db.Session)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if user, ok := r.Context().Value(ctxUserKey).(db.User); ok {
 			if sess, ok2 := r.Context().Value(ctxSessionKey).(db.Session); ok2 {
 				if !user.InRBACGroup && r.URL.Path != "/auth/logout" {
-					_ = s.sessions.DestroyAllSessions(r.Context(), user.ID)
-					http.Error(w, "forbidden: missing RBAC group membership", http.StatusForbidden)
+					s.handleMissingRBAC(w, r, user.ID)
 					return
 				}
 				next(w, r, user, sess)
@@ -110,6 +138,13 @@ func (s *Server) requireSession(next func(http.ResponseWriter, *http.Request, db
 		user, sess, err := s.sessions.Authenticate(r.Context(), r)
 		if err != nil {
 			if errors.Is(err, auth.ErrNoSession) {
+				w.Header().Set("Cache-Control", "private, no-store")
+				if r.Header.Get("HX-Request") == "true" {
+					// 204 with HX-Redirect avoids swapping the login page into an HTMX target.
+					w.Header().Set("HX-Redirect", "/login")
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
 				http.Redirect(w, r, "/login", http.StatusSeeOther)
 				return
 			}
@@ -117,8 +152,7 @@ func (s *Server) requireSession(next func(http.ResponseWriter, *http.Request, db
 			return
 		}
 		if !user.InRBACGroup && r.URL.Path != "/auth/logout" {
-			_ = s.sessions.DestroyAllSessions(r.Context(), user.ID)
-			http.Error(w, "forbidden: missing RBAC group membership", http.StatusForbidden)
+			s.handleMissingRBAC(w, r, user.ID)
 			return
 		}
 		next(w, r, user, sess)

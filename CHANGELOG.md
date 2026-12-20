@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.1.1] - 2026-12-20
+
+### Fixed
+- Preserved vertical viewport anchor (`<= 4px` drift) and `#board.scrollLeft` across card selection/collapse, `+ Add step`, `+ Insert step`, `Save`, `Delete`, `422` validation errors, mid-request user scrolling, and `ResizeObserver` reflows using HTMX 4.0.2 `outerMorph`, `hx-sync="#board-fragment:replace"`, `htmx:before:swap` capture, non-collapsing `syncBoardFit()`, morphed form-control reconciliation, symmetrical Chute/Assistant `<details>` retention, and `:modal` dialog upgrades.
+- Isolated Rule Assistant focus strictly to `#assistant-panel` swaps, added `{ preventScroll: true }` to all `.focus()` calls, preserved `.peg-toggle` keyboard focus and `aria-expanded`, preserved `EditID` on node-scoped POST error/conflict renders, and added an automated 13-scenario headless Chrome E2E scroll test suite (`tests/e2e/board_scroll_test.mjs`).
+
+### Security
+- Updated `requireSession`, `withSecurityAndRecovery`, and `/gal/search` to emit `204 No Content` + `HX-Redirect: /login` + `Cache-Control: private, no-store` on expired/missing HTMX sessions (preventing `/login` HTML or plain-text `401` from swapping into partials), added RBAC revocation cookie clearing + `HX-Redirect` on HTMX requests, and added a client-side `htmx:before:swap` guard blocking non-HTML/missing-`#board-fragment` error swaps.
+
 ## [1.1.0] - 2026-12-20
 
 ### Added

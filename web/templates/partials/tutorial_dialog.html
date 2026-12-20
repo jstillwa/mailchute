@@ -30,7 +30,7 @@
     </ol>
 
     <div class="inspector-actions">
-      <form method="post" action="/tutorial/dismiss" hx-post="/tutorial/dismiss" hx-target="#board-fragment" hx-swap="outerHTML">
+      <form method="post" action="/tutorial/dismiss" hx-post="/tutorial/dismiss" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <button class="button-primary" type="submit" title="Close this tour and start building your sorting tree.">Got it, start building</button>
       </form>

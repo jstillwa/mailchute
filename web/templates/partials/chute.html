@@ -1,6 +1,6 @@
 {{define "chute"}}
 <section class="chute" id="chute-section" aria-labelledby="chute-heading">
-  <details class="chute-details"{{if .ChuteOpen}} open{{end}}>
+  <details class="chute-details" id="chute-details"{{if .ChuteOpen}} open{{end}}>
     <summary class="chute-bar chute-toggle" id="chute-toggle" title="Show or hide your test emails and drop trace.">
       <span class="chute-chevron" aria-hidden="true"></span>
       <span class="chute-heading" id="chute-heading">Incoming email chute &amp; Drop trace</span>
@@ -17,20 +17,20 @@
             <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
             <button class="button-quiet button-sm" type="submit" id="deck-generate" title="Create realistic sample emails covering every branch of your draft tree.">Generate test emails</button>
           </form>
-          <form class="inline-form chute-async-form" method="post" action="/test/drop" hx-post="/test/drop" hx-target="#board-fragment" hx-swap="outerHTML" data-thinking-msg="Dropping test email through your tree…">
+          <form class="inline-form chute-async-form" method="post" action="/test/drop" hx-post="/test/drop" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace" data-thinking-msg="Dropping test email through your tree…">
             <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
             <input type="hidden" name="mode" value="step">
             <input type="hidden" name="step" value="{{.NextStep}}">
             <input type="hidden" name="email_id" value="{{.SelectedEmailID}}">
             <button class="button-quiet button-sm" type="submit" id="deck-step" title="Advance one card at a time to see how the selected email moves through your tree."{{if not .Deck}} disabled{{end}}>Step next</button>
           </form>
-          <form class="inline-form chute-async-form" method="post" action="/test/drop" hx-post="/test/drop" hx-target="#board-fragment" hx-swap="outerHTML" data-thinking-msg="Dropping test email through your tree…">
+          <form class="inline-form chute-async-form" method="post" action="/test/drop" hx-post="/test/drop" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace" data-thinking-msg="Dropping test email through your tree…">
             <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
             <input type="hidden" name="mode" value="one">
             <input type="hidden" name="email_id" value="{{.SelectedEmailID}}">
             <button class="button-primary button-sm" type="submit" id="deck-drop-one" title="Test the selected email through your draft tree without touching Outlook."{{if not .Deck}} disabled{{end}}>Drop 1 email</button>
           </form>
-          <form class="inline-form chute-async-form" method="post" action="/test/drop" hx-post="/test/drop" hx-target="#board-fragment" hx-swap="outerHTML" data-thinking-msg="Dropping test email through your tree…">
+          <form class="inline-form chute-async-form" method="post" action="/test/drop" hx-post="/test/drop" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace" data-thinking-msg="Dropping test email through your tree…">
             <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
             <input type="hidden" name="mode" value="all">
             <button class="button-quiet button-sm" type="submit" id="deck-drop-all" title="Test every sample email in the deck and update the Destination bins counts."{{if not .Deck}} disabled{{end}}>Drop all</button>
@@ -41,7 +41,7 @@
         <ul class="deck-chips" id="deck-strip" aria-label="Test emails">
           {{range .Deck}}
           <li class="chip{{if .Selected}} is-selected{{end}}{{if .LandedBin}} has-landed{{end}}">
-            <form class="chip-drop-form chute-async-form" method="post" action="/test/drop" hx-post="/test/drop" hx-target="#board-fragment" hx-swap="outerHTML" data-thinking-msg="Dropping test email through your tree…">
+            <form class="chip-drop-form chute-async-form" method="post" action="/test/drop" hx-post="/test/drop" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace" data-thinking-msg="Dropping test email through your tree…">
               <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
               <input type="hidden" name="mode" value="one">
               <input type="hidden" name="email_id" value="{{.Email.ID}}">
@@ -58,9 +58,9 @@
         <p class="hint">No test emails in deck yet — click <strong>Generate test emails</strong> or drop a custom email below.</p>
         {{end}}
 
-        <details class="custom-email" id="custom-email">
+        <details class="custom-email" id="custom-email-details">
           <summary>Write custom email</summary>
-          <form class="custom-form chute-async-form" id="custom-form" method="post" action="/test/drop" hx-post="/test/drop" hx-target="#board-fragment" hx-swap="outerHTML" data-thinking-msg="Dropping test email through your tree…">
+          <form class="custom-form chute-async-form" id="custom-form" method="post" action="/test/drop" hx-post="/test/drop" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace" data-thinking-msg="Dropping test email through your tree…">
             <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
             <input type="hidden" name="mode" value="custom">
             <div class="field">

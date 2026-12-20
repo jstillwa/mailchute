@@ -17,7 +17,7 @@
             <summary class="add-step">+ Add first step</summary>
             <div class="add-menu">
               <p class="add-menu-title">Choose your first step</p>
-              <form method="post" action="/draft/nodes" hx-post="/draft/nodes" hx-target="#board-fragment" hx-swap="outerHTML">
+              <form method="post" action="/draft/nodes" hx-post="/draft/nodes" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
                 <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
                 <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
                 <input type="hidden" name="parent_id" value="">
@@ -47,7 +47,7 @@
       <summary class="insert-step" title="Insert a new step right above {{.Node.Title}}.">+ Insert step</summary>
       <div class="add-menu">
         <p class="add-menu-title">Insert step above {{.Node.Title}}</p>
-        <form method="post" action="/draft/nodes/{{.Node.ID}}/insert-before" hx-post="/draft/nodes/{{.Node.ID}}/insert-before" hx-target="#board-fragment" hx-swap="outerHTML">
+        <form method="post" action="/draft/nodes/{{.Node.ID}}/insert-before" hx-post="/draft/nodes/{{.Node.ID}}/insert-before" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
           <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
           <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
           <button class="add-kind" type="submit" name="kind" value="rule"><span class="add-kind-name">Rule Check</span><span class="add-kind-desc">Existing step goes on No lane.</span></button>
@@ -63,7 +63,7 @@
 
   <article class="peg peg--{{.Family}}{{if .IsOpen}} is-open{{end}}" id="node-{{.Node.ID}}" data-node-id="{{.Node.ID}}" data-bin-paths="{{.BinPathsAttr}}">
     <h3 class="peg-heading">
-      <a class="peg-toggle" href="{{if .IsOpen}}/?#node-{{.Node.ID}}{{else}}/?edit={{.Node.ID}}#node-{{.Node.ID}}{{end}}" title="{{if .IsOpen}}Collapse this card's editor.{{else}}Click to edit this card's settings.{{end}}">
+      <a class="peg-toggle" href="{{if .IsOpen}}/?#node-{{.Node.ID}}{{else}}/?edit={{.Node.ID}}#node-{{.Node.ID}}{{end}}" hx-get="{{if .IsOpen}}/{{else}}/?edit={{.Node.ID}}{{end}}" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace" aria-expanded="{{if .IsOpen}}true{{else}}false{{end}}" title="{{if .IsOpen}}Collapse this card's editor.{{else}}Click to edit this card's settings.{{end}}">
         <span class="peg-kind">{{.KindLabel}}</span>
         <span class="peg-title">{{.Node.Title}}</span>
       </a>
@@ -73,7 +73,7 @@
     {{if .IsOpen}}
     <div class="peg-editor">
       {{if .IsRule}}
-      <form class="editor-form" method="post" action="/draft/nodes/{{.Node.ID}}" hx-post="/draft/nodes/{{.Node.ID}}" hx-target="#board-fragment" hx-swap="outerHTML">
+      <form class="editor-form" method="post" action="/draft/nodes/{{.Node.ID}}" hx-post="/draft/nodes/{{.Node.ID}}" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
         <div class="field">
@@ -162,7 +162,7 @@
       {{end}}
 
       {{if .IsChoice}}
-      <form class="editor-form" method="post" action="/draft/nodes/{{.Node.ID}}" hx-post="/draft/nodes/{{.Node.ID}}" hx-target="#board-fragment" hx-swap="outerHTML">
+      <form class="editor-form" method="post" action="/draft/nodes/{{.Node.ID}}" hx-post="/draft/nodes/{{.Node.ID}}" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
         <div class="field">
@@ -217,7 +217,7 @@
       <div class="bucket-list">
         {{range .Node.Decider.Buckets}}
         {{if gt (len $.Node.Decider.Buckets) 2}}
-        <form class="inline-form" method="post" action="/draft/nodes/{{$.Node.ID}}/buckets" hx-post="/draft/nodes/{{$.Node.ID}}/buckets" hx-target="#board-fragment" hx-swap="outerHTML">
+        <form class="inline-form" method="post" action="/draft/nodes/{{$.Node.ID}}/buckets" hx-post="/draft/nodes/{{$.Node.ID}}/buckets" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
           <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
           <input type="hidden" name="draft_revision" value="{{$.DraftRevision}}">
           <input type="hidden" name="op" value="delete">
@@ -226,13 +226,13 @@
         </form>
         {{end}}
         {{end}}
-        <form class="add-bucket" method="post" action="/draft/nodes/{{.Node.ID}}/buckets" hx-post="/draft/nodes/{{.Node.ID}}/buckets" hx-target="#board-fragment" hx-swap="outerHTML">
+        <form class="add-bucket" method="post" action="/draft/nodes/{{.Node.ID}}/buckets" hx-post="/draft/nodes/{{.Node.ID}}/buckets" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
           <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
           <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
           <input type="hidden" name="op" value="add">
           <div class="field">
             <label for="newb-{{.Node.ID}}">New bucket name</label>
-            <input id="newb-{{.Node.ID}}" name="name" type="text" placeholder="e.g., Travel" required>
+            <input id="newb-{{.Node.ID}}" name="name" type="text" value="" placeholder="e.g., Travel" required>
           </div>
           <button class="button-quiet button-sm" type="submit" title="Add another destination folder choice to this AI card.">+ Add bucket</button>
         </form>
@@ -240,7 +240,7 @@
       {{end}}
 
       {{if .IsYesNo}}
-      <form class="editor-form" method="post" action="/draft/nodes/{{.Node.ID}}" hx-post="/draft/nodes/{{.Node.ID}}" hx-target="#board-fragment" hx-swap="outerHTML">
+      <form class="editor-form" method="post" action="/draft/nodes/{{.Node.ID}}" hx-post="/draft/nodes/{{.Node.ID}}" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
         <div class="field">
@@ -275,7 +275,7 @@
       {{end}}
 
       {{if .IsScale}}
-      <form class="editor-form" method="post" action="/draft/nodes/{{.Node.ID}}" hx-post="/draft/nodes/{{.Node.ID}}" hx-target="#board-fragment" hx-swap="outerHTML">
+      <form class="editor-form" method="post" action="/draft/nodes/{{.Node.ID}}" hx-post="/draft/nodes/{{.Node.ID}}" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
         <div class="field">
@@ -313,7 +313,7 @@
       {{end}}
 
       {{if .IsDecider}}
-      <form class="inline-form coach-async-form" method="post" action="/draft/nodes/{{.Node.ID}}/improve" hx-post="/draft/nodes/{{.Node.ID}}/improve" hx-target="#board-fragment" hx-swap="outerHTML" data-thinking-msg="Reviewing this AI step for clearer wording…">
+      <form class="inline-form coach-async-form" method="post" action="/draft/nodes/{{.Node.ID}}/improve" hx-post="/draft/nodes/{{.Node.ID}}/improve" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace" data-thinking-msg="Reviewing this AI step for clearer wording…">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
         <button class="button-quiet button-coach button-sm" type="submit" title="Ask the Coach to sharpen wording and examples with a Before/After preview.">Make this better</button>
@@ -333,7 +333,7 @@
           <div class="diff-after"><span class="diff-tag">After</span><ins>{{.After}}</ins></div>
         </div>
         {{end}}
-        <form class="inline-form" method="post" action="/draft/nodes/{{.Node.ID}}/improve/apply" hx-post="/draft/nodes/{{.Node.ID}}/improve/apply" hx-target="#board-fragment" hx-swap="outerHTML">
+        <form class="inline-form" method="post" action="/draft/nodes/{{.Node.ID}}/improve/apply" hx-post="/draft/nodes/{{.Node.ID}}/improve/apply" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
           <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
           <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
           <input type="hidden" name="proposal_digest" value="{{.CoachDiff.Digest}}">
@@ -344,7 +344,7 @@
       {{end}}
 
       {{if .IsAction}}
-      <form class="editor-form" method="post" action="/draft/nodes/{{.Node.ID}}" hx-post="/draft/nodes/{{.Node.ID}}" hx-target="#board-fragment" hx-swap="outerHTML">
+      <form class="editor-form" method="post" action="/draft/nodes/{{.Node.ID}}" hx-post="/draft/nodes/{{.Node.ID}}" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
         <div class="field">
@@ -384,7 +384,7 @@
       {{end}}
 
       {{if .IsAnd}}
-      <form class="editor-form" method="post" action="/draft/nodes/{{.Node.ID}}" hx-post="/draft/nodes/{{.Node.ID}}" hx-target="#board-fragment" hx-swap="outerHTML">
+      <form class="editor-form" method="post" action="/draft/nodes/{{.Node.ID}}" hx-post="/draft/nodes/{{.Node.ID}}" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
         <div class="field">
@@ -406,7 +406,7 @@
       <div class="bucket-list">
         {{if gt (len .Node.And.Branches) 2}}
         {{range .Node.And.Branches}}
-        <form class="inline-form" method="post" action="/draft/nodes/{{$.Node.ID}}/branches" hx-post="/draft/nodes/{{$.Node.ID}}/branches" hx-target="#board-fragment" hx-swap="outerHTML">
+        <form class="inline-form" method="post" action="/draft/nodes/{{$.Node.ID}}/branches" hx-post="/draft/nodes/{{$.Node.ID}}/branches" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
           <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
           <input type="hidden" name="draft_revision" value="{{$.DraftRevision}}">
           <input type="hidden" name="op" value="delete">
@@ -416,13 +416,13 @@
         {{end}}
         {{end}}
         {{if lt (len .Node.And.Branches) 4}}
-        <form class="add-bucket" method="post" action="/draft/nodes/{{.Node.ID}}/branches" hx-post="/draft/nodes/{{.Node.ID}}/branches" hx-target="#board-fragment" hx-swap="outerHTML">
+        <form class="add-bucket" method="post" action="/draft/nodes/{{.Node.ID}}/branches" hx-post="/draft/nodes/{{.Node.ID}}/branches" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
           <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
           <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
           <input type="hidden" name="op" value="add">
           <div class="field">
             <label for="newbr-{{.Node.ID}}">New branch label</label>
-            <input id="newbr-{{.Node.ID}}" name="label" type="text" placeholder="e.g., Notify team">
+            <input id="newbr-{{.Node.ID}}" name="label" type="text" value="" placeholder="e.g., Notify team">
           </div>
           <button class="button-quiet button-sm" type="submit">+ Add branch</button>
         </form>
@@ -431,7 +431,7 @@
       {{end}}
 
       {{if .IsIntegration}}
-      <form class="editor-form" method="post" action="/draft/nodes/{{.Node.ID}}" hx-post="/draft/nodes/{{.Node.ID}}" hx-target="#board-fragment" hx-swap="outerHTML">
+      <form class="editor-form" method="post" action="/draft/nodes/{{.Node.ID}}" hx-post="/draft/nodes/{{.Node.ID}}" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
         <div class="field">
@@ -478,7 +478,7 @@
       </form>
       {{end}}
 
-      <form class="inline-form" method="post" action="/draft/nodes/{{.Node.ID}}/delete" hx-post="/draft/nodes/{{.Node.ID}}/delete" hx-target="#board-fragment" hx-swap="outerHTML">
+      <form class="inline-form" method="post" action="/draft/nodes/{{.Node.ID}}/delete" hx-post="/draft/nodes/{{.Node.ID}}/delete" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
         <button class="button-danger button-sm" type="submit" title="Remove this step and any cards attached below it (can be undone).">Delete step &amp; below</button>
@@ -502,7 +502,7 @@
           <summary class="add-step" title="Add a new step on the {{.Label}} branch.">+ Add step</summary>
           <div class="add-menu">
             <p class="add-menu-title">Add step on {{.Label}}</p>
-            <form method="post" action="/draft/nodes" hx-post="/draft/nodes" hx-target="#board-fragment" hx-swap="outerHTML">
+            <form method="post" action="/draft/nodes" hx-post="/draft/nodes" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
               <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
               <input type="hidden" name="draft_revision" value="{{$.DraftRevision}}">
               <input type="hidden" name="parent_id" value="{{$.Node.ID}}">

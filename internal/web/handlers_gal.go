@@ -1,9 +1,12 @@
 package web
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+
+	"github.com/jstillwa/mailchute/internal/auth"
 )
 
 const maxGALSearchResults = 12
@@ -29,12 +32,17 @@ type galResultItemVM struct {
 func (s *Server) handleGALSearchAuthed(w http.ResponseWriter, r *http.Request) {
 	u, _, err := s.sessions.Authenticate(r.Context(), r)
 	if err != nil {
+		if errors.Is(err, auth.ErrNoSession) && r.Header.Get("HX-Request") == "true" {
+			w.Header().Set("Cache-Control", "private, no-store")
+			w.Header().Set("HX-Redirect", "/login")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	if !u.InRBACGroup {
-		_ = s.sessions.DestroyAllSessions(r.Context(), u.ID)
-		http.Error(w, "forbidden", http.StatusForbidden)
+		s.handleMissingRBAC(w, r, u.ID)
 		return
 	}
 

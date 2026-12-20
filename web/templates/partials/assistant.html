@@ -52,7 +52,7 @@
         <li><strong>{{.Title}}</strong> — {{.Summary}}</li>
         {{end}}
       </ul>
-      <form class="editor-form" method="post" action="/assistant/apply" hx-post="/assistant/apply" hx-target="#board-fragment" hx-swap="outerHTML">
+      <form class="editor-form" method="post" action="/assistant/apply" hx-post="/assistant/apply" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
         <fieldset class="choice-group">

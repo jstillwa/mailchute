@@ -593,7 +593,7 @@ func TestSecurityHeadersAndHostSplit(t *testing.T) {
 	}
 	if rec.Header().Get("X-Content-Type-Options") != "nosniff" ||
 		rec.Header().Get("Referrer-Policy") != "strict-origin-when-cross-origin" ||
-		rec.Header().Get("Cache-Control") != "no-store" ||
+		rec.Header().Get("Cache-Control") != "private, no-store" ||
 		!strings.Contains(rec.Header().Get("Strict-Transport-Security"), "max-age=") ||
 		!strings.Contains(rec.Header().Get("Vary"), "HX-Request") {
 		t.Fatalf("missing security headers: %+v", rec.Header())
@@ -1389,7 +1389,7 @@ func TestAsyncChuteSwapsAndRightSideAssistantDrawer(t *testing.T) {
 		`id="assistant-drawer-toggle"`,
 		`aria-controls="assistant-drawer"`,
 		`hx-post="/test/generate" hx-target="#chute-section" hx-swap="outerHTML"`,
-		`hx-post="/test/drop" hx-target="#board-fragment" hx-swap="outerHTML"`,
+		`hx-post="/test/drop" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace"`,
 	} {
 		if !strings.Contains(boardHTML, want) {
 			t.Fatalf("expected %q in board HTML", want)

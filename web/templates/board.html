@@ -18,7 +18,7 @@
   {{end}}
 
   <section class="board-controls" aria-label="Workflow controls">
-    <form class="template-form" id="template-form" method="post" action="/templates/load" hx-post="/templates/load" hx-target="#board-fragment" hx-swap="outerHTML">
+    <form class="template-form" id="template-form" method="post" action="/templates/load" hx-post="/templates/load" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
       <label for="template-select">Template</label>
@@ -31,7 +31,7 @@
       <button class="button-quiet button-sm js-hide" type="submit" title="Load the selected starter tree into your draft.">Load template</button>
     </form>
 
-    <form class="publish-form" id="publish-form" method="post" action="/workflow/publish" hx-post="/workflow/publish" hx-target="#board-fragment" hx-swap="outerHTML">
+    <form class="publish-form" id="publish-form" method="post" action="/workflow/publish" hx-post="/workflow/publish" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
       <span class="draft-status{{if .HasUnpublishedChanges}} is-dirty{{end}}" id="draft-status">
@@ -40,21 +40,21 @@
       <button class="button-primary button-sm" type="submit" id="publish-button" title="Makes your draft changes active for incoming emails. Edits stay in Draft and never touch Outlook until you publish.">Publish draft</button>
     </form>
 
-    <form class="inline-form" method="post" action="/draft/undo" hx-post="/draft/undo" hx-target="#board-fragment" hx-swap="outerHTML">
+    <form class="inline-form" method="post" action="/draft/undo" hx-post="/draft/undo" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
       <button class="button-quiet button-sm" type="submit" id="undo-button" title="Reverts your most recent edit to the draft tree."{{if not .CanUndo}} disabled{{end}}>Undo</button>
     </form>
 
     {{if .PreviousVersion}}
-    <form class="inline-form" method="post" action="/workflow/revert" hx-post="/workflow/revert" hx-target="#board-fragment" hx-swap="outerHTML">
+    <form class="inline-form" method="post" action="/workflow/revert" hx-post="/workflow/revert" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="version_id" value="{{.PreviousVersion.ID}}">
       <button class="button-quiet button-sm" type="submit" title="Switch live sorting back to an earlier published version.">Revert to v{{.PreviousVersion.VersionNum}}</button>
     </form>
     {{end}}
 
-    <form class="sorting-form" method="post" action="/workflow/toggle" hx-post="/workflow/toggle" hx-target="#board-fragment" hx-swap="outerHTML">
+    <form class="sorting-form" method="post" action="/workflow/toggle" hx-post="/workflow/toggle" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="field" value="sorting_enabled">
       <input type="hidden" name="value" value="{{if .User.SortingEnabled}}0{{else}}1{{end}}">
@@ -64,7 +64,7 @@
       </button>
     </form>
 
-    <form class="sorting-form" method="post" action="/workflow/toggle" hx-post="/workflow/toggle" hx-target="#board-fragment" hx-swap="outerHTML">
+    <form class="sorting-form" method="post" action="/workflow/toggle" hx-post="/workflow/toggle" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="field" value="dry_run_only">
       <input type="hidden" name="value" value="{{if .User.DryRunOnly}}0{{else}}1{{end}}">
