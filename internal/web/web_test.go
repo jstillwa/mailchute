@@ -2683,7 +2683,7 @@ func TestBoardMenusAndNodeBranchesAndInsertBeforeRules(t *testing.T) {
 		URL: config.Secret("https://hooks.slack.com/triggers/T1/B1/ACTIVE222"),
 	})
 
-	// 1. Check + Insert step menu on default board includes "and" ONLY (MUST NOT include "integration").
+	// 1. Check + Insert step menu on default board includes both "and" and "integration".
 	initRec := doUIRequest(srv, http.MethodGet, "/", cookie, "", nil)
 	if initRec.Code != http.StatusOK {
 		t.Fatalf("GET / failed: %d", initRec.Code)
@@ -2704,8 +2704,8 @@ func TestBoardMenusAndNodeBranchesAndInsertBeforeRules(t *testing.T) {
 			if !hasAnd {
 				t.Fatalf("+ Insert step form %q must include kind=and", f.Action)
 			}
-			if hasInt {
-				t.Fatalf("+ Insert step form %q must NOT include kind=integration", f.Action)
+			if !hasInt {
+				t.Fatalf("+ Insert step form %q must include kind=integration", f.Action)
 			}
 		}
 	}
@@ -2713,14 +2713,30 @@ func TestBoardMenusAndNodeBranchesAndInsertBeforeRules(t *testing.T) {
 		t.Fatal("expected at least one /insert-before form on default board")
 	}
 
-	// Server-side guard: POST /draft/nodes/n_boss/insert-before with kind=integration MUST be refused (400 or 422).
+	// POST /draft/nodes/n_boss/insert-before with kind=integration succeeds, auto-selects first ACTIVE connection,
+	// sets ContinueNext=true, and points NextID at n_boss.
 	dr, _ := repo.Draft(ctx)
-	refusedIns := doUIFormPost(srv, "/draft/nodes/n_boss/insert-before", cookie, csrfTok, url.Values{
+	intIns := doUIFormPost(srv, "/draft/nodes/n_boss/insert-before", cookie, csrfTok, url.Values{
 		"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
 		"kind":           {"integration"},
 	}, true)
-	if refusedIns.Code != http.StatusBadRequest && refusedIns.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("insert-before with kind=integration expected 400/422, got %d", refusedIns.Code)
+	if intIns.Code != http.StatusOK {
+		t.Fatalf("insert-before with kind=integration expected 200, got %d body=%.200s", intIns.Code, intIns.Body.String())
+	}
+	dr, _ = repo.Draft(ctx)
+	insWF, err := ir.Parse(dr.IRJSON)
+	if err != nil {
+		t.Fatalf("parse draft after insert-before integration: %v", err)
+	}
+	insInt := insWF.Nodes[insWF.RootID]
+	if insInt == nil || insInt.Type != ir.TypeIntegration || insInt.Integration == nil {
+		t.Fatalf("expected root TypeIntegration after insert-before, got %+v", insInt)
+	}
+	if insInt.Integration.ConnectionID != activeConn.ID {
+		t.Fatalf("insert-before integration ConnectionID = %q, want active %q", insInt.Integration.ConnectionID, activeConn.ID)
+	}
+	if !insInt.Integration.ContinueNext || insInt.Integration.NextID != "n_boss" {
+		t.Fatalf("insert-before integration ContinueNext=%v NextID=%q, want true / n_boss", insInt.Integration.ContinueNext, insInt.Integration.NextID)
 	}
 
 	// Server-side: POST /draft/nodes/n_boss/insert-before with kind=and succeeds!

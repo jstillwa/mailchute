@@ -336,7 +336,21 @@
 
   function bindBoardDelegation() {
     document.addEventListener("change", function (ev) {
-      var sel = ev.target && ev.target.closest ? ev.target.closest("#template-select") : null;
+      var target = ev.target;
+      if (!target || !target.closest) {
+        return;
+      }
+      var ruleSel = target.closest(".js-rule-field-select");
+      if (ruleSel) {
+        syncRuleEditorForm(ruleSel);
+        return;
+      }
+      var actionSel = target.closest(".js-action-placement-select");
+      if (actionSel) {
+        syncActionEditorForm(actionSel);
+        return;
+      }
+      var sel = target.closest("#template-select");
       if (!sel || !sel.value) {
         return;
       }
@@ -487,19 +501,7 @@
       .filter(Boolean);
   }
 
-  function addSenderToEditor(inputId, listId, email, displayName) {
-    var inputEl = document.getElementById(inputId);
-    var listEl = document.getElementById(listId);
-    if (!inputEl || !listEl || !email) {
-      return;
-    }
-    var current = splitEmailTerms(inputEl.value);
-    if (current.indexOf(email) !== -1) {
-      return;
-    }
-    current.push(email);
-    inputEl.value = current.join(", ");
-
+  function createSenderChip(inputId, listId, email, displayName) {
     var li = document.createElement("li");
     li.className = "sender-chip";
     li.setAttribute("data-email", email);
@@ -529,7 +531,159 @@
     rmBtn.setAttribute("aria-label", "Remove " + email);
     rmBtn.textContent = "×";
     li.appendChild(rmBtn);
-    listEl.appendChild(li);
+    return li;
+  }
+
+  function lookupGALDisplayName(nodeId, email) {
+    var list = document.getElementById("gal-people-" + nodeId);
+    if (!list) {
+      return "";
+    }
+    var target = String(email || "").toLowerCase();
+    for (var i = 0; i < list.options.length; i++) {
+      var opt = list.options[i];
+      if ((opt.value || "").trim().toLowerCase() === target) {
+        return (opt.textContent || "").replace(/\s*\([^)]*\)\s*$/, "").trim();
+      }
+    }
+    return "";
+  }
+
+  function syncRuleEditorForm(selectEl) {
+    var form = selectEl.closest("form");
+    if (!form || !selectEl.options || selectEl.selectedIndex < 0) {
+      return;
+    }
+    var opt = selectEl.options[selectEl.selectedIndex];
+    var prevMode = selectEl.dataset.prevRuleMode || "";
+    var mode = opt.dataset.ruleMode || "text";
+    var inputLabel = opt.dataset.inputLabel || "";
+    var placeholder = opt.dataset.placeholder || "";
+    var hint = opt.dataset.hint || "";
+    var nodeId = selectEl.dataset.nodeId || "";
+
+    var fromPanel = form.querySelector('[data-rule-panel="from"]');
+    var valuePanel = form.querySelector('[data-rule-panel="value"]');
+    var groupPanel = form.querySelector('[data-rule-panel="from_group"]');
+    var flagPanel = form.querySelector('[data-rule-panel="flag"]');
+
+    var showFrom = mode === "from";
+    var showValue = mode !== "from_group" && mode !== "flag";
+    var showGroup = mode === "from_group";
+    var showFlag = mode === "flag";
+
+    if (fromPanel) {
+      fromPanel.hidden = !showFrom;
+    }
+    if (valuePanel) {
+      valuePanel.hidden = !showValue;
+      var valCtrl = valuePanel.querySelector('[name="value"]');
+      if (valCtrl) {
+        valCtrl.disabled = !showValue;
+        valCtrl.placeholder = placeholder;
+        if (mode === "age_days") {
+          if (valCtrl.value.trim() !== "" && !/^\d+$/.test(valCtrl.value.trim())) {
+            valCtrl.value = "";
+          }
+          valCtrl.type = "number";
+          valCtrl.setAttribute("min", "0");
+          valCtrl.setAttribute("max", "3650");
+          valCtrl.setAttribute("step", "1");
+        } else {
+          if (prevMode === "from" && mode !== "from" && valCtrl.value.trim().toLowerCase() === "boss@example.com") {
+            valCtrl.value = "";
+          }
+          valCtrl.type = "text";
+          valCtrl.removeAttribute("min");
+          valCtrl.removeAttribute("max");
+          valCtrl.removeAttribute("step");
+        }
+        if (showFrom && nodeId) {
+          var chipsList = document.getElementById("sender-chips-" + nodeId);
+          if (chipsList) {
+            while (chipsList.firstChild) {
+              chipsList.removeChild(chipsList.firstChild);
+            }
+            var terms = splitEmailTerms(valCtrl.value);
+            for (var ti = 0; ti < terms.length; ti++) {
+              var term = terms[ti];
+              chipsList.appendChild(createSenderChip("val-" + nodeId, "sender-chips-" + nodeId, term, lookupGALDisplayName(nodeId, term)));
+            }
+          }
+        }
+      }
+      var valLabelEl = valuePanel.querySelector("[data-rule-value-label]");
+      if (valLabelEl) {
+        valLabelEl.textContent = inputLabel;
+      }
+      var valHintEl = valuePanel.querySelector("[data-rule-value-hint]");
+      if (valHintEl) {
+        valHintEl.textContent = hint;
+      }
+    }
+    if (groupPanel) {
+      groupPanel.hidden = !showGroup;
+      var grpCtrl = groupPanel.querySelector('[name="value"]');
+      if (grpCtrl) {
+        grpCtrl.disabled = !showGroup;
+      }
+    }
+    if (flagPanel) {
+      flagPanel.hidden = !showFlag;
+      var flagHintEl = flagPanel.querySelector("[data-rule-flag-hint]");
+      if (flagHintEl) {
+        flagHintEl.textContent = showFlag ? hint : "";
+      }
+    }
+
+    selectEl.dataset.prevRuleMode = mode;
+  }
+
+  function syncActionEditorForm(selectEl) {
+    var form = selectEl.closest("form");
+    if (!form) {
+      return;
+    }
+    var placement = selectEl.value;
+    var folderPanel = form.querySelector('[data-action-panel="folder"]');
+    if (folderPanel) {
+      var showFolder = placement === "move_folder";
+      folderPanel.hidden = !showFolder;
+      var folderInput = folderPanel.querySelector('input[name="folder"]');
+      if (folderInput) {
+        folderInput.disabled = !showFolder;
+      }
+    }
+    var trackPanel = form.querySelector('[data-action-panel="track_thread"]');
+    if (trackPanel) {
+      var hideTrack = placement === "none";
+      trackPanel.hidden = hideTrack;
+      var trackInput = trackPanel.querySelector('input[name="track_thread"]');
+      if (trackInput) {
+        trackInput.disabled = hideTrack;
+      }
+    }
+    var hintEl = form.querySelector("[data-action-continue-hint]");
+    if (hintEl) {
+      hintEl.textContent = placement === "none"
+        ? "Modify-only actions automatically continue to the next step."
+        : "This placement ends the path here (STOP).";
+    }
+  }
+
+  function addSenderToEditor(inputId, listId, email, displayName) {
+    var inputEl = document.getElementById(inputId);
+    var listEl = document.getElementById(listId);
+    if (!inputEl || !listEl || !email) {
+      return;
+    }
+    var current = splitEmailTerms(inputEl.value);
+    if (current.indexOf(email) !== -1) {
+      return;
+    }
+    current.push(email);
+    inputEl.value = current.join(", ");
+    listEl.appendChild(createSenderChip(inputId, listId, email, displayName));
   }
 
   function removeSenderFromEditor(inputId, listId, email) {

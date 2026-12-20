@@ -174,6 +174,7 @@ type IntegrationPatch struct {
 	TitleTemplate   *string
 	MessageTemplate *string
 	IncludeBody     *bool
+	ContinueNext    *bool
 	Params          map[string]string
 	ParamsSet       bool
 }
@@ -263,6 +264,9 @@ func UpdateNode(w *Workflow, nodeID NodeID, patch NodePatch) (*Workflow, error) 
 			set(&in.TitleTemplate, p.TitleTemplate)
 			set(&in.MessageTemplate, p.MessageTemplate)
 			set(&in.IncludeBody, p.IncludeBody)
+			if p.ContinueNext != nil {
+				in.ContinueNext = *p.ContinueNext
+			}
 			if p.ParamsSet {
 				if p.Params == nil {
 					in.Params = nil
@@ -272,6 +276,9 @@ func UpdateNode(w *Workflow, nodeID NodeID, patch NodePatch) (*Workflow, error) 
 						in.Params[k] = v
 					}
 				}
+			}
+			if !in.ContinueNext && in.NextID != "" {
+				return nil, fmt.Errorf("%w: delete the steps after %q first", ErrBranchOccupied, nodeID)
 			}
 		}
 	}
@@ -608,6 +615,8 @@ func hasAnyLane(n *Node) bool {
 		return n.Rule.YesNextID != "" || n.Rule.NoNextID != ""
 	case n.Action != nil:
 		return n.Action.NextID != ""
+	case n.Integration != nil:
+		return n.Integration.NextID != ""
 	case n.Decider != nil:
 		d := n.Decider
 		if d.OtherNextID != "" || d.YesNextID != "" || d.NoNextID != "" || d.HighNextID != "" || d.LowNextID != "" {
@@ -924,6 +933,8 @@ func remapNodeRefs(n *Node, idMap map[NodeID]NodeID) {
 		}
 	case n.Action != nil:
 		n.Action.NextID = remap(n.Action.NextID)
+	case n.Integration != nil:
+		n.Integration.NextID = remap(n.Integration.NextID)
 	case n.And != nil:
 		for i := range n.And.Branches {
 			n.And.Branches[i].NextID = remap(n.And.Branches[i].NextID)

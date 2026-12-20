@@ -964,3 +964,79 @@ func TestTraceIsPureZeroNetworkIOINV3(t *testing.T) {
 		t.Fatalf("expected planned integration recorded offline, got %+v", res.Effects.Integrations)
 	}
 }
+
+func TestIntegrationContinueNextAndStop(t *testing.T) {
+	t.Run("continue_next=true records integration and continues to downstream action", func(t *testing.T) {
+		w := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "r1",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"r1": {
+					ID: "r1", Type: ir.TypeRule, Title: "Urgent alerts",
+					Rule: &ir.Rule{Field: ir.FieldSubjectContains, Value: "alert", YesNextID: "i1"},
+				},
+				"i1": {
+					ID: "i1", Type: ir.TypeIntegration, Title: "Notify Slack",
+					Integration: &ir.Integration{
+						ConnectionID:  "conn_slack",
+						TitleTemplate: "{{subject}}",
+						ContinueNext:  true,
+						NextID:        "a1",
+					},
+				},
+				"a1": {
+					ID: "a1", Type: ir.TypeAction, Title: "File & tag",
+					Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Alerts", Category: "Notified"},
+				},
+			},
+		}
+
+		res := mustTrace(t, w, Email{Subject: "ALERT: disk full"}, Deps{})
+		if len(res.Effects.Integrations) != 1 || res.Effects.Integrations[0].NodeID != "i1" {
+			t.Fatalf("planned integrations = %+v, want i1", res.Effects.Integrations)
+		}
+		if res.Effects.Placement != ir.PlacementMoveFolder || res.Effects.Folder != "Alerts" {
+			t.Fatalf("placement/folder = %s/%q, want move_folder/Alerts", res.Effects.Placement, res.Effects.Folder)
+		}
+		if !slices.Equal(res.Effects.Categories, []string{"Notified"}) {
+			t.Fatalf("categories = %v, want [Notified]", res.Effects.Categories)
+		}
+		if len(res.Steps) != 3 {
+			t.Fatalf("steps len = %d, want 3: %+v", len(res.Steps), res.Steps)
+		}
+		if res.Steps[1].NodeID != "i1" || res.Steps[1].BranchID != ir.BranchContinue || res.Steps[1].BranchLabel != "Continue" {
+			t.Fatalf("integration TraceStep = %+v, want BranchID=%q BranchLabel=%q", res.Steps[1], ir.BranchContinue, "Continue")
+		}
+	})
+
+	t.Run("continue_next=false stops at integration and leaves mail in Inbox", func(t *testing.T) {
+		w := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "r1",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"r1": {
+					ID: "r1", Type: ir.TypeRule, Title: "Urgent alerts",
+					Rule: &ir.Rule{Field: ir.FieldSubjectContains, Value: "alert", YesNextID: "i1"},
+				},
+				"i1": {
+					ID: "i1", Type: ir.TypeIntegration, Title: "Notify Slack",
+					Integration: &ir.Integration{
+						ConnectionID: "conn_slack",
+						ContinueNext: false,
+					},
+				},
+			},
+		}
+
+		res := mustTrace(t, w, Email{Subject: "ALERT: disk full"}, Deps{})
+		if len(res.Effects.Integrations) != 1 || res.Effects.Integrations[0].NodeID != "i1" {
+			t.Fatalf("planned integrations = %+v, want i1", res.Effects.Integrations)
+		}
+		if res.Effects.Placement != ir.PlacementKeepInbox || res.Effects.Folder != ir.BinInbox {
+			t.Fatalf("placement/folder = %s/%q, want keep_inbox/Inbox", res.Effects.Placement, res.Effects.Folder)
+		}
+		if res.Steps[1].BranchID != BranchStop || res.Steps[1].BranchLabel != "Queued" {
+			t.Fatalf("stop integration TraceStep = %+v, want BranchID=%q BranchLabel=%q", res.Steps[1], BranchStop, "Queued")
+		}
+	})
+}

@@ -221,8 +221,12 @@ type inspectorVM struct {
 }
 
 type ruleFieldOption struct {
-	Value ir.RuleField
-	Label string
+	Value       ir.RuleField
+	Label       string
+	Mode        string // "from", "from_group", "text", "age_days", "flag"
+	InputLabel  string
+	Placeholder string
+	Hint        string
 }
 
 type coachDiffRow struct {
@@ -261,6 +265,7 @@ type treeNodeVM struct {
 	StopClass              string
 	BinPathsAttr           string
 	RuleFields             []ruleFieldOption
+	RuleFieldMeta          ruleFieldOption
 	FromChips              []fromChipVM
 	GALUsers               []db.GALUser
 	GALGroupOptions        []galGroupOption
@@ -365,20 +370,127 @@ type adminVM struct {
 	Metrics       []db.UserMetrics
 }
 
-var ruleFieldLabels = map[ir.RuleField]string{
-	ir.FieldFrom:            "From (sender address)",
-	ir.FieldFromGroup:       "From team / group (GAL)",
-	ir.FieldDomain:          "Sender domain",
-	ir.FieldToCc:            "To / Cc contains",
-	ir.FieldSubjectContains: "Subject contains",
-	ir.FieldSubjectStarts:   "Subject starts with",
-	ir.FieldSubjectRegex:    "Subject matches pattern (regex)",
-	ir.FieldIsRSVP:          "Calendar reply (Accepted / Declined / Tentative)",
-	ir.FieldHasAttachment:   "Has an attachment",
-	ir.FieldHasUnsubscribe:  "Has an unsubscribe link",
-	ir.FieldAgeDays:         "Older than (days)",
-	ir.FieldPreviewContains: "Subject or preview contains",
-	ir.FieldKnownThread:     "Known conversation thread",
+var ruleFieldOptions = []ruleFieldOption{
+	{
+		Value:       ir.FieldFrom,
+		Label:       "From (sender address)",
+		Mode:        "from",
+		InputLabel:  "Sender addresses (comma-separated)",
+		Placeholder: "elena@example.com, billing@vendor.com",
+		Hint:        "Separate multiple addresses or partial matches with commas.",
+	},
+	{
+		Value:       ir.FieldFromGroup,
+		Label:       "From team / group (GAL)",
+		Mode:        "from_group",
+		InputLabel:  "Department or group (GAL)",
+		Placeholder: "dept:Software Engineering or group:...",
+		Hint:        "Matches emails sent by any member of this directory department or group.",
+	},
+	{
+		Value:       ir.FieldDomain,
+		Label:       "Sender domain",
+		Mode:        "text",
+		InputLabel:  "Sender domains (comma-separated)",
+		Placeholder: "vendor.com, newsletter.example.org",
+		Hint:        "Matches exact domains or subdomains (e.g., vendor.com matches mail.vendor.com).",
+	},
+	{
+		Value:       ir.FieldToCc,
+		Label:       "To / Cc contains",
+		Mode:        "text",
+		InputLabel:  "To / Cc addresses (comma-separated)",
+		Placeholder: "support@company.com, team-alias@company.com",
+		Hint:        "Matches if any To or Cc recipient contains one of these comma-separated terms.",
+	},
+	{
+		Value:       ir.FieldSubjectContains,
+		Label:       "Subject contains",
+		Mode:        "text",
+		InputLabel:  "Subject words or phrases (comma-separated)",
+		Placeholder: "invoice, receipt, order confirmation",
+		Hint:        "Case-insensitive. Matches if the subject contains any comma-separated term.",
+	},
+	{
+		Value:       ir.FieldSubjectStarts,
+		Label:       "Subject starts with",
+		Mode:        "text",
+		InputLabel:  "Subject prefixes (comma-separated)",
+		Placeholder: "[Alert], Re: Quarterly, Action Required:",
+		Hint:        "Case-insensitive. Matches if the subject starts with any comma-separated prefix.",
+	},
+	{
+		Value:       ir.FieldSubjectRegex,
+		Label:       "Subject matches pattern (regex)",
+		Mode:        "text",
+		InputLabel:  "Subject regular expression (RE2)",
+		Placeholder: "^\\[P[0-2]\\].+",
+		Hint:        "RE2 regular expression matched against the subject (cannot match empty text).",
+	},
+	{
+		Value:       ir.FieldIsRSVP,
+		Label:       "Calendar reply (Accepted / Declined / Tentative)",
+		Mode:        "flag",
+		InputLabel:  "",
+		Placeholder: "",
+		Hint:        "No value needed — automatically matches Accepted, Declined, or Tentative calendar replies.",
+	},
+	{
+		Value:       ir.FieldHasAttachment,
+		Label:       "Has an attachment",
+		Mode:        "flag",
+		InputLabel:  "",
+		Placeholder: "",
+		Hint:        "No value needed — automatically matches any email with one or more file attachments.",
+	},
+	{
+		Value:       ir.FieldHasUnsubscribe,
+		Label:       "Has an unsubscribe link",
+		Mode:        "flag",
+		InputLabel:  "",
+		Placeholder: "",
+		Hint:        "No value needed — automatically matches emails with a List-Unsubscribe header or unsubscribe link.",
+	},
+	{
+		Value:       ir.FieldAgeDays,
+		Label:       "Older than (days)",
+		Mode:        "age_days",
+		InputLabel:  "Minimum age in days",
+		Placeholder: "14",
+		Hint:        "Whole number of days from 0 to 3650. Matches emails received at least this many days ago.",
+	},
+	{
+		Value:       ir.FieldPreviewContains,
+		Label:       "Subject or preview contains",
+		Mode:        "text",
+		InputLabel:  "Subject or preview words (comma-separated)",
+		Placeholder: "wire transfer, action required, overdue",
+		Hint:        "Case-insensitive. Checks the subject and first 400 characters of the email body.",
+	},
+	{
+		Value:       ir.FieldKnownThread,
+		Label:       "Known conversation thread",
+		Mode:        "flag",
+		InputLabel:  "",
+		Placeholder: "",
+		Hint:        "No value needed — matches replies to an already-tracked conversation. Leave the Yes lane open to follow that folder automatically.",
+	},
+}
+
+func ruleFieldOptionFor(field ir.RuleField) ruleFieldOption {
+	for _, opt := range ruleFieldOptions {
+		if opt.Value == field {
+			return opt
+		}
+	}
+	return ruleFieldOption{
+		Value:       field,
+		Label:       string(field),
+		Mode:        "text",
+		InputLabel:  "Matches",
+		Placeholder: "",
+		Hint:        "",
+	}
 }
 
 func buildPublishWarningVMs(wf *ir.Workflow, warnings []ir.Warning, conns []db.IntegrationConnection) []publishWarningVM {
@@ -470,14 +582,8 @@ func integrationWarningDetail(n *ir.Node, targetLabel string, connByID map[strin
 }
 
 func allRuleFieldOptions() []ruleFieldOption {
-	out := make([]ruleFieldOption, 0, len(ir.RuleFields))
-	for _, f := range ir.RuleFields {
-		lbl := ruleFieldLabels[f]
-		if lbl == "" {
-			lbl = string(f)
-		}
-		out = append(out, ruleFieldOption{Value: f, Label: lbl})
-	}
+	out := make([]ruleFieldOption, len(ruleFieldOptions))
+	copy(out, ruleFieldOptions)
 	return out
 }
 
@@ -562,13 +668,16 @@ func buildTreeVM(
 			GALUsers:        gal.Users,
 			GALGroupOptions: groupOptions,
 		}
-		if n.Type == ir.TypeRule && n.Rule != nil && n.Rule.Field == ir.FieldFrom {
-			for _, term := range ir.SplitTerms(n.Rule.Value) {
-				chip := fromChipVM{Email: term}
-				if u, ok := userByEmail[strings.ToLower(term)]; ok {
-					chip.DisplayName = u.DisplayName
+		if n.Type == ir.TypeRule && n.Rule != nil {
+			vm.RuleFieldMeta = ruleFieldOptionFor(n.Rule.Field)
+			if n.Rule.Field == ir.FieldFrom {
+				for _, term := range ir.SplitTerms(n.Rule.Value) {
+					chip := fromChipVM{Email: term}
+					if u, ok := userByEmail[strings.ToLower(term)]; ok {
+						chip.DisplayName = u.DisplayName
+					}
+					vm.FromChips = append(vm.FromChips, chip)
 				}
-				vm.FromChips = append(vm.FromChips, chip)
 			}
 		}
 		if vm.IsOpen && len(fieldErrors) > 0 {
@@ -698,10 +807,7 @@ func summarizeNode(n *ir.Node, gal db.GALSummary) string {
 		if n.Rule.Field == ir.FieldFromGroup {
 			return summarizeFromGroup(n.Rule.Value, gal)
 		}
-		lbl := ruleFieldLabels[n.Rule.Field]
-		if lbl == "" {
-			lbl = string(n.Rule.Field)
-		}
+		lbl := ruleFieldOptionFor(n.Rule.Field).Label
 		if n.Rule.Field.TakesValue() {
 			return lbl + ": " + n.Rule.Value
 		}
@@ -763,6 +869,7 @@ func summarizeIntegrationNode(n *ir.Node, connProvider string) string {
 	if n == nil || n.Integration == nil {
 		return "Send outbound action"
 	}
+	base := "Send outbound action"
 	if connProvider == "jira" && n.Integration.Params != nil {
 		pk := strings.TrimSpace(n.Integration.Params["project_key"])
 		rtID := strings.TrimSpace(n.Integration.Params["request_type_id"])
@@ -773,19 +880,19 @@ func summarizeIntegrationNode(n *ir.Node, connProvider string) string {
 			if label == "" {
 				label = rtID
 			}
-			return "JSM · " + pk + " · " + label
+			base = "JSM · " + pk + " · " + label
+		} else if pk != "" && it != "" {
+			base = "Jira · " + pk + " · " + it
 		}
-		if pk != "" && it != "" {
-			return "Jira · " + pk + " · " + it
-		}
+	} else if n.Integration.TitleTemplate != "" {
+		base = n.Integration.TitleTemplate
+	} else if n.Integration.MessageTemplate != "" {
+		base = n.Integration.MessageTemplate
 	}
-	if n.Integration.TitleTemplate != "" {
-		return n.Integration.TitleTemplate
+	if n.Integration.ContinueNext {
+		return base + " · Continue"
 	}
-	if n.Integration.MessageTemplate != "" {
-		return n.Integration.MessageTemplate
-	}
-	return "Send outbound action"
+	return base + " · Stop"
 }
 
 func summarizeFromGroup(val string, gal db.GALSummary) string {

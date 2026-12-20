@@ -1314,7 +1314,19 @@ func TestAndAndIntegrationNodeMethods(t *testing.T) {
 		}
 
 		in := integrationNode("i", "Slack", Integration{ConnectionID: "c1"})
-		for _, br := range []string{BranchContinue, BranchYes, "b1", ""} {
+		if err := in.SetBranch(BranchContinue, "x"); err != nil {
+			t.Fatalf("Integration.SetBranch(%q): %v", BranchContinue, err)
+		}
+		if in.Integration.NextID != "x" {
+			t.Fatalf("Integration.NextID = %q, want %q", in.Integration.NextID, "x")
+		}
+		if err := in.SetBranch(BranchContinue, ""); err != nil {
+			t.Fatalf("Integration.SetBranch(%q, \"\"): %v", BranchContinue, err)
+		}
+		if in.Integration.NextID != "" {
+			t.Fatalf("Integration.NextID not cleared: %q", in.Integration.NextID)
+		}
+		for _, br := range []string{BranchYes, "b1", ""} {
 			if err := in.SetBranch(br, "x"); !errors.Is(err, ErrUnknownBranch) {
 				t.Fatalf("Integration.SetBranch(%q) err = %v, want ErrUnknownBranch", br, err)
 			}
@@ -2600,6 +2612,228 @@ func TestPublishWarningsAndAndIntegration(t *testing.T) {
 		}
 		if len(got) != 3 || !sawAIInt || !sawBody || !sawAIDel {
 			t.Fatalf("expected structured ai_integration + include_body on i1 and ai_delete on del1, got %+v", got)
+		}
+	})
+}
+
+func TestIntegrationContinueNextSupport(t *testing.T) {
+	t.Run("legacy JSON without continue_next or next_id stays stop step and omits fields", func(t *testing.T) {
+		raw := `{"ir_version":1,"root_id":"i1","nodes":{"i1":{"id":"i1","type":"integration","title":"Slack","connection_id":"conn_slack"}}}`
+		w, err := Parse([]byte(raw))
+		if err != nil {
+			t.Fatalf("Parse legacy integration: %v", err)
+		}
+		in := w.Nodes["i1"].Integration
+		if in.ContinueNext || in.NextID != "" {
+			t.Fatalf("legacy integration = %+v, want ContinueNext=false NextID=\"\"", in)
+		}
+		if br := w.Nodes["i1"].Branches(); len(br) != 0 {
+			t.Fatalf("stop integration Branches() = %+v, want empty", br)
+		}
+		if _, ok := w.Nodes["i1"].FallbackBranch(); ok {
+			t.Fatal("stop integration FallbackBranch() should return false")
+		}
+		enc, err := Marshal(w)
+		if err != nil {
+			t.Fatalf("Marshal legacy integration: %v", err)
+		}
+		if strings.Contains(string(enc), "continue_next") || strings.Contains(string(enc), "next_id") {
+			t.Fatalf("expected legacy stop integration to omit continue_next/next_id, got %s", enc)
+		}
+	})
+
+	t.Run("round-trip, Branches, FallbackBranch, SetBranch, AddChild", func(t *testing.T) {
+		w := newWorkflow("i1",
+			integrationNode("i1", "Slack", Integration{ConnectionID: "conn_slack", ContinueNext: true}),
+		)
+		if err := Validate(w); err != nil {
+			t.Fatalf("Validate open continuing integration: %v", err)
+		}
+		br := w.Nodes["i1"].Branches()
+		if len(br) != 1 || br[0].ID != BranchContinue || br[0].Label != "Then continue" || br[0].Next != "" {
+			t.Fatalf("Branches() = %+v", br)
+		}
+		if fb, ok := w.Nodes["i1"].FallbackBranch(); !ok || fb != BranchContinue {
+			t.Fatalf("FallbackBranch() = (%q, %v), want (%q, true)", fb, ok, BranchContinue)
+		}
+
+		child := actionNode("a1", "Move", moveTo("Alerts", "OPS", false, false))
+		w1, err := AddChild(w, "i1", BranchContinue, child)
+		if err != nil {
+			t.Fatalf("AddChild onto integration BranchContinue: %v", err)
+		}
+		if w1.Nodes["i1"].Integration.NextID != "a1" {
+			t.Fatalf("NextID = %q, want a1", w1.Nodes["i1"].Integration.NextID)
+		}
+		enc, err := Marshal(w1)
+		if err != nil {
+			t.Fatalf("Marshal: %v", err)
+		}
+		rt, err := Parse(enc)
+		if err != nil {
+			t.Fatalf("Parse round-trip: %v", err)
+		}
+		if !rt.Nodes["i1"].Integration.ContinueNext || rt.Nodes["i1"].Integration.NextID != "a1" {
+			t.Fatalf("round-trip integration = %+v", rt.Nodes["i1"].Integration)
+		}
+		if err := rt.Nodes["i1"].SetBranch(BranchContinue, ""); err != nil {
+			t.Fatalf("SetBranch(BranchContinue, \"\"): %v", err)
+		}
+		if rt.Nodes["i1"].Integration.NextID != "" {
+			t.Fatalf("expected cleared NextID, got %q", rt.Nodes["i1"].Integration.NextID)
+		}
+	})
+
+	t.Run("InsertBefore succeeds when ContinueNext is true and refuses when false", func(t *testing.T) {
+		base := mustTemplate(t, "boss_jev")
+		stopInt := integrationNode("i_stop", "Stop Slack", Integration{ConnectionID: "conn_slack"})
+		if _, err := InsertBefore(base, "n_boss", stopInt); !errors.Is(err, ErrTerminalAction) {
+			t.Fatalf("InsertBefore(stop integration) err = %v, want ErrTerminalAction", err)
+		}
+		contInt := integrationNode("i_cont", "Cont Slack", Integration{ConnectionID: "conn_slack", ContinueNext: true})
+		w1, err := InsertBefore(base, "n_boss", contInt)
+		if err != nil {
+			t.Fatalf("InsertBefore(continuing integration): %v", err)
+		}
+		if w1.RootID != "i_cont" || w1.Nodes["i_cont"].Integration.NextID != "n_boss" {
+			t.Fatalf("root=%q next=%q, want i_cont -> n_boss", w1.RootID, w1.Nodes["i_cont"].Integration.NextID)
+		}
+		if err := Validate(w1); err != nil {
+			t.Fatalf("Validate after InsertBefore(continuing integration): %v", err)
+		}
+	})
+
+	t.Run("UpdateNode refuses turning off ContinueNext while NextID is occupied", func(t *testing.T) {
+		w := newWorkflow("i1",
+			integrationNode("i1", "Slack", Integration{ConnectionID: "conn_slack", ContinueNext: true, NextID: "a1"}),
+			actionNode("a1", "Keep", keepInbox("", false, false)),
+		)
+		off := false
+		if _, err := UpdateNode(w, "i1", NodePatch{Integration: &IntegrationPatch{ContinueNext: &off}}); !errors.Is(err, ErrBranchOccupied) {
+			t.Fatalf("UpdateNode(ContinueNext=false with child) err = %v, want ErrBranchOccupied", err)
+		}
+		wNoChild, err := DeleteSubtree(w, "a1")
+		if err != nil {
+			t.Fatalf("DeleteSubtree: %v", err)
+		}
+		wOff, err := UpdateNode(wNoChild, "i1", NodePatch{Integration: &IntegrationPatch{ContinueNext: &off}})
+		if err != nil {
+			t.Fatalf("UpdateNode(ContinueNext=false after delete): %v", err)
+		}
+		if wOff.Nodes["i1"].Integration.ContinueNext {
+			t.Fatal("expected ContinueNext=false after update")
+		}
+	})
+
+	t.Run("strayRefProblems rejects NextID when ContinueNext is false", func(t *testing.T) {
+		w := newWorkflow("i1",
+			integrationNode("i1", "Slack", Integration{ConnectionID: "conn_slack", ContinueNext: false, NextID: "a1"}),
+			actionNode("a1", "Keep", keepInbox("", false, false)),
+		)
+		wantProblem(t, Validate(w), "i1", "next_id", "continue_next is false")
+	})
+
+	t.Run("hasAnyLane rejects pre-wired Integration.NextID", func(t *testing.T) {
+		base := newWorkflow("r", ruleNode("r", "Root", FieldFrom, "a@b.c", "", ""))
+		wired := integrationNode("i1", "Slack", Integration{ConnectionID: "conn_slack", ContinueNext: true, NextID: "missing"})
+		if _, err := AddChild(base, "r", BranchYes, wired); !errors.Is(err, ErrNewNodeHasLanes) {
+			t.Fatalf("AddChild(pre-wired integration) err = %v, want ErrNewNodeHasLanes", err)
+		}
+	})
+
+	t.Run("SpliceSubtree remaps Integration.NextID", func(t *testing.T) {
+		base := newWorkflow("r",
+			ruleNode("r", "Root", FieldFrom, "a@b.c", "", "keep"),
+			actionNode("keep", "Keep", keepInbox("", false, false)),
+		)
+		sub := map[NodeID]*Node{
+			"r":    integrationNode("r", "Slack", Integration{ConnectionID: "conn_slack", ContinueNext: true, NextID: "keep"}),
+			"keep": actionNode("keep", "Archive", Action{Placement: PlacementArchive}),
+		}
+		merged, err := SpliceSubtree(base, "open_lane", "r", BranchYes, "r", sub)
+		if err != nil {
+			t.Fatalf("SpliceSubtree: %v", err)
+		}
+		intID := merged.Nodes["r"].Rule.YesNextID
+		if intID == "" || intID == "r" {
+			t.Fatalf("expected remapped integration ID, got %q", intID)
+		}
+		nextID := merged.Nodes[intID].Integration.NextID
+		if nextID == "" || nextID == "keep" || merged.Nodes[nextID].Action.Placement != PlacementArchive {
+			t.Fatalf("expected remapped Archive target, got %q (%+v)", nextID, merged.Nodes[nextID])
+		}
+		if merged.Nodes["keep"].Action.Placement != PlacementKeepInbox {
+			t.Fatal("base node keep was overwritten")
+		}
+	})
+
+	t.Run("MaxIntegrationsPerPath enforced across linear chains and mixed Integration+And", func(t *testing.T) {
+		buildChain := func(n int) *Workflow {
+			w := newWorkflow("i1")
+			for i := 1; i <= n; i++ {
+				id := NodeID(fmt.Sprintf("i%d", i))
+				var next NodeID
+				if i < n {
+					next = NodeID(fmt.Sprintf("i%d", i+1))
+				}
+				w.Nodes[id] = integrationNode(id, fmt.Sprintf("I%d", i), Integration{
+					ConnectionID: "conn_slack",
+					ContinueNext: i < n,
+					NextID:       next,
+				})
+			}
+			return w
+		}
+		if err := Validate(buildChain(4)); err != nil {
+			t.Fatalf("linear chain of 4 integrations should pass: %v", err)
+		}
+		wantProblemMatching(t, Validate(buildChain(5)), "linear chain of 5 integrations", func(p Problem) bool {
+			return strings.Contains(p.Message, "more than 4 integration steps")
+		})
+
+		mixed := newWorkflow("i0",
+			integrationNode("i0", "Pre", Integration{ConnectionID: "conn_slack", ContinueNext: true, NextID: "a1"}),
+			andNode("a1", "Fanout",
+				AndBranch{ID: "b1", Label: "L1", NextID: "i1"},
+				AndBranch{ID: "b2", Label: "L2", NextID: "i2"},
+				AndBranch{ID: "b3", Label: "L3", NextID: "i3"},
+				AndBranch{ID: "b4", Label: "L4", NextID: "i4"},
+			),
+			integrationNode("i1", "I1", Integration{ConnectionID: "c1"}),
+			integrationNode("i2", "I2", Integration{ConnectionID: "c2"}),
+			integrationNode("i3", "I3", Integration{ConnectionID: "c3"}),
+			integrationNode("i4", "I4", Integration{ConnectionID: "c4"}),
+		)
+		wantProblemMatching(t, Validate(mixed), "1 linear + 4 And integrations = 5 > 4", func(p Problem) bool {
+			return strings.Contains(p.Message, "more than 4 integration steps")
+		})
+	})
+
+	t.Run("PublishWarnings walks through continuing integration to downstream risks", func(t *testing.T) {
+		w := newWorkflow("dec1",
+			deciderNode("dec1", "Urgent?", Decider{
+				Mode:        ModeYesNo,
+				Question:    "Is this urgent?",
+				YesCriteria: "Yes",
+				NoCriteria:  "No",
+				Threshold:   50,
+				YesNextID:   "i1",
+			}),
+			integrationNode("i1", "Slack", Integration{ConnectionID: "conn_slack", ContinueNext: true, NextID: "del1"}),
+			actionNode("del1", "Delete", Action{Placement: PlacementDelete}),
+		)
+		got := PublishWarnings(w)
+		var sawInt, sawDel bool
+		for _, warn := range got {
+			if warn.Kind == WarnAIIntegration && warn.NodeID == "i1" {
+				sawInt = true
+			}
+			if warn.Kind == WarnAIDelete && warn.NodeID == "del1" {
+				sawDel = true
+			}
+		}
+		if len(got) != 2 || !sawInt || !sawDel {
+			t.Fatalf("expected ai_integration on i1 and ai_delete on del1, got %+v", got)
 		}
 	})
 }

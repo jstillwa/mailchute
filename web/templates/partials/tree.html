@@ -56,6 +56,7 @@
           <button class="add-kind add-kind--ai" type="submit" name="kind" value="scale"><span class="add-kind-name">AI Urgency Scale</span><span class="add-kind-desc">Existing step goes on Low lane.</span></button>
           <button class="add-kind add-kind--action" type="submit" name="kind" value="action"><span class="add-kind-name">Modify &amp; continue</span><span class="add-kind-desc">Tag/flag/mark read, then continue here.</span></button>
           <button class="add-kind add-kind--and" type="submit" name="kind" value="and"><span class="add-kind-name">Do All (AND)</span><span class="add-kind-desc">Existing step goes on Lane 1; add parallel work on Lane 2.</span></button>
+          <button class="add-kind add-kind--int" type="submit" name="kind" value="integration"><span class="add-kind-name">Integration &amp; continue</span><span class="add-kind-desc">Send to Slack, Teams, Webhook, or Jira, then continue here.</span></button>
         </form>
       </div>
     </details>
@@ -83,68 +84,70 @@
         </div>
         <div class="field">
           <label for="field-{{.Node.ID}}">Check what</label>
-          <select id="field-{{.Node.ID}}" name="field" class="js-rule-field-select" data-node-id="{{.Node.ID}}"{{if index .FieldErrors "field"}} aria-invalid="true" aria-errormessage="err-field-{{.Node.ID}}"{{end}}>
+          <select id="field-{{.Node.ID}}" name="field" class="js-rule-field-select" data-node-id="{{.Node.ID}}" data-prev-rule-mode="{{.RuleFieldMeta.Mode}}"{{if index .FieldErrors "field"}} aria-invalid="true" aria-errormessage="err-field-{{.Node.ID}}"{{end}}>
             {{range .RuleFields}}
-            <option value="{{.Value}}"{{if eq $.Node.Rule.Field .Value}} selected{{end}}>{{.Label}}</option>
+            <option value="{{.Value}}" data-rule-mode="{{.Mode}}" data-input-label="{{.InputLabel}}" data-placeholder="{{.Placeholder}}" data-hint="{{.Hint}}"{{if eq $.Node.Rule.Field .Value}} selected{{end}}>{{.Label}}</option>
             {{end}}
           </select>
           {{if index .FieldErrors "field"}}<p class="field-error" id="err-field-{{.Node.ID}}">{{index .FieldErrors "field"}}</p>{{end}}
         </div>
 
-        {{if eq .Node.Rule.Field "from"}}
-        <div class="field">
-          <span class="field-label">Matched senders</span>
-          <ul class="sender-chips" id="sender-chips-{{.Node.ID}}" aria-label="Matched sender addresses">
-            {{range .FromChips}}
-            <li class="sender-chip" data-email="{{.Email}}">
-              {{if .DisplayName}}<strong>{{.DisplayName}}</strong> <span class="mono">&lt;{{.Email}}&gt;</span>{{else}}<span class="mono">{{.Email}}</span>{{end}}
-              <button type="button" class="sender-chip-remove js-only" data-remove-sender="{{.Email}}" data-target-input="val-{{$.Node.ID}}" data-chips-list="sender-chips-{{$.Node.ID}}" aria-label="Remove {{.Email}}">×</button>
-            </li>
-            {{end}}
-          </ul>
-        </div>
-        <div class="field gal-picker js-only">
-          <label for="gal-q-{{.Node.ID}}">Search company directory or add any email</label>
-          <div class="gal-input-row">
-            <input id="gal-q-{{.Node.ID}}" type="search" name="q" list="gal-people-{{.Node.ID}}" placeholder="Type name or email (e.g., elena or billing@cdw.com)" autocomplete="off" hx-get="/gal/search?mode=from&amp;node={{.Node.ID}}" hx-trigger="input changed delay:200ms" hx-target="#gal-results-{{.Node.ID}}" hx-swap="innerHTML">
-            <button type="button" class="button-quiet button-sm" data-add-sender-from="gal-q-{{.Node.ID}}" data-target-input="val-{{.Node.ID}}" data-chips-list="sender-chips-{{.Node.ID}}">Add sender</button>
+        <div class="rule-panel-from" data-rule-panel="from"{{if ne .RuleFieldMeta.Mode "from"}} hidden{{end}}>
+          <div class="field">
+            <span class="field-label">Matched senders</span>
+            <ul class="sender-chips" id="sender-chips-{{.Node.ID}}" aria-label="Matched sender addresses">
+              {{range .FromChips}}
+              <li class="sender-chip" data-email="{{.Email}}">
+                {{if .DisplayName}}<strong>{{.DisplayName}}</strong> <span class="mono">&lt;{{.Email}}&gt;</span>{{else}}<span class="mono">{{.Email}}</span>{{end}}
+                <button type="button" class="sender-chip-remove js-only" data-remove-sender="{{.Email}}" data-target-input="val-{{$.Node.ID}}" data-chips-list="sender-chips-{{$.Node.ID}}" aria-label="Remove {{.Email}}">×</button>
+              </li>
+              {{end}}
+            </ul>
           </div>
-          <datalist id="gal-people-{{.Node.ID}}">
-            {{range .GALUsers}}
-            <option value="{{.Email}}">{{.DisplayName}}{{if .Department}} ({{.Department}}){{end}}</option>
-            {{end}}
-          </datalist>
-          <div class="gal-results" id="gal-results-{{.Node.ID}}" hx-ignore></div>
+          <div class="field gal-picker js-only">
+            <label for="gal-q-{{.Node.ID}}">Search company directory or add any email</label>
+            <div class="gal-input-row">
+              <input id="gal-q-{{.Node.ID}}" type="search" name="q" list="gal-people-{{.Node.ID}}" placeholder="Type name or email (e.g., elena or billing@cdw.com)" autocomplete="off" hx-get="/gal/search?mode=from&amp;node={{.Node.ID}}" hx-trigger="input changed delay:200ms" hx-target="#gal-results-{{.Node.ID}}" hx-swap="innerHTML">
+              <button type="button" class="button-quiet button-sm" data-add-sender-from="gal-q-{{.Node.ID}}" data-target-input="val-{{.Node.ID}}" data-chips-list="sender-chips-{{.Node.ID}}">Add sender</button>
+            </div>
+            <datalist id="gal-people-{{.Node.ID}}">
+              {{range .GALUsers}}
+              <option value="{{.Email}}">{{.DisplayName}}{{if .Department}} ({{.Department}}){{end}}</option>
+              {{end}}
+            </datalist>
+            <div class="gal-results" id="gal-results-{{.Node.ID}}" hx-ignore></div>
+          </div>
         </div>
-        <div class="field">
-          <label for="val-{{.Node.ID}}">Sender addresses (comma-separated)</label>
-          <input id="val-{{.Node.ID}}" name="value" type="text" value="{{.Node.Rule.Value}}"{{if index .FieldErrors "value"}} aria-invalid="true" aria-errormessage="err-value-{{.Node.ID}}"{{end}}>
-          {{if index .FieldErrors "value"}}<p class="field-error" id="err-value-{{.Node.ID}}">{{index .FieldErrors "value"}}</p>{{end}}
-          <span class="field-hint">Separate multiple addresses with commas.</span>
+
+        <div class="field" data-rule-panel="value"{{if or (eq .RuleFieldMeta.Mode "from_group") (eq .RuleFieldMeta.Mode "flag")}} hidden{{end}}>
+          <label for="val-{{.Node.ID}}" data-rule-value-label>{{.RuleFieldMeta.InputLabel}}</label>
+          <input id="val-{{.Node.ID}}" name="value" type="{{if eq .RuleFieldMeta.Mode "age_days"}}number{{else}}text{{end}}"{{if eq .RuleFieldMeta.Mode "age_days"}} min="0" max="3650" step="1"{{end}} value="{{if and (ne .RuleFieldMeta.Mode "from_group") (ne .RuleFieldMeta.Mode "flag")}}{{.Node.Rule.Value}}{{end}}" placeholder="{{.RuleFieldMeta.Placeholder}}"{{if or (eq .RuleFieldMeta.Mode "from_group") (eq .RuleFieldMeta.Mode "flag")}} disabled{{end}}{{if and (index .FieldErrors "value") (ne .RuleFieldMeta.Mode "from_group") (ne .RuleFieldMeta.Mode "flag")}} aria-invalid="true" aria-errormessage="err-value-{{.Node.ID}}"{{end}}>
+          {{if and (index .FieldErrors "value") (ne .RuleFieldMeta.Mode "from_group") (ne .RuleFieldMeta.Mode "flag")}}<p class="field-error" id="err-value-{{.Node.ID}}">{{index .FieldErrors "value"}}</p>{{end}}
+          <span class="field-hint" data-rule-value-hint>{{.RuleFieldMeta.Hint}}</span>
         </div>
-        {{else if eq .Node.Rule.Field "from_group"}}
-        <div class="field">
-          <label for="val-{{.Node.ID}}">Department or group (GAL)</label>
+
+        <div class="field" data-rule-panel="from_group"{{if ne .RuleFieldMeta.Mode "from_group"}} hidden{{end}}>
+          <label for="group-val-{{.Node.ID}}">Department or group (GAL)</label>
           {{if .GALGroupOptions}}
-          <select id="val-{{.Node.ID}}" name="value"{{if index .FieldErrors "value"}} aria-invalid="true" aria-errormessage="err-value-{{.Node.ID}}"{{end}}>
+          <select id="group-val-{{.Node.ID}}" name="value"{{if ne .RuleFieldMeta.Mode "from_group"}} disabled{{end}}{{if and (index .FieldErrors "value") (eq .RuleFieldMeta.Mode "from_group")}} aria-invalid="true" aria-errormessage="err-group-value-{{.Node.ID}}"{{end}}>
             <option value="">Choose a department or group…</option>
             {{range .GALGroupOptions}}
             <option value="{{.Value}}"{{if eq $.Node.Rule.Value .Value}} selected{{end}}>{{.Label}}</option>
             {{end}}
           </select>
           {{else}}
-          <input id="val-{{.Node.ID}}" name="value" type="text" value="{{.Node.Rule.Value}}" placeholder="dept:Software Engineering or group:..."{{if index .FieldErrors "value"}} aria-invalid="true" aria-errormessage="err-value-{{.Node.ID}}"{{end}}>
+          <input id="group-val-{{.Node.ID}}" name="value" type="text" value="{{if eq .RuleFieldMeta.Mode "from_group"}}{{.Node.Rule.Value}}{{end}}" placeholder="dept:Software Engineering or group:..."{{if ne .RuleFieldMeta.Mode "from_group"}} disabled{{end}}{{if and (index .FieldErrors "value") (eq .RuleFieldMeta.Mode "from_group")}} aria-invalid="true" aria-errormessage="err-group-value-{{.Node.ID}}"{{end}}>
           {{end}}
-          {{if index .FieldErrors "value"}}<p class="field-error" id="err-value-{{.Node.ID}}">{{index .FieldErrors "value"}}</p>{{end}}
+          {{if and (index .FieldErrors "value") (eq .RuleFieldMeta.Mode "from_group")}}<p class="field-error" id="err-group-value-{{.Node.ID}}">{{index .FieldErrors "value"}}</p>{{end}}
           <span class="field-hint">Matches emails sent by any member of this directory department or group.</span>
         </div>
-        {{else}}
-        <div class="field">
-          <label for="val-{{.Node.ID}}">Matches</label>
-          <input id="val-{{.Node.ID}}" name="value" type="text" value="{{.Node.Rule.Value}}"{{if index .FieldErrors "value"}} aria-invalid="true" aria-errormessage="err-value-{{.Node.ID}}"{{end}}>
-          {{if index .FieldErrors "value"}}<p class="field-error" id="err-value-{{.Node.ID}}">{{index .FieldErrors "value"}}</p>{{end}}
-          <span class="field-hint">Comma-separated for addresses, domains, or subject words.</span>
-          {{if .GALGroupOptions}}
+
+        <div class="field" data-rule-panel="flag"{{if ne .RuleFieldMeta.Mode "flag"}} hidden{{end}}>
+          <p class="field-hint" data-rule-flag-hint>{{if eq .RuleFieldMeta.Mode "flag"}}{{.RuleFieldMeta.Hint}}{{end}}</p>
+        </div>
+
+        {{if and .GALGroupOptions (ne .RuleFieldMeta.Mode "from_group")}}
+        <div class="field js-hide">
           <label for="group-ref-{{.Node.ID}}">Or pick GAL group (if switching to From team / group)</label>
           <select id="group-ref-{{.Node.ID}}" name="group_ref">
             <option value="">—</option>
@@ -152,7 +155,6 @@
             <option value="{{.Value}}">{{.Label}}</option>
             {{end}}
           </select>
-          {{end}}
         </div>
         {{end}}
         <div class="editor-actions">
@@ -354,7 +356,7 @@
         </div>
         <div class="field">
           <label for="place-{{.Node.ID}}">Where to put it</label>
-          <select id="place-{{.Node.ID}}" name="placement"{{if index .FieldErrors "placement"}} aria-invalid="true" aria-errormessage="err-place-{{.Node.ID}}"{{end}}>
+          <select id="place-{{.Node.ID}}" name="placement" class="js-action-placement-select"{{if index .FieldErrors "placement"}} aria-invalid="true" aria-errormessage="err-place-{{.Node.ID}}"{{end}}>
             <option value="move_folder"{{if eq .Node.Action.Placement "move_folder"}} selected{{end}}>Move to folder</option>
             <option value="keep_inbox"{{if eq .Node.Action.Placement "keep_inbox"}} selected{{end}}>Keep in Inbox</option>
             <option value="archive"{{if eq .Node.Action.Placement "archive"}} selected{{end}}>Archive</option>
@@ -363,10 +365,10 @@
           </select>
           {{if index .FieldErrors "placement"}}<p class="field-error" id="err-place-{{.Node.ID}}">{{index .FieldErrors "placement"}}</p>{{end}}
         </div>
-        <div class="field">
+        <div class="field" data-action-panel="folder"{{if ne .Node.Action.Placement "move_folder"}} hidden{{end}}>
           <label for="folder-{{.Node.ID}}">Outlook folder (for Move to folder)</label>
-          <input id="folder-{{.Node.ID}}" name="folder" type="text" value="{{.Node.Action.Folder}}" placeholder="e.g., Receipts & Bills"{{if index .FieldErrors "folder"}} aria-invalid="true" aria-errormessage="err-folder-{{.Node.ID}}"{{end}}>
-          {{if index .FieldErrors "folder"}}<p class="field-error" id="err-folder-{{.Node.ID}}">{{index .FieldErrors "folder"}}</p>{{end}}
+          <input id="folder-{{.Node.ID}}" name="folder" type="text" value="{{.Node.Action.Folder}}" placeholder="e.g., Receipts & Bills"{{if ne .Node.Action.Placement "move_folder"}} disabled{{end}}{{if and (index .FieldErrors "folder") (eq .Node.Action.Placement "move_folder")}} aria-invalid="true" aria-errormessage="err-folder-{{.Node.ID}}"{{end}}>
+          {{if and (index .FieldErrors "folder") (eq .Node.Action.Placement "move_folder")}}<p class="field-error" id="err-folder-{{.Node.ID}}">{{index .FieldErrors "folder"}}</p>{{end}}
         </div>
         <div class="field">
           <label for="cat-{{.Node.ID}}">Outlook category tag (optional)</label>
@@ -375,8 +377,8 @@
         </div>
         <label class="check-row"><input type="checkbox" name="mark_read" value="1"{{if .Node.Action.MarkRead}} checked{{end}}> Mark as read</label>
         <label class="check-row"><input type="checkbox" name="flag" value="1"{{if .Node.Action.Flag}} checked{{end}}> Flag for follow-up</label>
-        <label class="check-row"><input type="checkbox" name="track_thread" value="1"{{if .Node.Action.TrackThread}} checked{{end}}> Replies follow here</label>
-        <label class="check-row"><input type="checkbox" name="continue_next" value="1"{{if .Node.Action.ContinueNext}} checked{{end}}> Continue to next step (Modify-only placement)</label>
+        <label class="check-row" data-action-panel="track_thread"{{if eq .Node.Action.Placement "none"}} hidden{{end}}><input type="checkbox" name="track_thread" value="1"{{if .Node.Action.TrackThread}} checked{{end}}{{if eq .Node.Action.Placement "none"}} disabled{{end}}> Replies follow here</label>
+        <p class="field-hint" data-action-continue-hint>{{if eq .Node.Action.Placement "none"}}Modify-only actions automatically continue to the next step.{{else}}This placement ends the path here (STOP).{{end}}</p>
         <div class="editor-actions">
           <button class="button-primary button-sm" type="submit" title="Save this action in your draft.">Save action</button>
         </div>
@@ -464,6 +466,11 @@
         {{if .IntegrationAllowBody}}
         <label class="check-row"><input type="checkbox" name="include_body" value="1"{{if .Node.Integration.IncludeBody}} checked{{end}}> Include full email body</label>
         {{end}}
+        <label class="check-row">
+          <input type="checkbox" name="continue_next" value="1"{{if .Node.Integration.ContinueNext}} checked{{end}}{{if index .FieldErrors "continue_next"}} aria-invalid="true" aria-errormessage="err-cont-{{.Node.ID}}"{{end}}>
+          Continue to next step (leave unchecked to stop here)
+        </label>
+        {{if index .FieldErrors "continue_next"}}<p class="field-error" id="err-cont-{{.Node.ID}}">{{index .FieldErrors "continue_next"}}</p>{{end}}
         <div class="editor-actions">
           <button class="button-primary button-sm" type="submit">Save integration</button>
           <button type="submit" class="button-quiet button-sm js-hide" name="jira_refresh" value="1" formnovalidate>Load Jira options</button>

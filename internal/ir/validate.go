@@ -111,7 +111,7 @@ func Validate(w *Workflow) error {
 		validateNode(&ps, w.Nodes[id])
 	}
 	if w.RootID != "" {
-		validatePaths(&ps, w, w.RootID, 0, 0, false)
+		validatePaths(&ps, w, w.RootID, 0, 0, 0, false)
 	}
 	return ps.err()
 }
@@ -314,6 +314,10 @@ func strayRefProblems(ps *problems, n *Node) {
 	switch {
 	case n.Action != nil:
 		if n.Action.NextID != "" && !n.Action.ContinueNext {
+			ps.add(n.ID, "next_id", "is set but continue_next is false")
+		}
+	case n.Integration != nil:
+		if n.Integration.NextID != "" && !n.Integration.ContinueNext {
 			ps.add(n.ID, "next_id", "is set but continue_next is false")
 		}
 	case n.Decider != nil:
@@ -598,7 +602,7 @@ type pathStats struct {
 	hasPlacement bool
 }
 
-func validatePaths(ps *problems, w *Workflow, id NodeID, depth, deciders int, insideAnd bool) pathStats {
+func validatePaths(ps *problems, w *Workflow, id NodeID, depth, deciders, integrations int, insideAnd bool) pathStats {
 	n := w.Nodes[id]
 	if n == nil {
 		return pathStats{}
@@ -616,7 +620,7 @@ func validatePaths(ps *problems, w *Workflow, id NodeID, depth, deciders int, in
 			if b.Next == "" {
 				continue
 			}
-			st := validatePaths(ps, w, b.Next, depth, 0, true)
+			st := validatePaths(ps, w, b.Next, depth, 0, 0, true)
 			sumDeciders += st.deciders
 			sumIntegrations += st.integrations
 			if st.hasPlacement {
@@ -629,7 +633,7 @@ func validatePaths(ps *problems, w *Workflow, id NodeID, depth, deciders int, in
 		if !insideAnd && deciders+sumDeciders > MaxDecidersPerPath {
 			ps.add(id, "", "path has more than %d AI steps", MaxDecidersPerPath)
 		}
-		if !insideAnd && sumIntegrations > MaxIntegrationsPerPath {
+		if !insideAnd && integrations+sumIntegrations > MaxIntegrationsPerPath {
 			ps.add(id, "", "path has more than %d integration steps", MaxIntegrationsPerPath)
 		}
 		return pathStats{
@@ -650,6 +654,10 @@ func validatePaths(ps *problems, w *Workflow, id NodeID, depth, deciders int, in
 	selfIntegration := 0
 	if n.Type == TypeIntegration {
 		selfIntegration = 1
+		integrations++
+		if !insideAnd && integrations == MaxIntegrationsPerPath+1 {
+			ps.add(id, "", "path has more than %d integration steps", MaxIntegrationsPerPath)
+		}
 	}
 	selfPlacement := (n.Type == TypeAction && n.Action != nil && n.Action.Placement != PlacementNone) ||
 		(n.Type == TypeRule && n.Rule != nil && n.Rule.Field == FieldKnownThread && n.Rule.YesNextID == "")
@@ -660,7 +668,7 @@ func validatePaths(ps *problems, w *Workflow, id NodeID, depth, deciders int, in
 		if b.Next == "" {
 			continue
 		}
-		st := validatePaths(ps, w, b.Next, depth, deciders, insideAnd)
+		st := validatePaths(ps, w, b.Next, depth, deciders, integrations, insideAnd)
 		maxDeciders = max(maxDeciders, st.deciders)
 		maxIntegrations = max(maxIntegrations, st.integrations)
 		if st.hasPlacement {

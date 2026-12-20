@@ -281,6 +281,9 @@ func (s *Server) buildBoardViewModel(
 				if q.Has("include_body") {
 					nCopy.Integration.IncludeBody = q.Get("include_body") == "1" && s.integrationAllowBody
 				}
+				if q.Has("continue_next") {
+					nCopy.Integration.ContinueNext = q.Get("continue_next") == "1"
+				}
 				if q.Has("connection_id") {
 					qConn := strings.TrimSpace(q.Get("connection_id"))
 					if qConn != connID {
@@ -587,15 +590,20 @@ func (s *Server) handleNodeInsertBefore(w http.ResponseWriter, r *http.Request, 
 	expectedRev := parseDraftRevision(r)
 	kind := strings.TrimSpace(r.FormValue("kind"))
 
-	if kind == "integration" {
-		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", "Integration steps cannot be inserted above another step. Add them inside a branch instead.", "")
-		return
-	}
-
 	node, err := newNodeForKind(kind, true)
 	if err != nil {
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusBadRequest, "", err.Error(), "")
 		return
+	}
+	if node.Type == ir.TypeIntegration && node.Integration != nil {
+		if conns, cErr := s.db.ForUser(user.ID).ListConnections(r.Context()); cErr == nil {
+			for _, c := range conns {
+				if c.Status == db.ConnActive {
+					node.Integration.ConnectionID = c.ID
+					break
+				}
+			}
+		}
 	}
 	nextWF, err := ir.InsertBefore(wf, targetID, node)
 	if err != nil {
@@ -635,7 +643,9 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 	case ir.TypeRule:
 		fld := ir.RuleField(strings.TrimSpace(r.FormValue("field")))
 		val := strings.TrimSpace(r.FormValue("value"))
-		if fld == ir.FieldFromGroup && !strings.HasPrefix(val, "dept:") && !strings.HasPrefix(val, "group:") {
+		if !fld.TakesValue() {
+			val = ""
+		} else if fld == ir.FieldFromGroup && !strings.HasPrefix(val, "dept:") && !strings.HasPrefix(val, "group:") {
 			if gr := strings.TrimSpace(r.FormValue("group_ref")); gr != "" {
 				val = gr
 			}
@@ -694,6 +704,9 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 	case ir.TypeAction:
 		pl := ir.Placement(strings.TrimSpace(r.FormValue("placement")))
 		fld := strings.TrimSpace(r.FormValue("folder"))
+		if pl != ir.PlacementMoveFolder {
+			fld = ""
+		}
 		cat := strings.TrimSpace(r.FormValue("category"))
 		mr := r.FormValue("mark_read") == "1"
 		fl := r.FormValue("flag") == "1"
@@ -731,6 +744,7 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 		titleTmpl := strings.TrimSpace(r.FormValue("title_template"))
 		msgTmpl := strings.TrimSpace(r.FormValue("message_template"))
 		incBody := r.FormValue("include_body") == "1" && s.integrationAllowBody
+		contNext := r.FormValue("continue_next") == "1"
 		pk := strings.TrimSpace(r.FormValue("param_project_key"))
 		it := strings.TrimSpace(r.FormValue("param_issue_type"))
 		sdID := strings.TrimSpace(r.FormValue("param_service_desk_id"))
@@ -777,6 +791,7 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 				n.Integration.TitleTemplate = titleTmpl
 				n.Integration.MessageTemplate = msgTmpl
 				n.Integration.IncludeBody = incBody
+				n.Integration.ContinueNext = contNext
 				n.Integration.Params = submittedParams
 			}
 			return ov
@@ -977,6 +992,7 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 			TitleTemplate:   &titleTmpl,
 			MessageTemplate: &msgTmpl,
 			IncludeBody:     &incBody,
+			ContinueNext:    &contNext,
 			Params:          params,
 			ParamsSet:       true,
 		}
@@ -1048,6 +1064,9 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 					if p.IncludeBody != nil {
 						n.Integration.IncludeBody = *p.IncludeBody
 					}
+					if p.ContinueNext != nil {
+						n.Integration.ContinueNext = *p.ContinueNext
+					}
 					if p.ParamsSet {
 						n.Integration.Params = p.Params
 					}
@@ -1055,6 +1074,11 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 			}
 		}
 		fieldErrs := extractNodeFieldErrors(err, nodeID)
+		if errors.Is(err, ir.ErrBranchOccupied) && node.Type == ir.TypeIntegration {
+			fieldErrs = map[string]string{
+				"continue_next": "Delete the steps after this integration before turning off Continue to next step.",
+			}
+		}
 		s.renderBoardView(w, r, user, sess, boardRenderOpts{
 			Status:      http.StatusUnprocessableEntity,
 			ErrMsg:      "Please check the highlighted fields below.",
@@ -1556,6 +1580,7 @@ func newNodeForKind(kind string, forInsertBefore bool) (*ir.Node, error) {
 			Integration: &ir.Integration{
 				TitleTemplate:   "{{subject}}",
 				MessageTemplate: "{{body_preview}}",
+				ContinueNext:    forInsertBefore,
 			},
 		}, nil
 	default:

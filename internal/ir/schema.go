@@ -248,13 +248,16 @@ type AndBranch struct {
 	NextID NodeID `json:"next_id"`
 }
 
-// Integration is a leaf side-effect node referencing an opaque connection_id.
+// Integration is a side-effect node referencing an opaque connection_id.
+// It stops the path unless ContinueNext is true.
 type Integration struct {
 	ConnectionID    string            `json:"connection_id"`
 	TitleTemplate   string            `json:"title_template,omitempty"`
 	MessageTemplate string            `json:"message_template,omitempty"`
 	IncludeBody     bool              `json:"include_body,omitempty"`
 	Params          map[string]string `json:"params,omitempty"`
+	ContinueNext    bool              `json:"continue_next,omitempty"`
+	NextID          NodeID            `json:"next_id,omitempty"`
 }
 
 type nodeHeader struct {
@@ -581,6 +584,8 @@ func (n *Node) Branches() []Branch {
 		}
 	case n.Type == TypeAction && n.Action != nil && n.Action.ContinueNext:
 		return []Branch{{ID: BranchContinue, Label: "Then continue", Next: n.Action.NextID}}
+	case n.Type == TypeIntegration && n.Integration != nil && n.Integration.ContinueNext:
+		return []Branch{{ID: BranchContinue, Label: "Then continue", Next: n.Integration.NextID}}
 	case n.Type == TypeAnd && n.And != nil:
 		out := make([]Branch, 0, len(n.And.Branches))
 		for _, b := range n.And.Branches {
@@ -629,6 +634,8 @@ func (n *Node) FallbackBranch() (string, bool) {
 			return BranchLow, true
 		}
 	case n.Type == TypeAction && n.Action != nil && n.Action.ContinueNext:
+		return BranchContinue, true
+	case n.Type == TypeIntegration && n.Integration != nil && n.Integration.ContinueNext:
 		return BranchContinue, true
 	}
 	return "", false
@@ -682,6 +689,11 @@ func (n *Node) SetBranch(branchID string, target NodeID) error {
 	case n.Type == TypeAction && n.Action != nil:
 		if branchID == BranchContinue {
 			n.Action.NextID = target
+			return nil
+		}
+	case n.Type == TypeIntegration && n.Integration != nil:
+		if branchID == BranchContinue {
+			n.Integration.NextID = target
 			return nil
 		}
 	case n.Type == TypeAnd && n.And != nil:

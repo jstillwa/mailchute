@@ -38,6 +38,11 @@
   gap: 0.65rem;
 }
 
+.rule-panel-from {
+  display: grid;
+  gap: 0.65rem;
+}
+
 .bucket-list {
   display: grid;
   gap: 0.5rem;

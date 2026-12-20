@@ -258,8 +258,8 @@ func traceFrom(ctx context.Context, w *ir.Workflow, res *Result, visited map[ir.
 			}
 			return nil
 		case node.Type == ir.TypeIntegration && node.Integration != nil:
-			traceIntegration(res, node, path)
-			return nil
+			next = traceIntegration(res, node, path)
+			path = append(path, string(node.ID))
 		default:
 			err = fmt.Errorf("%w: %q", ErrUnknownNodeShape, cur)
 		}
@@ -271,10 +271,10 @@ func traceFrom(ctx context.Context, w *ir.Workflow, res *Result, visited map[ir.
 	return nil
 }
 
-func traceIntegration(res *Result, node *ir.Node, path []string) {
+func traceIntegration(res *Result, node *ir.Node, path []string) ir.NodeID {
 	in := node.Integration
 	matchedPath := strings.Join(append(append([]string(nil), path...), string(node.ID)), " > ")
-	res.Steps = append(res.Steps, TraceStep{
+	step := TraceStep{
 		NodeID:      node.ID,
 		NodeType:    ir.TypeIntegration,
 		Title:       node.Title,
@@ -282,7 +282,14 @@ func traceIntegration(res *Result, node *ir.Node, path []string) {
 		BranchLabel: "Queued",
 		SureWord:    "Integration",
 		Reason:      fmt.Sprintf("Planned integration %q (%s).", node.Title, in.ConnectionID),
-	})
+	}
+	var next ir.NodeID
+	if in.ContinueNext {
+		step.BranchID = ir.BranchContinue
+		step.BranchLabel = "Continue"
+		next = in.NextID
+	}
+	res.Steps = append(res.Steps, step)
 	res.Effects.Integrations = append(res.Effects.Integrations, PlannedIntegration{
 		NodeID:          node.ID,
 		Title:           node.Title,
@@ -293,6 +300,7 @@ func traceIntegration(res *Result, node *ir.Node, path []string) {
 		Params:          maps.Clone(in.Params),
 		MatchedPath:     matchedPath,
 	})
+	return next
 }
 
 func traceRule(ctx context.Context, res *Result, node *ir.Node, email Email, deps Deps) (ir.NodeID, error) {

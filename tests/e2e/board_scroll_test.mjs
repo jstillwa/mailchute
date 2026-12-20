@@ -2175,6 +2175,282 @@ async function runScenario12(ctx) {
   }
 }
 
+// Scenario 13: Dynamic Rule Check, Action, and Integration continue_next editors.
+async function runScenario13(ctx) {
+  const loginRes = await fetch(`${ctx.origin}/dev/login`, {
+    method: "POST",
+    headers: {
+      Origin: ctx.origin,
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: new URLSearchParams({
+      email: "scroll-s13@example.com",
+      display_name: "Editor Sweep Tester",
+    }).toString(),
+    redirect: "manual",
+  });
+  assert.equal(loginRes.status, 303, `Scenario 13: dev login failed: ${loginRes.status}`);
+  const sc = loginRes.headers.get("set-cookie") ?? "";
+  assert.ok(sc.startsWith("mailchute_session="), "Scenario 13: missing session cookie");
+  const cookieHeader = sc.split(";")[0];
+  const cookieValue = cookieHeader.slice("mailchute_session=".length);
+
+  async function postForm(pathname, params, extraHeaders = {}) {
+    return fetch(`${ctx.origin}${pathname}`, {
+      method: "POST",
+      headers: {
+        Origin: ctx.origin,
+        Cookie: cookieHeader,
+        "Content-Type": "application/x-www-form-urlencoded",
+        ...extraHeaders,
+      },
+      body: new URLSearchParams(params).toString(),
+      redirect: "manual",
+    });
+  }
+
+  const homeRes = await fetch(`${ctx.origin}/`, { headers: { Cookie: cookieHeader } });
+  assert.equal(homeRes.status, 200, `Scenario 13: GET / failed: ${homeRes.status}`);
+  const homeHtml = await homeRes.text();
+  const csrf = extractHiddenInput(homeHtml, "csrf_token");
+  assert.ok(csrf, "Scenario 13: missing csrf_token");
+
+  await postForm("/tutorial/dismiss", { csrf_token: csrf });
+
+  // Seed an offline Slack connection via devRoundTripper so Integration editor can save.
+  const connRes = await postForm("/integrations", {
+    csrf_token: csrf,
+    provider: "slack",
+    name: "E2E Slack",
+    url: "https://hooks.slack.com/triggers/T1/B1/E2E",
+  });
+  assert.ok(
+    connRes.status === 303 || connRes.status === 200,
+    `Scenario 13: create Slack connection failed: ${connRes.status}`,
+  );
+
+  // Set default boss@example.com on n_boss to verify automatic default clearing on switch.
+  const editInitRes = await fetch(`${ctx.origin}/?edit=n_boss`, { headers: { Cookie: cookieHeader } });
+  const initRev = extractHiddenInput(await editInitRes.text(), "draft_revision");
+  const setBossRes = await postForm(
+    "/draft/nodes/n_boss",
+    {
+      csrf_token: csrf,
+      draft_revision: initRev,
+      title: "Boss Check",
+      field: "from",
+      value: "boss@example.com",
+    },
+    { "HX-Request": "true" },
+  );
+  assert.equal(setBossRes.status, 200, `Scenario 13: seed n_boss failed: ${setBossRes.status}`);
+
+  const { page, cleanup } = await openIsolatedPage(
+    ctx.browserCdp,
+    ctx.cdpPort,
+    ctx.origin,
+    cookieValue,
+  );
+  try {
+    // 1. Rule Check dynamic dropdown transitions.
+    await navigateAndWait(page, `${ctx.origin}/?edit=n_boss`);
+
+    const setRuleField = async (value) =>
+      page.eval(`(() => {
+        const sel = document.getElementById("field-n_boss");
+        sel.value = ${JSON.stringify(value)};
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+        const form = sel.closest("form");
+        const valInput = document.getElementById("val-n_boss");
+        const grpCtrl = document.getElementById("group-val-n_boss");
+        const fromPanel = form.querySelector('[data-rule-panel="from"]');
+        const valPanel = form.querySelector('[data-rule-panel="value"]');
+        const grpPanel = form.querySelector('[data-rule-panel="from_group"]');
+        const flagPanel = form.querySelector('[data-rule-panel="flag"]');
+        return {
+          fromHidden: fromPanel.hidden,
+          valHidden: valPanel.hidden,
+          grpHidden: grpPanel.hidden,
+          flagHidden: flagPanel.hidden,
+          valDisabled: valInput.disabled,
+          valType: valInput.type,
+          valValue: valInput.value,
+          valPlaceholder: valInput.placeholder,
+          valLabel: form.querySelector('[data-rule-value-label]').textContent.trim(),
+          flagHint: form.querySelector('[data-rule-flag-hint]').textContent.trim(),
+          grpDisabled: grpCtrl.disabled,
+          grpTag: grpCtrl.tagName,
+        };
+      })()`);
+
+    const stStarts = await setRuleField("subject_starts");
+    assert.equal(stStarts.fromHidden, true, "Scenario 13: from panel should hide for subject_starts");
+    assert.equal(stStarts.valHidden, false, "Scenario 13: value panel should show for subject_starts");
+    assert.equal(stStarts.valLabel, "Subject prefixes (comma-separated)");
+    assert.equal(stStarts.valPlaceholder, "[Alert], Re: Quarterly, Action Required:");
+    assert.equal(stStarts.valValue, "", "Scenario 13: default boss@example.com must clear on switch");
+
+    await page.eval(`(() => {
+      const el = document.getElementById("val-n_boss");
+      el.value = "URGENT:";
+    })()`);
+    const saveStartsBtn = '#node-n_boss form.editor-form button[type="submit"]';
+    await page.eval(`document.querySelector(${JSON.stringify(saveStartsBtn)})?.scrollIntoView({ block: "center" })`);
+    await waitForFrames(page, 2);
+    const saveStarts = await runNetworkActionAndSettle(page, () =>
+      clickSelector(page, saveStartsBtn),
+    );
+    assert.equal(saveStarts.fullReload, false, "Scenario 13: save subject_starts should use HTMX");
+    const startsSummary = await page.eval(
+      `document.querySelector('#node-n_boss .peg-summary')?.textContent?.trim() ?? ""`,
+    );
+    assert.equal(startsSummary, "Subject starts with: URGENT:");
+
+    const stAge = await setRuleField("age_days");
+    assert.equal(stAge.valType, "number", "Scenario 13: age_days should switch input type to number");
+    assert.equal(stAge.valValue, "", "Scenario 13: non-numeric value must clear for age_days");
+
+    const stAttach = await setRuleField("has_attachment");
+    assert.equal(stAttach.valHidden, true, "Scenario 13: value panel should hide for has_attachment");
+    assert.equal(stAttach.valDisabled, true, "Scenario 13: value input should disable for has_attachment");
+    assert.equal(stAttach.flagHidden, false, "Scenario 13: flag panel should show for has_attachment");
+    assert.ok(stAttach.flagHint.length > 0, "Scenario 13: flag hint should be non-empty");
+
+    await page.eval(`document.querySelector(${JSON.stringify(saveStartsBtn)})?.scrollIntoView({ block: "center" })`);
+    await waitForFrames(page, 2);
+    const saveFlag = await runNetworkActionAndSettle(page, () =>
+      clickSelector(page, saveStartsBtn),
+    );
+    assert.equal(saveFlag.fullReload, false, "Scenario 13: save has_attachment should use HTMX");
+    const flagResOk = saveFlag.responses.some((r) => r.url.includes("/draft/nodes/n_boss") && r.status === 200);
+    assert.equal(flagResOk, true, "Scenario 13: saving has_attachment must succeed with HTTP 200");
+
+    const stGroup = await setRuleField("from_group");
+    assert.equal(stGroup.grpHidden, false, "Scenario 13: from_group panel should show");
+    assert.equal(stGroup.grpDisabled, false, "Scenario 13: from_group control should enable");
+    assert.equal(stGroup.grpTag, "SELECT", "Scenario 13: from_group should render GAL <select>");
+
+    // 2. Action editor dynamic dropdown transitions.
+    await navigateAndWait(page, `${ctx.origin}/?edit=n_act_boss`);
+    const setActionPlacement = async (value) =>
+      page.eval(`(() => {
+        const sel = document.getElementById("place-n_act_boss");
+        sel.value = ${JSON.stringify(value)};
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+        const form = sel.closest("form");
+        const folderPanel = form.querySelector('[data-action-panel="folder"]');
+        const folderInput = folderPanel.querySelector('input[name="folder"]');
+        const trackPanel = form.querySelector('[data-action-panel="track_thread"]');
+        const trackInput = trackPanel.querySelector('input[name="track_thread"]');
+        return {
+          folderHidden: folderPanel.hidden,
+          folderDisabled: folderInput.disabled,
+          trackHidden: trackPanel.hidden,
+          trackDisabled: trackInput.disabled,
+          hint: form.querySelector('[data-action-continue-hint]').textContent.trim(),
+        };
+      })()`);
+
+    const actMove = await setActionPlacement("move_folder");
+    assert.equal(actMove.folderHidden, false);
+    assert.equal(actMove.folderDisabled, false);
+    assert.equal(actMove.trackHidden, false);
+    assert.ok(actMove.hint.includes("STOP"));
+
+    const actArchive = await setActionPlacement("archive");
+    assert.equal(actArchive.folderHidden, true);
+    assert.equal(actArchive.folderDisabled, true);
+    assert.equal(actArchive.trackHidden, false);
+    assert.ok(actArchive.hint.includes("STOP"));
+
+    const actNone = await setActionPlacement("none");
+    assert.equal(actNone.folderHidden, true);
+    assert.equal(actNone.folderDisabled, true);
+    assert.equal(actNone.trackHidden, true);
+    assert.equal(actNone.trackDisabled, true);
+    assert.ok(actNone.hint.includes("automatically continue"));
+
+    // 3. Insert Integration & continue, then toggle continue_next OFF/ON.
+    await navigateAndWait(page, `${ctx.origin}/`);
+    const insIntBtn = 'form[action="/draft/nodes/n_boss/insert-before"] button[name="kind"][value="integration"]';
+    await page.eval(`(() => {
+      const form = document.querySelector('form[action="/draft/nodes/n_boss/insert-before"]');
+      const slot = form.closest('details.add-slot');
+      if (slot) slot.open = true;
+      document.querySelector(${JSON.stringify(insIntBtn)})?.scrollIntoView({ block: "center" });
+    })()`);
+    await waitForFrames(page, 2);
+    const insIntResult = await runNetworkActionAndSettle(page, () =>
+      clickSelector(page, insIntBtn),
+    );
+    assert.equal(insIntResult.fullReload, false, "Scenario 13: insert integration should use HTMX");
+
+    const intNodeId = await page.eval(
+      `document.querySelector('article.peg.peg--int.is-open')?.getAttribute('data-node-id') ?? ""`,
+    );
+    assert.ok(intNodeId, "Scenario 13: expected newly inserted open integration card");
+    const hasLaneInitially = await page.eval(
+      `Boolean(document.querySelector('li.lane[data-parent-id=${JSON.stringify(intNodeId)}][data-branch-id="next"]'))`,
+    );
+    assert.equal(hasLaneInitially, true, "Scenario 13: inserted integration must show Then continue lane");
+
+    const intSaveBtn = `#node-${intNodeId} form.editor-form button[type="submit"]`;
+    await page.eval(`(() => {
+      const cb = document.querySelector('#node-${intNodeId} input[name="continue_next"]');
+      cb.checked = false;
+      document.querySelector(${JSON.stringify(intSaveBtn)})?.scrollIntoView({ block: "center" });
+    })()`);
+    await waitForFrames(page, 2);
+    const turnOffBlocked = await runNetworkActionAndSettle(page, () =>
+      clickSelector(page, intSaveBtn),
+    );
+    assert.equal(
+      turnOffBlocked.responses.some((r) => r.status === 422),
+      true,
+      "Scenario 13: turning off continue_next with child must return 422",
+    );
+    const errText = await page.eval(
+      `document.getElementById('err-cont-${intNodeId}')?.textContent?.trim() ?? ""`,
+    );
+    assert.ok(errText.includes("Delete the steps after this integration"));
+
+    // Delete child (n_boss), then toggle continue_next OFF -> lane disappears, ON -> lane reappears.
+    const childRev = await page.eval(
+      `document.querySelector('#node-${intNodeId} input[name="draft_revision"]')?.value ?? ""`,
+    );
+    const delChildRes = await postForm(
+      "/draft/nodes/n_boss/delete",
+      { csrf_token: csrf, draft_revision: childRev },
+      { "HX-Request": "true" },
+    );
+    assert.equal(delChildRes.status, 200, `Scenario 13: delete n_boss failed: ${delChildRes.status}`);
+    await navigateAndWait(page, `${ctx.origin}/?edit=${intNodeId}`);
+    await page.eval(`(() => {
+      document.querySelector('#node-${intNodeId} input[name="continue_next"]').checked = false;
+      document.querySelector(${JSON.stringify(intSaveBtn)})?.scrollIntoView({ block: "center" });
+    })()`);
+    await waitForFrames(page, 2);
+    await runNetworkActionAndSettle(page, () => clickSelector(page, intSaveBtn));
+    const laneAfterOff = await page.eval(
+      `Boolean(document.querySelector('li.lane[data-parent-id=${JSON.stringify(intNodeId)}][data-branch-id="next"]'))`,
+    );
+    assert.equal(laneAfterOff, false, "Scenario 13: Then continue lane must hide when continue_next is OFF");
+
+    await page.eval(`(() => {
+      document.querySelector('#node-${intNodeId} input[name="continue_next"]').checked = true;
+      document.querySelector(${JSON.stringify(intSaveBtn)})?.scrollIntoView({ block: "center" });
+    })()`);
+    await waitForFrames(page, 2);
+    await runNetworkActionAndSettle(page, () => clickSelector(page, intSaveBtn));
+    const laneAfterOn = await page.eval(
+      `Boolean(document.querySelector('li.lane[data-parent-id=${JSON.stringify(intNodeId)}][data-branch-id="next"]'))`,
+    );
+    assert.equal(laneAfterOn, true, "Scenario 13: Then continue lane must appear when continue_next is ON");
+  } finally {
+    await cleanup();
+  }
+}
+
 async function main() {
   const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mailchute-e2e-")));
   let serverProc = null;
@@ -2310,6 +2586,10 @@ async function main() {
       {
         name: "12. Brand logo tooltip shows build version/date on hover and focus",
         fn: () => runScenario12(ctx),
+      },
+      {
+        name: "13. Rule Check, Action, and Integration continue_next dynamic editors",
+        fn: () => runScenario13(ctx),
       },
     ];
 
