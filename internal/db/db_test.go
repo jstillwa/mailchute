@@ -47,7 +47,7 @@ func openAt(t *testing.T, path string) *DB {
 
 func openTest(t *testing.T) (*DB, *fakeClock) {
 	t.Helper()
-	d := openAt(t, filepath.Join(t.TempDir(), "mailsorter.db"))
+	d := openAt(t, filepath.Join(t.TempDir(), "mailchute.db"))
 	clk := &fakeClock{t: time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)}
 	d.now = clk.Now
 	return d, clk
@@ -99,7 +99,7 @@ func publish(t *testing.T, r *UserRepo, irJSON []byte) WorkflowVersion {
 }
 
 func TestDSNCarriesEveryPragma(t *testing.T) {
-	got := dsn("/data/mailsorter.db")
+	got := dsn("/data/mailchute.db")
 	for _, want := range []string{"journal_mode%28WAL%29", "busy_timeout%285000%29", "foreign_keys%28ON%29",
 		"synchronous%28NORMAL%29", "temp_store%28MEMORY%29", "_txlock=immediate"} {
 		if !strings.Contains(got, want) {

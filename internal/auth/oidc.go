@@ -24,9 +24,9 @@ import (
 
 const (
 	oidcStateTTL        = 10 * time.Minute
-	oidcStatePrefix     = "mailsorter-oidc-state-v1|"
-	secureOIDCCookie    = "__Host-mailsorter_oidc"
-	loopbackOIDCCookie  = "mailsorter_oidc"
+	oidcStatePrefix     = "mailchute-oidc-state-v1|"
+	secureOIDCCookie    = "__Host-mailchute_oidc"
+	loopbackOIDCCookie  = "mailchute_oidc"
 	oidcRequestTimeout  = 15 * time.Second
 	defaultPostLoginURL = "/"
 )

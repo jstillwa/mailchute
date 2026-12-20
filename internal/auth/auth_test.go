@@ -247,7 +247,7 @@ func openAuthTestDB(t *testing.T) *db.DB {
 func TestOIDCLoginPKCEGroupsImmutableBindingAndRotation(t *testing.T) {
 	now := time.Now().UTC()
 	mockIdP := newMockOIDCServer(t, func() time.Time { return now })
-	mockIdP.idTokenGroups = []string{"Everyone", "Permission - mailsorter - Admin"}
+	mockIdP.idTokenGroups = []string{"Everyone", "Permission - mailchute - Admin"}
 
 	database := openAuthTestDB(t)
 	baseURL, _ := url.Parse("https://mailchute.example.com")
@@ -280,8 +280,8 @@ func TestOIDCLoginPKCEGroupsImmutableBindingAndRotation(t *testing.T) {
 		ClientID:     "test-client-id",
 		ClientSecret: "test-client-secret",
 		BaseURL:      baseURL,
-		AdminGroup:   "Permission - mailsorter - Admin",
-		RBACGroupID:  "grp-mailsorter",
+		AdminGroup:   "Permission - mailchute - Admin",
+		RBACGroupID:  "grp-mailchute",
 		DB:           database,
 		Sessions:     sessions,
 		Resolver:     resolver,
@@ -302,7 +302,7 @@ func TestOIDCLoginPKCEGroupsImmutableBindingAndRotation(t *testing.T) {
 		}
 	}
 
-	// 2. Valid login starts PKCE + sets __Host-mailsorter_oidc cookie
+	// 2. Valid login starts PKCE + sets __Host-mailchute_oidc cookie
 	loginReq := httptest.NewRequest(http.MethodGet, "/auth/login?next="+url.QueryEscape("/board?tab=1"), nil)
 	loginRec := httptest.NewRecorder()
 	oidcHandler.HandleLogin(loginRec, loginReq)
@@ -404,7 +404,7 @@ func TestOIDCLoginPKCEGroupsImmutableBindingAndRotation(t *testing.T) {
 	}
 
 	// Re-promote via UserInfo groups
-	mockIdP.userInfoGroups = []string{"Permission - mailsorter - Admin"}
+	mockIdP.userInfoGroups = []string{"Permission - mailchute - Admin"}
 	loginReq2b := httptest.NewRequest(http.MethodGet, "/auth/login", nil)
 	loginRec2b := httptest.NewRecorder()
 	oidcHandler.HandleLogin(loginRec2b, loginReq2b)

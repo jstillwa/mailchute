@@ -26,9 +26,9 @@ const (
 	MaxSessionLifetime = 24 * time.Hour
 	minSecretBytes     = 32
 
-	secureSessionCookieName   = "__Host-mailsorter_session"
-	loopbackSessionCookieName = "mailsorter_session"
-	csrfDomainPrefix          = "mailsorter-csrf-v1|"
+	secureSessionCookieName   = "__Host-mailchute_session"
+	loopbackSessionCookieName = "mailchute_session"
+	csrfDomainPrefix          = "mailchute-csrf-v1|"
 )
 
 var (
@@ -80,7 +80,7 @@ func NewSessionManager(cfg SessionConfig) (*SessionManager, error) {
 	}, nil
 }
 
-// CookieName returns __Host-mailsorter_session over HTTPS, or mailsorter_session
+// CookieName returns __Host-mailchute_session over HTTPS, or mailchute_session
 // on loopback HTTP.
 func (m *SessionManager) CookieName() string {
 	if m.isHTTPS {
@@ -216,7 +216,7 @@ func (m *SessionManager) clearCookie(w http.ResponseWriter, name string) {
 }
 
 // CSRFToken derives a per-session CSRF token via HMAC-SHA256 with a distinct
-// domain prefix ("mailsorter-csrf-v1|") over the session token hash.
+// domain prefix ("mailchute-csrf-v1|") over the session token hash.
 func (m *SessionManager) CSRFToken(sess db.Session) string {
 	mac := hmac.New(sha256.New, m.secret)
 	mac.Write([]byte(csrfDomainPrefix))

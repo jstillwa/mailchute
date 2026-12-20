@@ -1,6 +1,5 @@
 # Binaries
 /mailchute
-/mailsorter
 *.exe
 *.dll
 *.so

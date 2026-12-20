@@ -437,7 +437,7 @@ async function seedTallWideWorkflow(origin, email) {
     display_name: "Scroll Tester",
   });
   assert.equal(login.status, 303, `dev login failed: ${login.status}`);
-  assert.ok(sessionCookie.startsWith("mailsorter_session="), "missing session cookie");
+  assert.ok(sessionCookie.startsWith("mailchute_session="), "missing session cookie");
 
   let page = await getPage("/");
   const csrf = extractHiddenInput(page.text, "csrf_token");
@@ -542,7 +542,7 @@ async function seedTallWideWorkflow(origin, email) {
     rev = extractHiddenInput(html, "draft_revision");
   }
 
-  const cookieValue = sessionCookie.slice("mailsorter_session=".length);
+  const cookieValue = sessionCookie.slice("mailchute_session=".length);
   return {
     cookieValue,
     csrf,
@@ -574,7 +574,7 @@ async function openIsolatedPage(browserCdp, cdpPort, origin, cookieValue, { disa
     mobile: false,
   });
   await page.send("Network.setCookie", {
-    name: "mailsorter_session",
+    name: "mailchute_session",
     value: cookieValue,
     url: origin,
     httpOnly: true,
@@ -1739,8 +1739,8 @@ async function runScenario9(ctx) {
   });
   assert.equal(loginRes.status, 303, `Scenario 9: dev login failed: ${loginRes.status}`);
   const sc = loginRes.headers.get("set-cookie") ?? "";
-  assert.ok(sc.startsWith("mailsorter_session="), "Scenario 9: missing session cookie");
-  const cookieValue = sc.split(";")[0].slice("mailsorter_session=".length);
+  assert.ok(sc.startsWith("mailchute_session="), "Scenario 9: missing session cookie");
+  const cookieValue = sc.split(";")[0].slice("mailchute_session=".length);
 
   const { page, cleanup } = await openIsolatedPage(
     ctx.browserCdp,
@@ -2038,9 +2038,9 @@ async function runScenario12(ctx) {
   });
   assert.equal(loginRes.status, 303, `Scenario 12: dev login failed: ${loginRes.status}`);
   const sc = loginRes.headers.get("set-cookie") ?? "";
-  assert.ok(sc.startsWith("mailsorter_session="), "Scenario 12: missing session cookie");
+  assert.ok(sc.startsWith("mailchute_session="), "Scenario 12: missing session cookie");
   const cookieHeader = sc.split(";")[0];
-  const cookieValue = cookieHeader.slice("mailsorter_session=".length);
+  const cookieValue = cookieHeader.slice("mailchute_session=".length);
 
   // Dismiss welcome tutorial so its top-layer dialog does not obscure pointer hover on .brand.
   const homeRes = await fetch(`${ctx.origin}/`, {

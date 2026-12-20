@@ -17,7 +17,7 @@ import (
 func TestMockMailClientConcurrentAndFullLifecycle(t *testing.T) {
 	t.Parallel()
 
-	mock := NewMockMailClient("grp-mailsorter-enabled")
+	mock := NewMockMailClient("grp-mailchute-enabled")
 	mock.SeedUser(UserProfile{
 		ID:                    "oid-user-1",
 		UserPrincipalName:     "pilot@example.com",
@@ -53,7 +53,7 @@ func TestMockMailClientConcurrentAndFullLifecycle(t *testing.T) {
 	if err != nil || u.ID != "oid-user-1" {
 		t.Fatalf("ResolveUser: %v %+v", err, u)
 	}
-	inGroup, err := mock.CheckGroupMember(ctx, "oid-user-1", "grp-mailsorter-enabled")
+	inGroup, err := mock.CheckGroupMember(ctx, "oid-user-1", "grp-mailchute-enabled")
 	if err != nil || !inGroup {
 		t.Fatalf("expected inGroup=true, got %v %v", inGroup, err)
 	}
