@@ -29,6 +29,13 @@ func (e *Executor) ReplayDeferred(ctx context.Context, user db.User, wfVersion d
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		user, err = e.db.UserByID(ctx, user.ID)
+		if err != nil {
+			return err
+		}
+		if !user.SortingEnabled || !user.InRBACGroup {
+			return nil
+		}
 		msg, err := e.graph.GetMessage(ctx, mailboxID, f.ImmutableMsgID)
 		if err != nil {
 			if graph.IsNotFound(err) {

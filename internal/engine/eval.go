@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -123,6 +124,7 @@ type TraceStep struct {
 	Mode         ir.DeciderMode `json:"mode,omitempty"`
 	Title        string         `json:"title"`
 	BranchID     string         `json:"branch_id"`
+	BranchIDs    []string       `json:"branch_ids,omitempty"`
 	BranchLabel  string         `json:"branch_label"`
 	SureWord     string         `json:"sure_word"`
 	Reason       string         `json:"reason"`
@@ -139,6 +141,19 @@ const (
 	BranchFollowThread = "follow_thread"
 )
 
+// PlannedIntegration records a side-effect integration step reached during
+// Trace without executing any network call or embedding email body content.
+type PlannedIntegration struct {
+	NodeID          ir.NodeID         `json:"node_id"`
+	Title           string            `json:"title,omitempty"`
+	ConnectionID    string            `json:"connection_id"`
+	TitleTemplate   string            `json:"title_template,omitempty"`
+	MessageTemplate string            `json:"message_template,omitempty"`
+	IncludeBody     bool              `json:"include_body,omitempty"`
+	Params          map[string]string `json:"params,omitempty"`
+	MatchedPath     string            `json:"matched_path,omitempty"`
+}
+
 // Effects is the net result of the path. Placement is keep_inbox whenever no
 // terminal placement was reached.
 type Effects struct {
@@ -154,6 +169,8 @@ type Effects struct {
 	// FollowedThread is set when a known_thread rule with an open Yes lane
 	// placed the message where its conversation already lives.
 	FollowedThread *ThreadRoute `json:"followed_thread,omitempty"`
+	// Integrations lists side-effect integration steps reached on the trace.
+	Integrations []PlannedIntegration `json:"integrations,omitempty"`
 }
 
 // Result is a full trace.
@@ -176,40 +193,106 @@ func Trace(ctx context.Context, w *ir.Workflow, email Email, deps Deps) (Result,
 	}
 
 	visited := make(map[ir.NodeID]bool, len(w.Nodes))
-	cur := w.RootID
+	err := traceFrom(ctx, w, &res, visited, w.RootID, nil, email, deps)
+	res.Summary = summarize(res.Effects)
+	return res, err
+}
+
+func traceFrom(ctx context.Context, w *ir.Workflow, res *Result, visited map[ir.NodeID]bool, startID ir.NodeID, path []string, email Email, deps Deps) error {
+	cur := startID
 	for cur != "" {
 		node := w.Nodes[cur]
 		if node == nil {
 			break // dangling lane: treat as open
 		}
 		if visited[cur] {
-			return res, fmt.Errorf("%w: %q", ErrCycle, cur)
+			return fmt.Errorf("%w: %q", ErrCycle, cur)
 		}
 		visited[cur] = true
 		if err := ctx.Err(); err != nil {
-			return res, err
+			return err
 		}
 
 		var next ir.NodeID
 		var err error
 		switch {
 		case node.Type == ir.TypeRule && node.Rule != nil:
-			next, err = traceRule(ctx, &res, node, email, deps)
+			next, err = traceRule(ctx, res, node, email, deps)
+			if err == nil {
+				last := res.Steps[len(res.Steps)-1]
+				path = append(path, fmt.Sprintf("%s:%s", node.ID, last.BranchID))
+			}
 		case node.Type == ir.TypeDecider && node.Decider != nil:
-			next, err = traceDecider(ctx, &res, node, email, deps)
+			next, err = traceDecider(ctx, res, node, email, deps)
+			if err == nil {
+				last := res.Steps[len(res.Steps)-1]
+				path = append(path, fmt.Sprintf("%s:%s", node.ID, last.BranchID))
+			}
 		case node.Type == ir.TypeAction && node.Action != nil:
-			next = traceAction(&res, node)
+			next = traceAction(res, node)
+			path = append(path, string(node.ID))
+		case node.Type == ir.TypeAnd && node.And != nil:
+			branchIDs := make([]string, len(node.And.Branches))
+			for i, b := range node.And.Branches {
+				branchIDs[i] = b.ID
+			}
+			res.Steps = append(res.Steps, TraceStep{
+				NodeID:      node.ID,
+				NodeType:    ir.TypeAnd,
+				Title:       node.Title,
+				BranchIDs:   branchIDs,
+				BranchLabel: "All branches",
+				SureWord:    "And",
+				Reason:      fmt.Sprintf("Runs %d branches in order.", len(node.And.Branches)),
+			})
+			for _, b := range node.And.Branches {
+				if b.NextID == "" {
+					continue
+				}
+				lanePath := make([]string, len(path), len(path)+1)
+				copy(lanePath, path)
+				lanePath = append(lanePath, fmt.Sprintf("%s:%s", node.ID, b.ID))
+				if err := traceFrom(ctx, w, res, visited, b.NextID, lanePath, email, deps); err != nil {
+					return err
+				}
+			}
+			return nil
+		case node.Type == ir.TypeIntegration && node.Integration != nil:
+			traceIntegration(res, node, path)
+			return nil
 		default:
 			err = fmt.Errorf("%w: %q", ErrUnknownNodeShape, cur)
 		}
 		if err != nil {
-			res.Summary = summarize(res.Effects)
-			return res, err
+			return err
 		}
 		cur = next
 	}
-	res.Summary = summarize(res.Effects)
-	return res, nil
+	return nil
+}
+
+func traceIntegration(res *Result, node *ir.Node, path []string) {
+	in := node.Integration
+	matchedPath := strings.Join(append(append([]string(nil), path...), string(node.ID)), " > ")
+	res.Steps = append(res.Steps, TraceStep{
+		NodeID:      node.ID,
+		NodeType:    ir.TypeIntegration,
+		Title:       node.Title,
+		BranchID:    BranchStop,
+		BranchLabel: "Queued",
+		SureWord:    "Integration",
+		Reason:      fmt.Sprintf("Planned integration %q (%s).", node.Title, in.ConnectionID),
+	})
+	res.Effects.Integrations = append(res.Effects.Integrations, PlannedIntegration{
+		NodeID:          node.ID,
+		Title:           node.Title,
+		ConnectionID:    in.ConnectionID,
+		TitleTemplate:   in.TitleTemplate,
+		MessageTemplate: in.MessageTemplate,
+		IncludeBody:     in.IncludeBody,
+		Params:          maps.Clone(in.Params),
+		MatchedPath:     matchedPath,
+	})
 }
 
 func traceRule(ctx context.Context, res *Result, node *ir.Node, email Email, deps Deps) (ir.NodeID, error) {
@@ -249,6 +332,8 @@ func followThread(res *Result, node *ir.Node, route ThreadRoute) {
 	placement, folder := placementForFolder(route.DestinationFolder)
 	res.Effects.Placement = placement
 	res.Effects.Folder = folder
+	res.Effects.TrackThread = false
+	res.Effects.TrackNodeID = ""
 	res.Effects.FollowedThread = &route
 	res.Steps = append(res.Steps, TraceStep{
 		NodeID:      node.ID,
@@ -433,6 +518,8 @@ func traceAction(res *Result, node *ir.Node) ir.NodeID {
 	if terminal {
 		e.Placement = a.Placement
 		e.Folder = a.Bin()
+		e.TrackThread = false
+		e.TrackNodeID = ""
 		e.FollowedThread = nil
 		if a.TrackThread {
 			e.TrackThread, e.TrackNodeID = true, node.ID
@@ -481,6 +568,11 @@ func summarize(e Effects) string {
 	}
 	if e.MarkRead {
 		b.WriteString(" · Marked read")
+	}
+	if n := len(e.Integrations); n == 1 {
+		b.WriteString(" · 1 integration")
+	} else if n > 1 {
+		fmt.Fprintf(&b, " · %d integrations", n)
 	}
 	return b.String()
 }

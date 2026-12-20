@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -308,6 +309,56 @@ func scanVersion(row interface{ Scan(...any) error }) (WorkflowVersion, error) {
 const clearOrphanRoutes = `DELETE FROM conversation_routes WHERE user_id = ? AND origin_node_id NOT IN (
 	SELECT key FROM json_each((SELECT ir_json FROM workflow_versions WHERE id = ? AND user_id = ?), '$.nodes'))`
 
+// extractIntegrationConnIDs collects unique connection IDs referenced by
+// integration nodes in irJSON.
+func extractIntegrationConnIDs(irJSON []byte) ([]string, error) {
+	var doc struct {
+		Nodes map[string]struct {
+			Type         string `json:"type"`
+			ConnectionID string `json:"connection_id"`
+		} `json:"nodes"`
+	}
+	if err := json.Unmarshal(irJSON, &doc); err != nil {
+		return nil, fmt.Errorf("decode workflow ir: %w", err)
+	}
+	seen := map[string]struct{}{}
+	var out []string
+	for _, n := range doc.Nodes {
+		if n.Type != "integration" {
+			continue
+		}
+		if n.ConnectionID == "" {
+			return nil, ErrInvalidConnectionRef
+		}
+		if _, ok := seen[n.ConnectionID]; !ok {
+			seen[n.ConnectionID] = struct{}{}
+			out = append(out, n.ConnectionID)
+		}
+	}
+	return out, nil
+}
+
+// verifyWorkflowConnections ensures every integration node in irJSON references
+// a non-deleted connection owned by userID.
+func verifyWorkflowConnections(ctx context.Context, tx *sql.Tx, userID string, irJSON []byte) error {
+	connIDs, err := extractIntegrationConnIDs(irJSON)
+	if err != nil {
+		return err
+	}
+	for _, connID := range connIDs {
+		var status string
+		err := tx.QueryRowContext(ctx, `SELECT status FROM integration_connections WHERE user_id = ? AND id = ?`,
+			userID, connID).Scan(&status)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && status == string(ConnDeleted)) {
+			return ErrInvalidConnectionRef
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // PublishDraft snapshots the draft at expectedRevision as the next active
 // version and clears conversation routes whose origin node it dropped. The
 // caller must have run ir.Validate on exactly this revision's IR.
@@ -328,6 +379,9 @@ func (r *UserRepo) PublishDraft(ctx context.Context, expectedRevision int64) (Wo
 		}
 		if curRev != expectedRevision {
 			return ErrRevisionConflict
+		}
+		if err := verifyWorkflowConnections(ctx, tx, r.userID, []byte(ir)); err != nil {
+			return err
 		}
 		var irVersion int
 		if err := tx.QueryRowContext(ctx, `SELECT json_extract(?, '$.ir_version')`, ir).Scan(&irVersion); err != nil {
@@ -358,12 +412,16 @@ func (r *UserRepo) ActivateVersion(ctx context.Context, versionID int64) error {
 		return err
 	}
 	err := r.d.withTx(ctx, func(tx *sql.Tx) error {
-		var exists int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workflow_versions WHERE id = ? AND user_id = ?`, versionID, r.userID).Scan(&exists); err != nil {
+		var irJSON string
+		err := tx.QueryRowContext(ctx, `SELECT ir_json FROM workflow_versions WHERE id = ? AND user_id = ?`, versionID, r.userID).Scan(&irJSON)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
 			return err
 		}
-		if exists == 0 {
-			return ErrNotFound
+		if err := verifyWorkflowConnections(ctx, tx, r.userID, []byte(irJSON)); err != nil {
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE workflow_versions SET is_active = 0 WHERE user_id = ? AND is_active = 1`, r.userID); err != nil {
 			return err
@@ -371,7 +429,7 @@ func (r *UserRepo) ActivateVersion(ctx context.Context, versionID int64) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE workflow_versions SET is_active = 1 WHERE id = ? AND user_id = ?`, versionID, r.userID); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, clearOrphanRoutes, r.userID, versionID, r.userID)
+		_, err = tx.ExecContext(ctx, clearOrphanRoutes, r.userID, versionID, r.userID)
 		return err
 	})
 	return wrap("activate version", err)

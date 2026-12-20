@@ -70,6 +70,14 @@
   border-left-color: var(--act);
 }
 
+.peg--and {
+  border-left-color: var(--and);
+}
+
+.peg--int {
+  border-left-color: var(--int);
+}
+
 .peg-heading {
   font-size: 0.9375rem;
 }
@@ -116,6 +124,14 @@
 
 .peg--ai .peg-kind {
   color: var(--ai);
+}
+
+.peg--and .peg-kind {
+  color: var(--and);
+}
+
+.peg--int .peg-kind {
+  color: var(--int);
 }
 
 .peg--action .peg-kind {
@@ -295,6 +311,12 @@
 .lane-label--other {
   color: var(--muted);
   border-style: dashed;
+}
+
+.lane-label--and {
+  background: var(--and-tint);
+  color: var(--and);
+  border-color: #99d5cf;
 }
 
 .subtree,
@@ -540,6 +562,14 @@
 
 .add-kind--action {
   border-left-color: var(--act);
+}
+
+.add-kind--and {
+  border-left-color: var(--and);
+}
+
+.add-kind--int {
+  border-left-color: var(--int);
 }
 
 .add-kind-name {

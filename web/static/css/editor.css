@@ -25,6 +25,14 @@
   background: var(--act-tint);
 }
 
+.peg--and .peg-editor {
+  background: var(--and-tint);
+}
+
+.peg--int .peg-editor {
+  background: var(--int-tint);
+}
+
 .editor-form {
   display: grid;
   gap: 0.65rem;

@@ -6,7 +6,9 @@
 
   document.documentElement.classList.add("has-js");
 
-  var reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  function prefersReducedMotion() {
+    return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }
   var animTimer = null;
   var activePathBin = "";
   var lastDialogOpener = null;
@@ -65,10 +67,12 @@
       return;
     }
     var limit = Math.min(count, steps.length);
+    var seenPeg = {};
     for (var i = 0; i < limit; i++) {
       var stepEl = steps[i];
       var nodeId = stepEl.dataset.stepNode || "";
-      var laneId = stepEl.dataset.stepLane || "";
+      var lanesRaw = stepEl.dataset.stepLanes || "";
+      var laneIds = lanesRaw ? lanesRaw.split("\x1f").filter(Boolean) : [];
       var isCurrent = i === limit - 1;
       if (isCurrent) {
         stepEl.classList.add("is-current");
@@ -79,22 +83,27 @@
         if (isCurrent && !finalize) {
           peg.classList.add("is-active");
         }
-        var tok = document.createElement("span");
-        tok.className = "peg-token";
-        tok.textContent = String(i + 1);
-        peg.appendChild(tok);
-      }
-      var lane = findLane(nodeId, laneId);
-      if (lane) {
-        lane.classList.add("is-lit");
-        if (isCurrent) {
-          lane.classList.add("is-active-lane");
+        if (!seenPeg[nodeId]) {
+          seenPeg[nodeId] = true;
+          var tok = document.createElement("span");
+          tok.className = "peg-token";
+          tok.textContent = String(i + 1);
+          peg.appendChild(tok);
         }
-        var lanesWrap = lane.parentElement;
-        if (lanesWrap && lanesWrap.classList.contains("lanes")) {
-          lanesWrap.classList.add("has-lit");
+      }
+      for (var li = 0; li < laneIds.length; li++) {
+        var lane = findLane(nodeId, laneIds[li]);
+        if (lane) {
+          lane.classList.add("is-lit");
           if (isCurrent) {
-            lanesWrap.classList.add("has-active");
+            lane.classList.add("is-active-lane");
+          }
+          var lanesWrap = lane.parentElement;
+          if (lanesWrap && lanesWrap.classList.contains("lanes")) {
+            lanesWrap.classList.add("has-lit");
+            if (isCurrent) {
+              lanesWrap.classList.add("has-active");
+            }
           }
         }
       }
@@ -127,7 +136,7 @@
     if (steps.length === 0) {
       return;
     }
-    if (reduceMotion) {
+    if (prefersReducedMotion()) {
       applyTraceUpTo(steps.length, true);
       return;
     }
@@ -458,7 +467,8 @@
       if (ev.key !== "Escape") {
         return;
       }
-      var openSlot = document.querySelector("details.add-slot[open]");
+      var activeSlot = document.activeElement && document.activeElement.closest ? document.activeElement.closest("details.add-slot[open]") : null;
+      var openSlot = activeSlot || document.querySelector("details.add-slot[open]");
       if (openSlot) {
         openSlot.open = false;
         var sum = openSlot.querySelector("summary");
@@ -745,6 +755,8 @@
     tree.style.transform = "";
     stage.style.width = "";
     stage.style.height = "";
+    stage.style.maxWidth = "";
+    board.style.overflowX = "";
 
     if (!desktop) {
       board.classList.remove("is-fit-mode");
@@ -764,9 +776,14 @@
 
     if (boardFitEnabled && naturalW > avail + 1) {
       scale = Math.max(0.45, avail / naturalW);
+      var scaledW = Math.ceil(naturalW * scale);
       tree.style.transform = "scale(" + scale.toFixed(4) + ")";
-      stage.style.width = Math.ceil(naturalW * scale) + "px";
+      stage.style.width = scaledW + "px";
       stage.style.height = Math.ceil(naturalH * scale) + "px";
+      if (scaledW > avail + 1) {
+        stage.style.maxWidth = "none";
+        board.style.overflowX = "auto";
+      }
     }
 
     if (toggleBtn) {

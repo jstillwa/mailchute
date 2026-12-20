@@ -44,6 +44,7 @@
   <form id="restore-form" method="post" action="/activity/restore" class="form-actions">
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
     <button class="button-danger button-sm" type="submit" title="Move the checked emails back to where they came from and pause sorting so you can fix the rule."{{if not .HasRestorableLive}} disabled{{end}}>Undo selected moves &amp; pause sorting</button>
+    <span class="hint">Mailbox moves undo; sent external integration actions do not reverse.</span>
     {{if not .HasRestorableLive}}
     <span class="hint">Only live moves can be undone — practice rows never changed your Outlook mailbox.</span>
     {{end}}
@@ -83,6 +84,13 @@
             <span class="badge badge--dry">Practice</span>
             {{else}}
             <span class="badge badge--live">Live</span>
+            {{end}}
+            {{range .Deliveries}}
+            <div class="delivery-status">
+              <span class="badge {{.BadgeClass}}">{{.StatusText}}</span>
+              {{if .ExternalURL}}<a href="{{.ExternalURL}}" target="_blank" rel="noopener noreferrer">{{.ExternalLabel}}</a>{{end}}
+              {{if .ErrorText}}<span class="field-hint">{{.ErrorText}}</span>{{end}}
+            </div>
             {{end}}
           </td>
           <td>

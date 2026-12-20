@@ -6,8 +6,10 @@ import (
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +19,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,9 +29,11 @@ import (
 	"github.com/jstillwa/mailchute/internal/db"
 	"github.com/jstillwa/mailchute/internal/decider"
 	"github.com/jstillwa/mailchute/internal/graph"
+	"github.com/jstillwa/mailchute/internal/integration"
 	"github.com/jstillwa/mailchute/internal/ir"
 	"github.com/jstillwa/mailchute/internal/mailrun"
 	webassets "github.com/jstillwa/mailchute/web"
+	"golang.org/x/net/html"
 )
 
 type stubCoach struct{}
@@ -171,11 +176,17 @@ func (g *stubGraph) GetBodyPlainText(context.Context, string, string) (string, e
 func (g *stubGraph) FindByInternetMessageID(context.Context, string, string) ([]graph.MessageSummary, error) {
 	return nil, nil
 }
-func (g *stubGraph) MoveMessage(_ context.Context, _, id, dest string) (string, error) {
+func (g *stubGraph) MoveMessage(_ context.Context, _, id, dest string) (graph.MoveResult, error) {
 	m := g.messages[id]
 	m.ParentFolderID = dest
 	g.messages[id] = m
-	return id, nil
+	return graph.MoveResult{
+		ID:      id,
+		WebLink: "https://outlook.office.com/mail/id/" + id,
+	}, nil
+}
+func (g *stubGraph) GetWebLink(_ context.Context, _, id string) (string, error) {
+	return "https://outlook.office.com/mail/id/" + id, nil
 }
 func (g *stubGraph) PatchMessage(_ context.Context, _, id string, p graph.MessagePatch) error {
 	m := g.messages[id]
@@ -203,7 +214,88 @@ func (g *stubGraph) ListGALGroupsWithMembers(context.Context) ([]graph.GALDirect
 	return nil, nil, nil
 }
 
-func newTestServer(t *testing.T, devMode bool) (*Server, *db.DB, *auth.SessionManager, *stubGraph) {
+type stubIntegrationTransport struct {
+	mu       sync.Mutex
+	requests []*http.Request
+	handler  func(*http.Request) (*http.Response, error)
+}
+
+func (rt *stubIntegrationTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt.mu.Lock()
+	rt.requests = append(rt.requests, req.Clone(req.Context()))
+	fn := rt.handler
+	rt.mu.Unlock()
+
+	if fn != nil {
+		return fn(req)
+	}
+	return defaultStubIntegrationResponse(req), nil
+}
+
+func (rt *stubIntegrationTransport) setHandler(fn func(*http.Request) (*http.Response, error)) {
+	rt.mu.Lock()
+	rt.handler = fn
+	rt.mu.Unlock()
+}
+
+func (rt *stubIntegrationTransport) callCount() int {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return len(rt.requests)
+}
+
+func (rt *stubIntegrationTransport) reset() {
+	rt.mu.Lock()
+	rt.requests = nil
+	rt.mu.Unlock()
+}
+
+func (rt *stubIntegrationTransport) lastRequest() *http.Request {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if len(rt.requests) == 0 {
+		return nil
+	}
+	return rt.requests[len(rt.requests)-1]
+}
+
+func jsonHTTPResponse(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func defaultStubIntegrationResponse(req *http.Request) *http.Response {
+	host := strings.ToLower(req.URL.Hostname())
+	switch {
+	case strings.HasSuffix(host, ".atlassian.net") && req.URL.Path == "/_edge/tenant_info":
+		if strings.HasPrefix(host, "classic-") {
+			return jsonHTTPResponse(http.StatusOK, `{"cloudId":"22222222-2222-3333-4444-555555555555"}`)
+		}
+		return jsonHTTPResponse(http.StatusOK, `{"cloudId":"11111111-2222-3333-4444-555555555555"}`)
+	case host == "api.atlassian.com" && strings.Contains(req.URL.Path, "/ex/jira/22222222-2222-3333-4444-555555555555/"):
+		return jsonHTTPResponse(http.StatusUnauthorized, `{"message":"unauthorized"}`)
+	case host == "api.atlassian.com" && strings.Contains(req.URL.Path, "/rest/api/3/project/search"):
+		return jsonHTTPResponse(http.StatusOK, `{"values":[]}`)
+	case strings.HasSuffix(host, ".atlassian.net") && strings.Contains(req.URL.Path, "/rest/api/3/project/search"):
+		return jsonHTTPResponse(http.StatusOK, `{"values":[]}`)
+	case host == "hooks.slack.com":
+		return jsonHTTPResponse(http.StatusOK, `{"ok":true}`)
+	case strings.Contains(host, "powerplatform") || strings.Contains(host, "appsplatform"):
+		return jsonHTTPResponse(http.StatusAccepted, `{}`)
+	default:
+		return jsonHTTPResponse(http.StatusOK, `{"ok":true}`)
+	}
+}
+
+func newTestServerWithIntegration(
+	t *testing.T,
+	devMode bool,
+	allowBody bool,
+	rt *stubIntegrationTransport,
+) (*Server, *db.DB, *auth.SessionManager, *stubGraph, *integration.Keystore, *integration.Registry, *stubIntegrationTransport) {
 	t.Helper()
 	database, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "web.db"))
 	if err != nil {
@@ -247,22 +339,70 @@ func newTestServer(t *testing.T, devMode bool) (*Server, *db.DB, *auth.SessionMa
 		t.Fatal(err)
 	}
 
+	ks, err := integration.NewKeystore([]byte("fedcba9876543210fedcba9876543210"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt == nil {
+		rt = &stubIntegrationTransport{}
+	}
+	intClient := integration.NewSafeHTTPClient(integration.SafeClientConfig{
+		Transport: rt,
+		Timeout:   5 * time.Second,
+	})
+	intReg := integration.NewDefaultRegistry(integration.DefaultRegistryConfig{
+		WebhookAllowedHosts: []string{"hooks.example.com", "alt.example.com", "*.webhooks.example"},
+	})
+
 	srv, err := NewServer(Config{
-		DB:             database,
-		Sessions:       sessions,
-		Coach:          stubCoach{},
-		Decider:        stubDecider{},
-		StormLimiter:   decider.NewStormLimiter(500, nil),
-		Executor:       exec,
-		WebhookHandler: wh,
-		OktaOrigin:     "https://idp.example.com",
-		HooksHost:      "mailchute-hooks.example.com",
-		DevMode:        devMode,
+		DB:                   database,
+		Sessions:             sessions,
+		Coach:                stubCoach{},
+		Decider:              stubDecider{},
+		StormLimiter:         decider.NewStormLimiter(500, nil),
+		Executor:             exec,
+		WebhookHandler:       wh,
+		Keystore:             ks,
+		IntegrationClient:    intClient,
+		IntegrationRegistry:  intReg,
+		IntegrationAllowBody: allowBody,
+		OktaOrigin:           "https://idp.example.com",
+		HooksHost:            "mailchute-hooks.example.com",
+		DevMode:              devMode,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	return srv, database, sessions, sg, ks, intReg, rt
+}
+
+func newTestServer(t *testing.T, devMode bool) (*Server, *db.DB, *auth.SessionManager, *stubGraph) {
+	t.Helper()
+	srv, database, sessions, sg, _, _, _ := newTestServerWithIntegration(t, devMode, false, nil)
 	return srv, database, sessions, sg
+}
+
+func seedNamedUser(t *testing.T, database *db.DB, sessions *auth.SessionManager, tag string, isAdmin bool) (db.User, *http.Cookie, string) {
+	t.Helper()
+	u, err := database.CreateUser(context.Background(), db.NewUser{
+		OktaIssuer:    "https://idp.example.com",
+		OktaSub:       "sub-" + t.Name() + "-" + tag,
+		ADImmutableID: "ad-" + t.Name() + "-" + tag,
+		EntraOID:      "oid-" + t.Name() + "-" + tag,
+		Email:         tag + "@example.com",
+		DisplayName:   "User " + tag,
+		IsAdmin:       isAdmin,
+		InRBACGroup:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	sess, err := sessions.CreateSession(context.Background(), rec, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u, rec.Result().Cookies()[0], sessions.CSRFToken(sess)
 }
 
 func seedLoggedInUser(t *testing.T, database *db.DB, sessions *auth.SessionManager, isAdmin bool) (db.User, *http.Cookie, string) {
@@ -471,13 +611,33 @@ func TestSecurityHeadersAndHostSplit(t *testing.T) {
 	}
 
 	// 2. Hooks host serves ONLY POST /webhooks/graph, POST /webhooks/graph/lifecycle, and bare GET /readyz
-	for _, uiPath := range []string{"/", "/login", "/admin", "/activity", "/static/css/base.css", "/health"} {
-		hReq := httptest.NewRequest(http.MethodGet, uiPath, nil)
-		hReq.Host = "mailchute-hooks.example.com:443"
-		hRec := httptest.NewRecorder()
-		srv.ServeHTTP(hRec, hReq)
-		if hRec.Code != http.StatusNotFound {
-			t.Fatalf("Hooks host %s expected 404, got %d", uiPath, hRec.Code)
+	hooksBlocked := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/"},
+		{http.MethodGet, "/login"},
+		{http.MethodGet, "/admin"},
+		{http.MethodGet, "/activity"},
+		{http.MethodGet, "/static/css/base.css"},
+		{http.MethodGet, "/health"},
+		{http.MethodGet, "/integrations"},
+		{http.MethodPost, "/integrations"},
+		{http.MethodPost, "/integrations/conn_x/update"},
+		{http.MethodPost, "/integrations/conn_x/test"},
+		{http.MethodPost, "/integrations/conn_x/toggle"},
+		{http.MethodPost, "/integrations/conn_x/delete"},
+		{http.MethodPost, "/draft/nodes/n1/branches"},
+	}
+	for _, tc := range hooksBlocked {
+		for _, host := range []string{"mailchute-hooks.example.com", "mailchute-hooks.example.com:443"} {
+			hReq := httptest.NewRequest(tc.method, tc.path, nil)
+			hReq.Host = host
+			hRec := httptest.NewRecorder()
+			srv.ServeHTTP(hRec, hReq)
+			if hRec.Code != http.StatusNotFound {
+				t.Fatalf("Hooks host %s %s (Host=%s) expected 404, got %d", tc.method, tc.path, host, hRec.Code)
+			}
 		}
 	}
 
@@ -1632,5 +1792,2378 @@ func TestCoachApplySameRevisionDigestConflictAndStructuralAction422PreservesFlag
 		if !strings.Contains(badActionHTML, want) {
 			t.Fatalf("structural 422 HTML missing preserved action field %s", want)
 		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Integration & Editor UI Test Helpers (HTML-First Form Inspection & Integration Seeding)
+// -----------------------------------------------------------------------------
+
+type parsedInput struct {
+	Tag          string
+	Name         string
+	Type         string
+	Value        string
+	Autocomplete string
+	Checked      bool
+	Options      []string
+}
+
+type parsedForm struct {
+	Action  string
+	Method  string
+	Inputs  []parsedInput
+	Buttons []parsedInput
+}
+
+func parseHTMLDoc(t *testing.T, raw string) *html.Node {
+	t.Helper()
+	doc, err := html.Parse(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("parse HTML: %v", err)
+	}
+	return doc
+}
+
+func htmlAttr(n *html.Node, key string) (string, bool) {
+	for _, a := range n.Attr {
+		if strings.EqualFold(a.Key, key) {
+			return a.Val, true
+		}
+	}
+	return "", false
+}
+
+func walkHTML(n *html.Node, fn func(*html.Node)) {
+	if n == nil {
+		return
+	}
+	fn(n)
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		walkHTML(c, fn)
+	}
+}
+
+func parseForms(t *testing.T, raw string) []parsedForm {
+	t.Helper()
+	doc := parseHTMLDoc(t, raw)
+	var forms []parsedForm
+	walkHTML(doc, func(n *html.Node) {
+		if n.Type != html.ElementNode || n.Data != "form" {
+			return
+		}
+		action, _ := htmlAttr(n, "action")
+		method, _ := htmlAttr(n, "method")
+		f := parsedForm{Action: action, Method: strings.ToUpper(method)}
+		walkHTML(n, func(el *html.Node) {
+			if el.Type != html.ElementNode {
+				return
+			}
+			switch el.Data {
+			case "input":
+				name, _ := htmlAttr(el, "name")
+				typ, _ := htmlAttr(el, "type")
+				val, _ := htmlAttr(el, "value")
+				ac, _ := htmlAttr(el, "autocomplete")
+				_, checked := htmlAttr(el, "checked")
+				f.Inputs = append(f.Inputs, parsedInput{
+					Tag:          "input",
+					Name:         name,
+					Type:         strings.ToLower(typ),
+					Value:        val,
+					Autocomplete: strings.ToLower(ac),
+					Checked:      checked,
+				})
+			case "textarea":
+				name, _ := htmlAttr(el, "name")
+				var text string
+				if el.FirstChild != nil && el.FirstChild.Type == html.TextNode {
+					text = el.FirstChild.Data
+				}
+				f.Inputs = append(f.Inputs, parsedInput{
+					Tag:   "textarea",
+					Name:  name,
+					Value: text,
+				})
+			case "select":
+				name, _ := htmlAttr(el, "name")
+				in := parsedInput{Tag: "select", Name: name}
+				walkHTML(el, func(opt *html.Node) {
+					if opt.Type == html.ElementNode && opt.Data == "option" {
+						v, _ := htmlAttr(opt, "value")
+						in.Options = append(in.Options, v)
+						if _, sel := htmlAttr(opt, "selected"); sel {
+							in.Value = v
+						}
+					}
+				})
+				f.Inputs = append(f.Inputs, in)
+			case "button":
+				name, _ := htmlAttr(el, "name")
+				typ, _ := htmlAttr(el, "type")
+				val, _ := htmlAttr(el, "value")
+				f.Buttons = append(f.Buttons, parsedInput{
+					Tag:   "button",
+					Name:  name,
+					Type:  strings.ToLower(typ),
+					Value: val,
+				})
+			}
+		})
+		forms = append(forms, f)
+	})
+	return forms
+}
+
+func (f parsedForm) defaultValues() url.Values {
+	vals := url.Values{}
+	for _, in := range f.Inputs {
+		if in.Name == "" {
+			continue
+		}
+		if in.Tag == "input" && (in.Type == "checkbox" || in.Type == "radio") {
+			if in.Checked {
+				v := in.Value
+				if v == "" {
+					v = "on"
+				}
+				vals.Add(in.Name, v)
+			}
+			continue
+		}
+		vals.Set(in.Name, in.Value)
+	}
+	return vals
+}
+
+func (f parsedForm) hasInput(name string) bool {
+	for _, in := range f.Inputs {
+		if in.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (f parsedForm) setField(vals url.Values, candidates []string, value string) {
+	for _, cand := range candidates {
+		if f.hasInput(cand) {
+			vals.Set(cand, value)
+			return
+		}
+	}
+	if len(candidates) > 0 {
+		vals.Set(candidates[0], value)
+	}
+}
+
+func findProviderCreateForm(t *testing.T, htmlStr, provider string) parsedForm {
+	t.Helper()
+	forms := parseForms(t, htmlStr)
+	var fallback *parsedForm
+	for i := range forms {
+		f := forms[i]
+		if f.Action != "/integrations" {
+			continue
+		}
+		for _, in := range f.Inputs {
+			if in.Name == "provider" {
+				if in.Tag == "input" && in.Value == provider {
+					return f
+				}
+				if in.Tag == "select" {
+					for _, opt := range in.Options {
+						if opt == provider {
+							return f
+						}
+					}
+					fallback = &forms[i]
+				}
+			}
+		}
+		if fallback == nil {
+			fallback = &forms[i]
+		}
+	}
+	if fallback != nil {
+		return *fallback
+	}
+	t.Fatalf("no <form action=\"/integrations\"> found for provider %q", provider)
+	return parsedForm{}
+}
+
+func findFormByAction(t *testing.T, htmlStr, action string) (parsedForm, bool) {
+	t.Helper()
+	for _, f := range parseForms(t, htmlStr) {
+		if f.Action == action {
+			return f, true
+		}
+	}
+	return parsedForm{}, false
+}
+
+func seedConnectionDirect(
+	t *testing.T,
+	database *db.DB,
+	ks *integration.Keystore,
+	reg *integration.Registry,
+	userID, providerID, name string,
+	in integration.ConnectionInput,
+) db.IntegrationConnection {
+	t.Helper()
+	prov, ok := reg.Get(providerID)
+	if !ok {
+		t.Fatalf("unknown provider %q", providerID)
+	}
+	vc, err := prov.ValidateConnection(in)
+	if err != nil {
+		t.Fatalf("ValidateConnection(%s): %v", providerID, err)
+	}
+	connID := "conn_" + randHex(8)
+	ct, err := ks.Encrypt(vc.SecretsJSON, integration.ConnAAD(userID, connID, providerID, vc.Origin))
+	if err != nil {
+		t.Fatalf("Encrypt connection secrets: %v", err)
+	}
+	conn, err := database.ForUser(userID).CreateConnection(context.Background(), db.CreateConnectionInput{
+		ID:                connID,
+		Provider:          providerID,
+		Name:              name,
+		ConfigJSON:        vc.ConfigJSON,
+		SecretsCiphertext: ct,
+	})
+	if err != nil {
+		t.Fatalf("CreateConnection(%s): %v", providerID, err)
+	}
+	return conn
+}
+
+func doUIRequest(srv *Server, method, path string, cookie *http.Cookie, body string, headers map[string]string) *httptest.ResponseRecorder {
+	var rdr io.Reader
+	if body != "" {
+		rdr = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, path, rdr)
+	req.Host = "mailchute.example.com"
+	if body != "" && (headers == nil || headers["Content-Type"] == "") {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	return rec
+}
+
+func doUIFormPost(srv *Server, path string, cookie *http.Cookie, csrfTok string, vals url.Values, htmx bool) *httptest.ResponseRecorder {
+	if vals == nil {
+		vals = url.Values{}
+	}
+	if csrfTok != "" && vals.Get("csrf_token") == "" {
+		vals.Set("csrf_token", csrfTok)
+	}
+	hdrs := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
+	if htmx {
+		hdrs["HX-Request"] = "true"
+	}
+	return doUIRequest(srv, http.MethodPost, path, cookie, vals.Encode(), hdrs)
+}
+
+func followIfRedirect(srv *Server, rec *httptest.ResponseRecorder, cookie *http.Cookie) *httptest.ResponseRecorder {
+	if rec.Code == http.StatusSeeOther || rec.Code == http.StatusFound {
+		loc := rec.Header().Get("Location")
+		if loc != "" {
+			return doUIRequest(srv, http.MethodGet, loc, cookie, "", nil)
+		}
+	}
+	return rec
+}
+
+// -----------------------------------------------------------------------------
+// Integration & Editor UI Tests
+// -----------------------------------------------------------------------------
+
+func TestGlobalNonSafeMethodAuthCSRFAndBodyCap(t *testing.T) {
+	srv, database, sessions, _ := newTestServer(t, false)
+	_, cookie, csrfTok := seedNamedUser(t, database, sessions, "nonsafe", false)
+
+	nonSafeMethods := []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete}
+	for _, method := range nonSafeMethods {
+		// 1. Unauthenticated -> 401 Unauthorized (never falls through to 404/405).
+		unauth := doUIRequest(srv, method, "/integrations", nil, "name=x", nil)
+		if unauth.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated %s /integrations expected 401, got %d", method, unauth.Code)
+		}
+
+		// 2. Authenticated without CSRF -> 403 Forbidden.
+		noCSRF := doUIRequest(srv, method, "/integrations", cookie, "name=x", nil)
+		if noCSRF.Code != http.StatusForbidden {
+			t.Fatalf("authenticated %s /integrations missing CSRF expected 403, got %d", method, noCSRF.Code)
+		}
+
+		// 3. Authenticated with bad CSRF -> 403 Forbidden.
+		badCSRF := doUIRequest(srv, method, "/integrations", cookie, "csrf_token=wrong&name=x", map[string]string{
+			"X-CSRF-Token": "wrong-token",
+		})
+		if badCSRF.Code != http.StatusForbidden {
+			t.Fatalf("authenticated %s /integrations bad CSRF expected 403, got %d", method, badCSRF.Code)
+		}
+
+		// 4. Authenticated with cross-site Origin -> 403 Forbidden.
+		badOrigin := doUIRequest(srv, method, "/integrations", cookie, "", map[string]string{
+			"X-CSRF-Token": csrfTok,
+			"Origin":       "https://evil.example",
+		})
+		if badOrigin.Code != http.StatusForbidden {
+			t.Fatalf("authenticated %s /integrations cross-site Origin expected 403, got %d", method, badOrigin.Code)
+		}
+
+		// 5. Body cap (maxUIBodyBytes) enforced on every non-safe method.
+		var readErr error
+		wrapped := srv.withSecurityAndRecovery(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, readErr = io.ReadAll(r.Body)
+			if readErr != nil {
+				http.Error(w, "too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		oversized := strings.Repeat("a", maxUIBodyBytes+1024)
+		req := httptest.NewRequest(method, "/integrations", strings.NewReader(oversized))
+		req.Host = "mailchute.example.com"
+		req.Header.Set("Content-Type", "text/plain")
+		req.Header.Set("X-CSRF-Token", csrfTok)
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		wrapped.ServeHTTP(rec, req)
+		var maxErr *http.MaxBytesError
+		if !errors.As(readErr, &maxErr) {
+			t.Fatalf("%s body > maxUIBodyBytes expected *http.MaxBytesError, got status=%d err=%v", method, rec.Code, readErr)
+		}
+	}
+
+	// Safe methods remain allowed without CSRF.
+	for _, safeMethod := range []string{http.MethodGet, http.MethodHead} {
+		rec := doUIRequest(srv, safeMethod, "/health", nil, "", nil)
+		if rec.Code == http.StatusUnauthorized || rec.Code == http.StatusForbidden {
+			t.Fatalf("safe method %s /health must not be blocked by non-safe guard, got %d", safeMethod, rec.Code)
+		}
+	}
+}
+
+func TestIntegrationsPageNavigationGuidesAndPasswordInputs(t *testing.T) {
+	srv, database, sessions, _ := newTestServer(t, false)
+	_, cookie, _ := seedNamedUser(t, database, sessions, "intnav", false)
+
+	// Unauthenticated GET /integrations redirects to /login (303).
+	unauth := doUIRequest(srv, http.MethodGet, "/integrations", nil, "", nil)
+	if unauth.Code != http.StatusSeeOther || unauth.Header().Get("Location") != "/login" {
+		t.Fatalf("unauthenticated GET /integrations expected 303 -> /login, got %d loc=%q", unauth.Code, unauth.Header().Get("Location"))
+	}
+
+	// Authenticated GET / displays Integrations link in topbar nav.
+	boardRec := doUIRequest(srv, http.MethodGet, "/", cookie, "", nil)
+	if boardRec.Code != http.StatusOK {
+		t.Fatalf("GET / failed: %d", boardRec.Code)
+	}
+	foundBoardNav := false
+	walkHTML(parseHTMLDoc(t, boardRec.Body.String()), func(n *html.Node) {
+		if n.Type == html.ElementNode && n.Data == "a" {
+			if href, ok := htmlAttr(n, "href"); ok && href == "/integrations" {
+				foundBoardNav = true
+			}
+		}
+	})
+	if !foundBoardNav {
+		t.Fatal("expected Integrations nav link (href=\"/integrations\") in topbar on /")
+	}
+
+	// Authenticated GET /integrations returns 200 with strict CSP, no-store, single <h1>, active nav, guides, and password inputs.
+	intRec := doUIRequest(srv, http.MethodGet, "/integrations", cookie, "", nil)
+	if intRec.Code != http.StatusOK {
+		t.Fatalf("GET /integrations expected 200, got %d", intRec.Code)
+	}
+	if !strings.Contains(intRec.Header().Get("Content-Security-Policy"), "script-src 'self'") ||
+		intRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("missing strict CSP or no-store on /integrations: %+v", intRec.Header())
+	}
+	body := intRec.Body.String()
+	if strings.Count(body, "<h1") != 1 {
+		t.Fatalf("expected exactly 1 <h1> on /integrations, got %d", strings.Count(body, "<h1"))
+	}
+
+	// Active nav link has aria-current="page".
+	activeNav := false
+	passwordCount := 0
+	walkHTML(parseHTMLDoc(t, body), func(n *html.Node) {
+		if n.Type != html.ElementNode {
+			return
+		}
+		if n.Data == "a" {
+			href, _ := htmlAttr(n, "href")
+			cur, _ := htmlAttr(n, "aria-current")
+			if href == "/integrations" && cur == "page" {
+				activeNav = true
+			}
+		}
+		if n.Data == "input" {
+			typ, _ := htmlAttr(n, "type")
+			if strings.EqualFold(typ, "password") {
+				passwordCount++
+				ac, _ := htmlAttr(n, "autocomplete")
+				if ac != "new-password" {
+					name, _ := htmlAttr(n, "name")
+					t.Fatalf("password input %q must set autocomplete=\"new-password\", got %q", name, ac)
+				}
+			}
+		}
+	})
+	if !activeNav {
+		t.Fatal("expected Integrations nav link to carry aria-current=\"page\" on /integrations")
+	}
+	if passwordCount < 3 {
+		t.Fatalf("expected secret inputs (Slack/Teams URL, Webhook bearer token, Jira API token) to use type=\"password\", found only %d", passwordCount)
+	}
+
+	// Slack Workflow Builder variable copy guide.
+	lower := strings.ToLower(body)
+	if !strings.Contains(lower, "workflow builder") {
+		t.Fatal("expected Slack Workflow Builder guide on /integrations")
+	}
+	for _, slackVar := range []string{"from", "subject", "body_preview", "folder", "message"} {
+		if !strings.Contains(body, slackVar) {
+			t.Fatalf("expected Slack variable %q in Workflow Builder variable copy guide", slackVar)
+		}
+	}
+
+	// Jira Cloud classic-scope guidance.
+	for _, scope := range []string{"read:jira-work", "write:jira-work"} {
+		if !strings.Contains(body, scope) {
+			t.Fatalf("expected Jira Cloud scope guidance %q on /integrations", scope)
+		}
+	}
+}
+
+func TestIntegrationsCreateAllProvidersOneTimeSecretAndCanarySafety(t *testing.T) {
+	srv, database, sessions, _, _, _, rt := newTestServerWithIntegration(t, false, false, nil)
+	alice, cookie, csrfTok := seedNamedUser(t, database, sessions, "alice-create", false)
+	repo := database.ForUser(alice.ID)
+
+	pageRec := doUIRequest(srv, http.MethodGet, "/integrations", cookie, "", nil)
+	if pageRec.Code != http.StatusOK {
+		t.Fatalf("GET /integrations failed: %d", pageRec.Code)
+	}
+	pageHTML := pageRec.Body.String()
+
+	const (
+		canaryWebhookPath = "CANARYWEBHOOKPATH999"
+		canarySlackSecret = "CANARYSLACKSECRET999"
+		canaryTeamsSig    = "CANARYTEAMSSIG999"
+		canaryJiraScoped  = "ATATT3xCANARYJIRASCOPED999"
+		canaryJiraClassic = "ATATT3xCANARYJIRACLASSIC999"
+	)
+
+	// 1. Webhook (HMAC): probes TestConnection, shows one-time whsec_ banner, never leaks on reload or in Location.
+	rt.reset()
+	whForm := findProviderCreateForm(t, pageHTML, "webhook")
+	whVals := whForm.defaultValues()
+	whVals.Set("provider", "webhook")
+	whForm.setField(whVals, []string{"name"}, "Ops Webhook")
+	whForm.setField(whVals, []string{"url", "webhook_url", "endpoint_url"}, "https://hooks.example.com/in/"+canaryWebhookPath)
+	whForm.setField(whVals, []string{"auth_mode", "auth"}, "hmac")
+	whRec := doUIFormPost(srv, "/integrations", cookie, csrfTok, whVals, false)
+	if whRec.Code != http.StatusOK && whRec.Code != http.StatusCreated {
+		t.Fatalf("Webhook HMAC create expected 200/201 rendering one-time whsec_ banner (not redirect), got %d loc=%q body=%.240s",
+			whRec.Code, whRec.Header().Get("Location"), whRec.Body.String())
+	}
+	if strings.Contains(whRec.Header().Get("Location"), "whsec_") {
+		t.Fatal("whsec_ secret must NEVER appear in Location header")
+	}
+	if rt.callCount() == 0 {
+		t.Fatal("expected POST /integrations to probe Provider.TestConnection for Webhook")
+	}
+	if last := rt.lastRequest(); last == nil || last.Header.Get("webhook-signature") == "" {
+		t.Fatal("expected Webhook HMAC TestConnection probe to include webhook-signature header")
+	}
+	reWhsec := regexp.MustCompile(`whsec_[A-Za-z0-9+/=_-]+`)
+	whsecMatch := reWhsec.FindString(whRec.Body.String())
+	if whsecMatch == "" {
+		t.Fatalf("expected one-time whsec_ secret banner in Webhook create response, body=%.300s", whRec.Body.String())
+	}
+	if strings.Contains(whRec.Body.String(), canaryWebhookPath) {
+		t.Fatal("canary webhook URL path leaked into create response")
+	}
+
+	// Reload GET /integrations: masked host/mode visible, whsec_ and canary URL MUST NOT appear.
+	reloadRec := doUIRequest(srv, http.MethodGet, "/integrations", cookie, "", nil)
+	reloadHTML := reloadRec.Body.String()
+	if !strings.Contains(reloadHTML, "Ops Webhook") || !strings.Contains(reloadHTML, "hooks.example.com") {
+		t.Fatalf("expected connection name and masked host hint on reload, got %.300s", reloadHTML)
+	}
+	if strings.Contains(reloadHTML, whsecMatch) || strings.Contains(reloadHTML, "whsec_") {
+		t.Fatal("one-time whsec_ secret leaked on subsequent GET /integrations reload")
+	}
+	if strings.Contains(reloadHTML, canaryWebhookPath) {
+		t.Fatal("canary webhook secret URL path leaked on GET /integrations reload")
+	}
+
+	// 2. Slack Workflow Builder trigger connection.
+	rt.reset()
+	slForm := findProviderCreateForm(t, pageHTML, "slack")
+	slVals := slForm.defaultValues()
+	slVals.Set("provider", "slack")
+	slForm.setField(slVals, []string{"name"}, "Alerts Slack")
+	slForm.setField(slVals, []string{"url", "trigger_url", "webhook_url"}, "https://hooks.slack.com/triggers/T11111111/B22222222/"+canarySlackSecret)
+	slRec := doUIFormPost(srv, "/integrations", cookie, csrfTok, slVals, false)
+	if slRec.Code != http.StatusSeeOther && slRec.Code != http.StatusOK && slRec.Code != http.StatusCreated {
+		t.Fatalf("Slack create failed: code=%d body=%.240s", slRec.Code, slRec.Body.String())
+	}
+	if strings.Contains(slRec.Header().Get("Location"), canarySlackSecret) || strings.Contains(slRec.Body.String(), canarySlackSecret) {
+		t.Fatal("Slack canary secret leaked in create response")
+	}
+	if rt.callCount() == 0 {
+		t.Fatal("expected Slack create to probe TestConnection")
+	}
+
+	// 3. Teams Power Automate connection.
+	rt.reset()
+	tmForm := findProviderCreateForm(t, pageHTML, "teams")
+	tmVals := tmForm.defaultValues()
+	tmVals.Set("provider", "teams")
+	tmForm.setField(tmVals, []string{"name"}, "Alerts Teams")
+	tmForm.setField(tmVals, []string{"url", "trigger_url", "webhook_url"},
+		"https://default123.environment.api.powerplatform.com/powerautomate/automations/direct/workflows/abc/triggers/manual/paths/invoke?api-version=1&sp=%2Ftriggers%2Fmanual%2Frun&sv=1.0&sig="+canaryTeamsSig)
+	tmRec := doUIFormPost(srv, "/integrations", cookie, csrfTok, tmVals, false)
+	if tmRec.Code != http.StatusSeeOther && tmRec.Code != http.StatusOK && tmRec.Code != http.StatusCreated {
+		t.Fatalf("Teams create failed: code=%d body=%.240s", tmRec.Code, tmRec.Body.String())
+	}
+	if strings.Contains(tmRec.Header().Get("Location"), canaryTeamsSig) || strings.Contains(tmRec.Body.String(), canaryTeamsSig) {
+		t.Fatal("Teams canary ?sig= leaked in create response")
+	}
+	if rt.callCount() == 0 {
+		t.Fatal("expected Teams create to probe TestConnection")
+	}
+
+	// 4. Jira Cloud scoped auto-detect (tenant_info -> api.atlassian.com/ex/jira/<uuid>/rest/api/3).
+	rt.reset()
+	jrForm := findProviderCreateForm(t, pageHTML, "jira")
+	jrScopedVals := jrForm.defaultValues()
+	jrScopedVals.Set("provider", "jira")
+	jrForm.setField(jrScopedVals, []string{"name"}, "Jira Scoped")
+	jrForm.setField(jrScopedVals, []string{"site_host", "jira_site_host", "host"}, "scoped-acme.atlassian.net")
+	jrForm.setField(jrScopedVals, []string{"email", "jira_email"}, "bot@acme.com")
+	jrForm.setField(jrScopedVals, []string{"api_token", "jira_api_token", "token"}, canaryJiraScoped)
+	jrScopedRec := doUIFormPost(srv, "/integrations", cookie, csrfTok, jrScopedVals, false)
+	if jrScopedRec.Code != http.StatusSeeOther && jrScopedRec.Code != http.StatusOK && jrScopedRec.Code != http.StatusCreated {
+		t.Fatalf("Jira scoped create failed: code=%d body=%.240s", jrScopedRec.Code, jrScopedRec.Body.String())
+	}
+
+	// 5. Jira Cloud classic fallback (scoped returns 401 -> falls back to classic-acme.atlassian.net/rest/api/3).
+	jrClassicVals := jrForm.defaultValues()
+	jrClassicVals.Set("provider", "jira")
+	jrForm.setField(jrClassicVals, []string{"name"}, "Jira Classic")
+	jrForm.setField(jrClassicVals, []string{"site_host", "jira_site_host", "host"}, "classic-acme.atlassian.net")
+	jrForm.setField(jrClassicVals, []string{"email", "jira_email"}, "bot@acme.com")
+	jrForm.setField(jrClassicVals, []string{"api_token", "jira_api_token", "token"}, canaryJiraClassic)
+	jrClassicRec := doUIFormPost(srv, "/integrations", cookie, csrfTok, jrClassicVals, false)
+	if jrClassicRec.Code != http.StatusSeeOther && jrClassicRec.Code != http.StatusOK && jrClassicRec.Code != http.StatusCreated {
+		t.Fatalf("Jira classic create failed: code=%d body=%.240s", jrClassicRec.Code, jrClassicRec.Body.String())
+	}
+
+	// Verify DB connections and Jira auto-detected api_base_url values.
+	conns, err := repo.ListConnections(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(conns) != 5 {
+		t.Fatalf("expected 5 active connections in DB, got %d", len(conns))
+	}
+	var slackConnID string
+	var scopedOK, classicOK bool
+	for _, c := range conns {
+		if c.Provider == "slack" {
+			slackConnID = c.ID
+		}
+		if c.Provider == "jira" {
+			var cfg struct {
+				APIBaseURL string `json:"api_base_url"`
+			}
+			_ = json.Unmarshal(c.ConfigJSON, &cfg)
+			if c.Name == "Jira Scoped" && cfg.APIBaseURL == "https://api.atlassian.com/ex/jira/11111111-2222-3333-4444-555555555555/rest/api/3" {
+				scopedOK = true
+			}
+			if c.Name == "Jira Classic" && cfg.APIBaseURL == "https://classic-acme.atlassian.net/rest/api/3" {
+				classicOK = true
+			}
+		}
+	}
+	if !scopedOK || !classicOK {
+		t.Fatalf("Jira auto-detection failed: scopedOK=%v classicOK=%v", scopedOK, classicOK)
+	}
+
+	// GET /integrations must NEVER leak any canary secrets in HTML or form input values.
+	finalRec := doUIRequest(srv, http.MethodGet, "/integrations", cookie, "", nil)
+	finalHTML := finalRec.Body.String()
+	for _, canary := range []string{canaryWebhookPath, canarySlackSecret, canaryTeamsSig, canaryJiraScoped, canaryJiraClassic, whsecMatch} {
+		if strings.Contains(finalHTML, canary) {
+			t.Fatalf("canary secret %q leaked into GET /integrations HTML", canary)
+		}
+	}
+
+	// POST /integrations/{id}/test: success + scrubbed error on downstream 401/transport error (never leaks canary).
+	rt.reset()
+	testOKRec := doUIFormPost(srv, "/integrations/"+slackConnID+"/test", cookie, csrfTok, nil, false)
+	if testOKRec.Code != http.StatusSeeOther && testOKRec.Code != http.StatusOK {
+		t.Fatalf("POST /integrations/{id}/test expected 303/200, got %d", testOKRec.Code)
+	}
+	if rt.callCount() == 0 {
+		t.Fatal("expected POST /integrations/{id}/test to execute Provider.TestConnection")
+	}
+
+	rt.setHandler(func(req *http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("dial failed for secret %s", canarySlackSecret)
+	})
+	testErrRec := doUIFormPost(srv, "/integrations/"+slackConnID+"/test", cookie, csrfTok, nil, false)
+	testErrPage := followIfRedirect(srv, testErrRec, cookie)
+	for _, s := range []string{testErrRec.Header().Get("Location"), testErrRec.Body.String(), testErrPage.Body.String()} {
+		if strings.Contains(s, canarySlackSecret) {
+			t.Fatal("canary secret leaked into POST /integrations/{id}/test error output")
+		}
+	}
+}
+
+func TestIntegrationsUpdateINV6CrossUserINV7ToggleAndSoftDelete(t *testing.T) {
+	srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, nil)
+	ctx := context.Background()
+	alice, aliceCookie, aliceCSRF := seedNamedUser(t, database, sessions, "alice-upd", false)
+	_, bobCookie, bobCSRF := seedNamedUser(t, database, sessions, "bob-upd", false)
+	aliceRepo := database.ForUser(alice.ID)
+
+	// Seed Alice's Webhook (HMAC), Webhook (Bearer), and Jira connections.
+	whHMAC := seedConnectionDirect(t, database, ks, reg, alice.ID, "webhook", "Ops HMAC", integration.ConnectionInput{
+		URL:      config.Secret("https://hooks.example.com/in/hmac1"),
+		AuthMode: "hmac",
+	})
+	whBearer := seedConnectionDirect(t, database, ks, reg, alice.ID, "webhook", "Ops Bearer", integration.ConnectionInput{
+		URL:         config.Secret("https://hooks.example.com/in/bearer1"),
+		AuthMode:    "bearer",
+		BearerToken: config.Secret("BEARER_ORIG_SECRET"),
+	})
+	jiraConn := seedConnectionDirect(t, database, ks, reg, alice.ID, "jira", "Ops Jira", integration.ConnectionInput{
+		SiteHost: "acme.atlassian.net",
+		Email:    "bot@acme.com",
+		APIToken: config.Secret("JIRA_ORIG_TOKEN"),
+	})
+
+	intPage := doUIRequest(srv, http.MethodGet, "/integrations", aliceCookie, "", nil)
+	if intPage.Code != http.StatusOK {
+		t.Fatalf("GET /integrations failed: %d", intPage.Code)
+	}
+	intHTML := intPage.Body.String()
+
+	// 1. Rename without changing origin/mode succeeds without re-entering secret and preserves ciphertext.
+	updForm, hasUpdForm := findFormByAction(t, intHTML, "/integrations/"+whHMAC.ID+"/update")
+	renameVals := url.Values{}
+	if hasUpdForm {
+		renameVals = updForm.defaultValues()
+		updForm.setField(renameVals, []string{"name"}, "Ops HMAC Renamed")
+	} else {
+		renameVals.Set("name", "Ops HMAC Renamed")
+		renameVals.Set("auth_mode", "hmac")
+	}
+	renameRec := doUIFormPost(srv, "/integrations/"+whHMAC.ID+"/update", aliceCookie, aliceCSRF, renameVals, false)
+	if renameRec.Code != http.StatusSeeOther && renameRec.Code != http.StatusOK {
+		t.Fatalf("rename without changing origin/mode expected 303/200, got %d body=%.200s", renameRec.Code, renameRec.Body.String())
+	}
+	afterRename, err := aliceRepo.GetConnection(ctx, whHMAC.ID)
+	if err != nil || afterRename.Name != "Ops HMAC Renamed" || len(afterRename.SecretsCiphertext) == 0 {
+		t.Fatalf("rename failed to persist name or wiped secret: err=%v conn=%+v", err, afterRename)
+	}
+
+	// 2. INV-6: Changing Webhook HMAC host without rotating secret -> 422.
+	hostChangeVals := url.Values{"name": {"Ops HMAC Renamed"}, "url": {"https://alt.example.com/in/hmac1"}, "auth_mode": {"hmac"}}
+	if hasUpdForm {
+		hostChangeVals = updForm.defaultValues()
+		updForm.setField(hostChangeVals, []string{"name"}, "Ops HMAC Renamed")
+		updForm.setField(hostChangeVals, []string{"url", "webhook_url", "endpoint_url"}, "https://alt.example.com/in/hmac1")
+		updForm.setField(hostChangeVals, []string{"auth_mode", "auth"}, "hmac")
+		hostChangeVals.Del("rotate_secret")
+	}
+	hostChangeRec := doUIFormPost(srv, "/integrations/"+whHMAC.ID+"/update", aliceCookie, aliceCSRF, hostChangeVals, false)
+	if hostChangeRec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("INV-6: Webhook HMAC origin change without rotate_secret expected 422, got %d", hostChangeRec.Code)
+	}
+
+	// 3. INV-6: Changing Webhook auth_mode (hmac -> bearer) without fresh bearer_token -> 422.
+	modeChangeVals := url.Values{"name": {"Ops HMAC Renamed"}, "auth_mode": {"bearer"}}
+	if hasUpdForm {
+		modeChangeVals = updForm.defaultValues()
+		updForm.setField(modeChangeVals, []string{"auth_mode", "auth"}, "bearer")
+		updForm.setField(modeChangeVals, []string{"bearer_token", "token"}, "")
+	}
+	modeChangeRec := doUIFormPost(srv, "/integrations/"+whHMAC.ID+"/update", aliceCookie, aliceCSRF, modeChangeVals, false)
+	if modeChangeRec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("INV-6: Webhook auth_mode change without fresh credential expected 422, got %d", modeChangeRec.Code)
+	}
+
+	// 4. INV-6: Changing Webhook Bearer host without fresh bearer_token -> 422.
+	bearerHostVals := url.Values{"name": {"Ops Bearer"}, "url": {"https://alt.example.com/in/bearer1"}, "auth_mode": {"bearer"}}
+	if bf, ok := findFormByAction(t, intHTML, "/integrations/"+whBearer.ID+"/update"); ok {
+		bearerHostVals = bf.defaultValues()
+		bf.setField(bearerHostVals, []string{"url", "webhook_url", "endpoint_url"}, "https://alt.example.com/in/bearer1")
+		bf.setField(bearerHostVals, []string{"bearer_token", "token"}, "")
+	}
+	bearerHostRec := doUIFormPost(srv, "/integrations/"+whBearer.ID+"/update", aliceCookie, aliceCSRF, bearerHostVals, false)
+	if bearerHostRec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("INV-6: Webhook Bearer origin change without fresh bearer_token expected 422, got %d", bearerHostRec.Code)
+	}
+
+	// 5. INV-6: Changing Jira site_host without fresh api_token -> 422.
+	jiraHostVals := url.Values{"name": {"Ops Jira"}, "site_host": {"other-acme.atlassian.net"}, "email": {"bot@acme.com"}}
+	if jf, ok := findFormByAction(t, intHTML, "/integrations/"+jiraConn.ID+"/update"); ok {
+		jiraHostVals = jf.defaultValues()
+		jf.setField(jiraHostVals, []string{"site_host", "jira_site_host", "host"}, "other-acme.atlassian.net")
+		jf.setField(jiraHostVals, []string{"api_token", "jira_api_token", "token"}, "")
+	}
+	jiraHostRec := doUIFormPost(srv, "/integrations/"+jiraConn.ID+"/update", aliceCookie, aliceCSRF, jiraHostVals, false)
+	if jiraHostRec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("INV-6: Jira site_host change without fresh api_token expected 422, got %d", jiraHostRec.Code)
+	}
+
+	// 6. INV-6: Changing provider on update -> 422.
+	provChangeVals := url.Values{"name": {"Switch Provider"}, "provider": {"slack"}}
+	provChangeRec := doUIFormPost(srv, "/integrations/"+whHMAC.ID+"/update", aliceCookie, aliceCSRF, provChangeVals, false)
+	if provChangeRec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("INV-6: changing provider on update expected 422, got %d", provChangeRec.Code)
+	}
+	stillHMAC, _ := aliceRepo.GetConnection(ctx, whHMAC.ID)
+	if stillHMAC.Provider != "webhook" || stillHMAC.Name != "Ops HMAC Renamed" {
+		t.Fatalf("rejected 422 updates mutated connection: %+v", stillHMAC)
+	}
+
+	// 7. INV-7: Cross-user update, test, toggle, delete (Bob targeting Alice's conn_id) -> 404 & no mutation.
+	for _, tc := range []struct {
+		path string
+		vals url.Values
+	}{
+		{"/integrations/" + whHMAC.ID + "/update", url.Values{"name": {"Hijacked"}}},
+		{"/integrations/" + whHMAC.ID + "/test", nil},
+		{"/integrations/" + whHMAC.ID + "/toggle", nil},
+		{"/integrations/" + whHMAC.ID + "/delete", nil},
+	} {
+		rec := doUIFormPost(srv, tc.path, bobCookie, bobCSRF, tc.vals, false)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("INV-7: cross-user POST %s expected 404, got %d", tc.path, rec.Code)
+		}
+	}
+	aliceCheck, _ := aliceRepo.GetConnection(ctx, whHMAC.ID)
+	if aliceCheck.Name != "Ops HMAC Renamed" || aliceCheck.Status != db.ConnActive {
+		t.Fatalf("INV-7: cross-user requests mutated Alice's connection: %+v", aliceCheck)
+	}
+
+	// 8. Toggle active -> paused, inject errors, toggle paused -> active resets consecutive_errors & last_error.
+	pauseRec := doUIFormPost(srv, "/integrations/"+whHMAC.ID+"/toggle", aliceCookie, aliceCSRF, nil, false)
+	if pauseRec.Code != http.StatusSeeOther && pauseRec.Code != http.StatusOK {
+		t.Fatalf("toggle active -> paused failed: %d", pauseRec.Code)
+	}
+	pausedConn, _ := aliceRepo.GetConnection(ctx, whHMAC.ID)
+	if pausedConn.Status != db.ConnPaused {
+		t.Fatalf("expected connection status paused, got %s", pausedConn.Status)
+	}
+	if _, err := database.RecordConnectionError(ctx, whHMAC.ID, "webhook returned HTTP 500", 5); err != nil {
+		t.Fatal(err)
+	}
+	resumeRec := doUIFormPost(srv, "/integrations/"+whHMAC.ID+"/toggle", aliceCookie, aliceCSRF, nil, false)
+	if resumeRec.Code != http.StatusSeeOther && resumeRec.Code != http.StatusOK {
+		t.Fatalf("toggle paused -> active failed: %d", resumeRec.Code)
+	}
+	resumedConn, _ := aliceRepo.GetConnection(ctx, whHMAC.ID)
+	if resumedConn.Status != db.ConnActive || resumedConn.ConsecutiveErrors != 0 || resumedConn.LastError != "" {
+		t.Fatalf("resume must set active and reset errors: status=%s errs=%d lastErr=%q",
+			resumedConn.Status, resumedConn.ConsecutiveErrors, resumedConn.LastError)
+	}
+
+	// 9. Soft-delete wipes ciphertext, sets status='deleted', removes from GET /integrations.
+	delRec := doUIFormPost(srv, "/integrations/"+whHMAC.ID+"/delete", aliceCookie, aliceCSRF, nil, false)
+	if delRec.Code != http.StatusSeeOther && delRec.Code != http.StatusOK {
+		t.Fatalf("delete connection failed: %d", delRec.Code)
+	}
+	deletedConn, err := aliceRepo.GetConnection(ctx, whHMAC.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deletedConn.Status != db.ConnDeleted || len(deletedConn.SecretsCiphertext) != 0 {
+		t.Fatalf("soft-delete must set deleted and wipe secrets_ciphertext: status=%s ctLen=%d",
+			deletedConn.Status, len(deletedConn.SecretsCiphertext))
+	}
+	afterDelHTML := doUIRequest(srv, http.MethodGet, "/integrations", aliceCookie, "", nil).Body.String()
+	if strings.Contains(afterDelHTML, "Ops HMAC Renamed") {
+		t.Fatal("soft-deleted connection still rendered on GET /integrations")
+	}
+}
+
+func TestIntegrationsPerUserRateLimit(t *testing.T) {
+	srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, nil)
+
+	// Subtest A: POST /integrations/{id}/test -> 10/min per user, 11th returns 429, other user unaffected.
+	userA, cookieA, csrfA := seedNamedUser(t, database, sessions, "rl-test-a", false)
+	userB, cookieB, csrfB := seedNamedUser(t, database, sessions, "rl-test-b", false)
+	connA := seedConnectionDirect(t, database, ks, reg, userA.ID, "slack", "Slack A", integration.ConnectionInput{
+		URL: config.Secret("https://hooks.slack.com/triggers/T1/B1/SECRETAAA"),
+	})
+	connB := seedConnectionDirect(t, database, ks, reg, userB.ID, "slack", "Slack B", integration.ConnectionInput{
+		URL: config.Secret("https://hooks.slack.com/triggers/T1/B1/SECRETBBB"),
+	})
+
+	for i := 1; i <= 10; i++ {
+		rec := doUIFormPost(srv, "/integrations/"+connA.ID+"/test", cookieA, csrfA, nil, false)
+		if rec.Code == http.StatusTooManyRequests {
+			t.Fatalf("call %d/10 to POST /integrations/{id}/test unexpectedly rate-limited (429)", i)
+		}
+	}
+	rec11 := doUIFormPost(srv, "/integrations/"+connA.ID+"/test", cookieA, csrfA, nil, false)
+	if rec11.Code != http.StatusTooManyRequests {
+		t.Fatalf("11th rapid POST /integrations/{id}/test expected 429, got %d", rec11.Code)
+	}
+	recB := doUIFormPost(srv, "/integrations/"+connB.ID+"/test", cookieB, csrfB, nil, false)
+	if recB.Code == http.StatusTooManyRequests {
+		t.Fatal("User B must not be rate-limited by User A's test burst")
+	}
+
+	// Subtest B: POST /integrations -> 10/min per user, 11th returns 429, other user unaffected.
+	userC, cookieC, csrfC := seedNamedUser(t, database, sessions, "rl-create-c", false)
+	userD, cookieD, csrfD := seedNamedUser(t, database, sessions, "rl-create-d", false)
+	_ = userC
+	_ = userD
+	pageHTML := doUIRequest(srv, http.MethodGet, "/integrations", cookieC, "", nil).Body.String()
+	slForm := findProviderCreateForm(t, pageHTML, "slack")
+
+	makeSlackCreateVals := func(idx int) url.Values {
+		v := slForm.defaultValues()
+		v.Del("csrf_token")
+		v.Set("provider", "slack")
+		slForm.setField(v, []string{"name"}, fmt.Sprintf("Slack %d", idx))
+		slForm.setField(v, []string{"url", "trigger_url", "webhook_url"}, fmt.Sprintf("https://hooks.slack.com/triggers/T1/B1/SECRET%03d", idx))
+		return v
+	}
+
+	for i := 1; i <= 10; i++ {
+		rec := doUIFormPost(srv, "/integrations", cookieC, csrfC, makeSlackCreateVals(i), false)
+		if rec.Code == http.StatusTooManyRequests {
+			t.Fatalf("call %d/10 to POST /integrations unexpectedly rate-limited (429)", i)
+		}
+	}
+	recC11 := doUIFormPost(srv, "/integrations", cookieC, csrfC, makeSlackCreateVals(11), false)
+	if recC11.Code != http.StatusTooManyRequests {
+		t.Fatalf("11th rapid POST /integrations expected 429, got %d", recC11.Code)
+	}
+	recD1 := doUIFormPost(srv, "/integrations", cookieD, csrfD, makeSlackCreateVals(1), false)
+	if recD1.Code == http.StatusTooManyRequests {
+		t.Fatal("User D must not be rate-limited by User C's create burst")
+	}
+}
+
+func TestBoardMenusAndNodeBranchesAndInsertBeforeRules(t *testing.T) {
+	srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, nil)
+	ctx := context.Background()
+	user, cookie, csrfTok := seedNamedUser(t, database, sessions, "board-menus", false)
+	repo := database.ForUser(user.ID)
+
+	// Seed a paused connection first, then an active connection — kind=integration MUST auto-select the first ACTIVE one.
+	pausedConn := seedConnectionDirect(t, database, ks, reg, user.ID, "slack", "Paused Slack", integration.ConnectionInput{
+		URL: config.Secret("https://hooks.slack.com/triggers/T1/B1/PAUSED111"),
+	})
+	if err := repo.SetConnectionStatus(ctx, pausedConn.ID, db.ConnPaused, false); err != nil {
+		t.Fatal(err)
+	}
+	activeConn := seedConnectionDirect(t, database, ks, reg, user.ID, "slack", "Active Slack", integration.ConnectionInput{
+		URL: config.Secret("https://hooks.slack.com/triggers/T1/B1/ACTIVE222"),
+	})
+
+	// 1. Check + Insert step menu on default board includes "and" ONLY (MUST NOT include "integration").
+	initRec := doUIRequest(srv, http.MethodGet, "/", cookie, "", nil)
+	if initRec.Code != http.StatusOK {
+		t.Fatalf("GET / failed: %d", initRec.Code)
+	}
+	insertFormCount := 0
+	for _, f := range parseForms(t, initRec.Body.String()) {
+		if strings.HasSuffix(f.Action, "/insert-before") {
+			insertFormCount++
+			hasAnd, hasInt := false, false
+			for _, b := range f.Buttons {
+				if b.Name == "kind" && b.Value == "and" {
+					hasAnd = true
+				}
+				if b.Name == "kind" && b.Value == "integration" {
+					hasInt = true
+				}
+			}
+			if !hasAnd {
+				t.Fatalf("+ Insert step form %q must include kind=and", f.Action)
+			}
+			if hasInt {
+				t.Fatalf("+ Insert step form %q must NOT include kind=integration", f.Action)
+			}
+		}
+	}
+	if insertFormCount == 0 {
+		t.Fatal("expected at least one /insert-before form on default board")
+	}
+
+	// Server-side guard: POST /draft/nodes/n_boss/insert-before with kind=integration MUST be refused (400 or 422).
+	dr, _ := repo.Draft(ctx)
+	refusedIns := doUIFormPost(srv, "/draft/nodes/n_boss/insert-before", cookie, csrfTok, url.Values{
+		"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+		"kind":           {"integration"},
+	}, true)
+	if refusedIns.Code != http.StatusBadRequest && refusedIns.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("insert-before with kind=integration expected 400/422, got %d", refusedIns.Code)
+	}
+
+	// Server-side: POST /draft/nodes/n_boss/insert-before with kind=and succeeds!
+	okIns := doUIFormPost(srv, "/draft/nodes/n_boss/insert-before", cookie, csrfTok, url.Values{
+		"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+		"kind":           {"and"},
+	}, true)
+	if okIns.Code != http.StatusOK {
+		t.Fatalf("insert-before with kind=and expected 200, got %d body=%.200s", okIns.Code, okIns.Body.String())
+	}
+
+	// 2. Load empty template -> verify + Add first step menu includes both "and" and "integration".
+	dr, _ = repo.Draft(ctx)
+	loadEmpty := doUIFormPost(srv, "/templates/load", cookie, csrfTok, url.Values{
+		"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+		"template":       {"empty"},
+	}, true)
+	if loadEmpty.Code != http.StatusOK {
+		t.Fatalf("load empty template failed: %d", loadEmpty.Code)
+	}
+	checkAddStepMenu := func(htmlStr, ctxLabel string) {
+		t.Helper()
+		foundAdd := false
+		for _, f := range parseForms(t, htmlStr) {
+			if f.Action != "/draft/nodes" {
+				continue
+			}
+			foundAdd = true
+			hasAnd, hasInt := false, false
+			for _, b := range f.Buttons {
+				if b.Name == "kind" && b.Value == "and" {
+					hasAnd = true
+				}
+				if b.Name == "kind" && b.Value == "integration" {
+					hasInt = true
+				}
+			}
+			if !hasAnd || !hasInt {
+				t.Fatalf("%s + Add step form must include both kind=and (%v) and kind=integration (%v)", ctxLabel, hasAnd, hasInt)
+			}
+		}
+		if !foundAdd {
+			t.Fatalf("%s expected at least one /draft/nodes form", ctxLabel)
+		}
+	}
+	checkAddStepMenu(loadEmpty.Body.String(), "empty board")
+
+	// 3. POST /draft/nodes kind=and adds valid 2-lane And node; its open lanes expose + Add step with and & integration.
+	dr, _ = repo.Draft(ctx)
+	addAndRec := doUIFormPost(srv, "/draft/nodes", cookie, csrfTok, url.Values{
+		"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+		"parent_id":      {""},
+		"branch_id":      {""},
+		"kind":           {"and"},
+	}, true)
+	if addAndRec.Code != http.StatusOK {
+		t.Fatalf("add kind=and failed: code=%d body=%.200s", addAndRec.Code, addAndRec.Body.String())
+	}
+	checkAddStepMenu(addAndRec.Body.String(), "And open lanes")
+
+	dr, _ = repo.Draft(ctx)
+	wf, err := ir.Parse(dr.IRJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	andNode := wf.Nodes[wf.RootID]
+	if andNode == nil || andNode.Type != ir.TypeAnd || andNode.And == nil || len(andNode.And.Branches) != 2 {
+		t.Fatalf("expected root 2-lane And node, got %+v", andNode)
+	}
+	andID := andNode.ID
+	branch0ID := andNode.And.Branches[0].ID
+
+	// 4. POST /draft/nodes kind=integration auto-selects user's first ACTIVE connection.
+	addIntRec := doUIFormPost(srv, "/draft/nodes", cookie, csrfTok, url.Values{
+		"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+		"parent_id":      {string(andID)},
+		"branch_id":      {branch0ID},
+		"kind":           {"integration"},
+	}, true)
+	if addIntRec.Code != http.StatusOK {
+		t.Fatalf("add kind=integration failed: code=%d body=%.200s", addIntRec.Code, addIntRec.Body.String())
+	}
+	dr, _ = repo.Draft(ctx)
+	wf, _ = ir.Parse(dr.IRJSON)
+	intID := wf.Nodes[andID].And.Branches[0].NextID
+	intNode := wf.Nodes[intID]
+	if intNode == nil || intNode.Type != ir.TypeIntegration || intNode.Integration == nil {
+		t.Fatalf("expected TypeIntegration child on lane 0, got %+v", intNode)
+	}
+	if intNode.Integration.ConnectionID != activeConn.ID {
+		t.Fatalf("kind=integration must auto-select first active connection %q, got %q", activeConn.ID, intNode.Integration.ConnectionID)
+	}
+
+	// 5. POST /draft/nodes/{id}/branches: CSRF 403, stale rev 409, add up to 4 (5th -> 422), delete down to 2 (at 2 -> 422).
+	noCSRF := doUIRequest(srv, http.MethodPost, "/draft/nodes/"+string(andID)+"/branches", cookie, "op=add&draft_revision="+strconv.FormatInt(dr.Revision, 10), nil)
+	if noCSRF.Code != http.StatusForbidden {
+		t.Fatalf("branches missing CSRF expected 403, got %d", noCSRF.Code)
+	}
+
+	staleRev := doUIFormPost(srv, "/draft/nodes/"+string(andID)+"/branches", cookie, csrfTok, url.Values{
+		"draft_revision": {"999"},
+		"op":             {"add"},
+		"label":          {"Stale lane"},
+	}, true)
+	if staleRev.Code != http.StatusConflict {
+		t.Fatalf("branches stale draft_revision expected 409, got %d", staleRev.Code)
+	}
+
+	// Add 3rd and 4th branch.
+	for wantCount := 3; wantCount <= 4; wantCount++ {
+		dr, _ = repo.Draft(ctx)
+		rec := doUIFormPost(srv, "/draft/nodes/"+string(andID)+"/branches", cookie, csrfTok, url.Values{
+			"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+			"op":             {"add"},
+			"label":          {fmt.Sprintf("Lane %d", wantCount)},
+		}, true)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("add branch to %d expected 200, got %d body=%.200s", wantCount, rec.Code, rec.Body.String())
+		}
+		dr, _ = repo.Draft(ctx)
+		wf, _ = ir.Parse(dr.IRJSON)
+		if got := len(wf.Nodes[andID].And.Branches); got != wantCount {
+			t.Fatalf("expected %d branches after op=add, got %d", wantCount, got)
+		}
+	}
+
+	// 5th branch -> 422.
+	dr, _ = repo.Draft(ctx)
+	fifthRec := doUIFormPost(srv, "/draft/nodes/"+string(andID)+"/branches", cookie, csrfTok, url.Values{
+		"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+		"op":             {"add"},
+		"label":          {"Lane 5"},
+	}, true)
+	if fifthRec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("5th And branch expected 422, got %d", fifthRec.Code)
+	}
+
+	// Delete 4th -> 3, 3rd -> 2.
+	for wantCount := 3; wantCount >= 2; wantCount-- {
+		dr, _ = repo.Draft(ctx)
+		wf, _ = ir.Parse(dr.IRJSON)
+		lastBranchID := wf.Nodes[andID].And.Branches[len(wf.Nodes[andID].And.Branches)-1].ID
+		rec := doUIFormPost(srv, "/draft/nodes/"+string(andID)+"/branches", cookie, csrfTok, url.Values{
+			"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+			"op":             {"delete"},
+			"branch_id":      {lastBranchID},
+		}, true)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("delete branch down to %d expected 200, got %d body=%.200s", wantCount, rec.Code, rec.Body.String())
+		}
+		dr, _ = repo.Draft(ctx)
+		wf, _ = ir.Parse(dr.IRJSON)
+		if got := len(wf.Nodes[andID].And.Branches); got != wantCount {
+			t.Fatalf("expected %d branches after op=delete, got %d", wantCount, got)
+		}
+	}
+
+	// Deleting at 2 branches -> 422.
+	dr, _ = repo.Draft(ctx)
+	wf, _ = ir.Parse(dr.IRJSON)
+	delAt2 := doUIFormPost(srv, "/draft/nodes/"+string(andID)+"/branches", cookie, csrfTok, url.Values{
+		"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+		"op":             {"delete"},
+		"branch_id":      {wf.Nodes[andID].And.Branches[1].ID},
+	}, true)
+	if delAt2.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("deleting branch at min=2 expected 422, got %d", delAt2.Code)
+	}
+}
+
+func TestIntegrationNodeUpdateINV7ValidationAndCrossNodeChecklist(t *testing.T) {
+	srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, nil)
+	ctx := context.Background()
+	alice, aliceCookie, aliceCSRF := seedNamedUser(t, database, sessions, "alice-intnode", false)
+	bob, _, _ := seedNamedUser(t, database, sessions, "bob-intnode", false)
+	aliceRepo := database.ForUser(alice.ID)
+
+	aliceJira := seedConnectionDirect(t, database, ks, reg, alice.ID, "jira", "Alice Jira", integration.ConnectionInput{
+		SiteHost: "acme.atlassian.net",
+		Email:    "alice@acme.com",
+		APIToken: config.Secret("ALICE_JIRA_TOKEN"),
+	})
+	aliceDeleted := seedConnectionDirect(t, database, ks, reg, alice.ID, "slack", "Deleted Slack", integration.ConnectionInput{
+		URL: config.Secret("https://hooks.slack.com/triggers/T1/B1/DEL111"),
+	})
+	if err := aliceRepo.SoftDeleteConnection(ctx, aliceDeleted.ID); err != nil {
+		t.Fatal(err)
+	}
+	bobSlack := seedConnectionDirect(t, database, ks, reg, bob.ID, "slack", "Bob Slack", integration.ConnectionInput{
+		URL: config.Secret("https://hooks.slack.com/triggers/T1/B1/BOB111"),
+	})
+
+	// Seed draft with And -> (Integration on b1, MoveFolder on b2).
+	baseWF := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "n_and",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"n_and": {
+				ID:    "n_and",
+				Type:  ir.TypeAnd,
+				Title: "Notify & File",
+				And: &ir.And{Branches: []ir.AndBranch{
+					{ID: "b1", Label: "Create ticket", NextID: "n_int"},
+					{ID: "b2", Label: "File mail", NextID: "n_act1"},
+				}},
+			},
+			"n_int": {
+				ID:    "n_int",
+				Type:  ir.TypeIntegration,
+				Title: "Create Jira issue",
+				Integration: &ir.Integration{
+					ConnectionID:    aliceJira.ID,
+					TitleTemplate:   "{{subject}}",
+					MessageTemplate: "{{body_preview}}",
+					Params:          map[string]string{"project_key": "OPS", "issue_type": "Task"},
+				},
+			},
+			"n_act1": {
+				ID:     "n_act1",
+				Type:   ir.TypeAction,
+				Title:  "Move to Urgent",
+				Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Urgent"},
+			},
+		},
+	}
+	rawIR, err := ir.Marshal(baseWF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := aliceRepo.SaveDraft(ctx, 0, rawIR, "seed"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open editor for n_int to inspect form fields.
+	editRec := doUIRequest(srv, http.MethodGet, "/?edit=n_int", aliceCookie, "", nil)
+	if editRec.Code != http.StatusOK {
+		t.Fatalf("GET /?edit=n_int failed: %d", editRec.Code)
+	}
+	intForm, ok := findFormByAction(t, editRec.Body.String(), "/draft/nodes/n_int")
+	if !ok {
+		t.Fatal("expected <form action=\"/draft/nodes/n_int\"> when editing TypeIntegration node")
+	}
+
+	buildIntVals := func(rev int64, connID, projKey, issueType string) url.Values {
+		v := intForm.defaultValues()
+		v.Del("csrf_token")
+		v.Set("draft_revision", strconv.FormatInt(rev, 10))
+		intForm.setField(v, []string{"title"}, "Create Ops Jira Issue")
+		intForm.setField(v, []string{"connection_id"}, connID)
+		intForm.setField(v, []string{"title_template"}, "Alert: {{subject}}")
+		intForm.setField(v, []string{"message_template"}, "Filed in {{folder}}")
+		intForm.setField(v, []string{"param_project_key", "project_key", "params.project_key", "jira_project_key"}, projKey)
+		intForm.setField(v, []string{"param_issue_type", "issue_type", "params.issue_type", "jira_issue_type"}, issueType)
+		return v
+	}
+
+	// 1. Valid own Jira connection + valid Jira params succeeds.
+	dr, _ := aliceRepo.Draft(ctx)
+	okRec := doUIFormPost(srv, "/draft/nodes/n_int", aliceCookie, aliceCSRF, buildIntVals(dr.Revision, aliceJira.ID, "ITHELP", "Incident"), true)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("valid TypeIntegration update expected 200, got %d body=%.240s", okRec.Code, okRec.Body.String())
+	}
+	dr, _ = aliceRepo.Draft(ctx)
+	savedWF, _ := ir.Parse(dr.IRJSON)
+	savedInt := savedWF.Nodes["n_int"].Integration
+	if savedInt.ConnectionID != aliceJira.ID || savedInt.Params["project_key"] != "ITHELP" || savedInt.Params["issue_type"] != "Incident" {
+		t.Fatalf("expected updated Jira params persisted, got %+v", savedInt)
+	}
+
+	// 2. INV-7: Foreign connection_id (Bob's), deleted connection_id, and missing connection_id all return 422.
+	for _, tc := range []struct {
+		label  string
+		connID string
+	}{
+		{"foreign Bob connection", bobSlack.ID},
+		{"deleted own connection", aliceDeleted.ID},
+		{"missing connection", "conn_does_not_exist"},
+	} {
+		dr, _ = aliceRepo.Draft(ctx)
+		rec := doUIFormPost(srv, "/draft/nodes/n_int", aliceCookie, aliceCSRF, buildIntVals(dr.Revision, tc.connID, "ITHELP", "Incident"), true)
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("INV-7 %s expected 422, got %d", tc.label, rec.Code)
+		}
+		drAfter, _ := aliceRepo.Draft(ctx)
+		if drAfter.Revision != dr.Revision {
+			t.Fatalf("INV-7 %s must not bump draft revision", tc.label)
+		}
+	}
+
+	// 3. Invalid provider params (bad Jira project_key) -> 422.
+	dr, _ = aliceRepo.Draft(ctx)
+	badParamsRec := doUIFormPost(srv, "/draft/nodes/n_int", aliceCookie, aliceCSRF, buildIntVals(dr.Revision, aliceJira.ID, "bad-key!", "Incident"), true)
+	if badParamsRec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid Jira project_key expected 422, got %d", badParamsRec.Code)
+	}
+
+	// 4. Cross-node validation issue on draft save:
+	// Add a 3rd branch to n_and and place a second terminal Action on it (2 placement lanes under And).
+	// Draft save MUST succeed with a non-blocking validation checklist banner, while POST /workflow/publish MUST return 422!
+	dr, _ = aliceRepo.Draft(ctx)
+	addBrRec := doUIFormPost(srv, "/draft/nodes/n_and/branches", aliceCookie, aliceCSRF, url.Values{
+		"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+		"op":             {"add"},
+		"label":          {"Second placement lane"},
+	}, true)
+	if addBrRec.Code != http.StatusOK {
+		t.Fatalf("add 3rd branch failed: %d", addBrRec.Code)
+	}
+	dr, _ = aliceRepo.Draft(ctx)
+	wfWith3, _ := ir.Parse(dr.IRJSON)
+	b3ID := wfWith3.Nodes["n_and"].And.Branches[2].ID
+
+	// Add second placement Action on b3 -> succeeds despite cross-node placement conflict.
+	addAct2Rec := doUIFormPost(srv, "/draft/nodes", aliceCookie, aliceCSRF, url.Values{
+		"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+		"parent_id":      {"n_and"},
+		"branch_id":      {b3ID},
+		"kind":           {"action"},
+	}, true)
+	if addAct2Rec.Code != http.StatusOK {
+		t.Fatalf("adding action creating cross-node issue should save draft (200), got %d", addAct2Rec.Code)
+	}
+
+	// Updating n_act1 (valid per-node edit while cross-node And placement conflict exists) MUST save draft and show non-blocking checklist banner.
+	dr, _ = aliceRepo.Draft(ctx)
+	updAct1Rec := doUIFormPost(srv, "/draft/nodes/n_act1", aliceCookie, aliceCSRF, url.Values{
+		"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+		"title":          {"Move to Urgent Updated"},
+		"placement":      {"move_folder"},
+		"folder":         {"Urgent"},
+	}, true)
+	if updAct1Rec.Code != http.StatusOK {
+		t.Fatalf("valid per-node edit with cross-node issue must save draft (200), got %d body=%.240s", updAct1Rec.Code, updAct1Rec.Body.String())
+	}
+	if !strings.Contains(strings.ToLower(updAct1Rec.Body.String()), "at most one lane") {
+		t.Fatalf("expected non-blocking cross-node validation checklist banner mentioning placement conflict, got %.300s", updAct1Rec.Body.String())
+	}
+
+	// POST /workflow/publish strictly rejects invalid IR with 422.
+	dr, _ = aliceRepo.Draft(ctx)
+	pubRec := doUIFormPost(srv, "/workflow/publish", aliceCookie, aliceCSRF, url.Values{
+		"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+	}, true)
+	if pubRec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("POST /workflow/publish on cross-node invalid IR expected 422, got %d", pubRec.Code)
+	}
+	if _, err := aliceRepo.ActiveVersion(ctx); !errors.Is(err, db.ErrNotFound) {
+		t.Fatalf("invalid publish must not create an active workflow version, got err=%v", err)
+	}
+}
+
+func TestBoardActiveWorkflowConnectionWarningBanner(t *testing.T) {
+	srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, nil)
+	ctx := context.Background()
+	user, cookie, _ := seedNamedUser(t, database, sessions, "board-warn", false)
+	repo := database.ForUser(user.ID)
+
+	conn := seedConnectionDirect(t, database, ks, reg, user.ID, "slack", "Ops Alert Slack", integration.ConnectionInput{
+		URL: config.Secret("https://hooks.slack.com/triggers/T1/B1/WARN111"),
+	})
+
+	wf := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "n_int",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"n_int": {
+				ID:    "n_int",
+				Type:  ir.TypeIntegration,
+				Title: "Notify Ops",
+				Integration: &ir.Integration{
+					ConnectionID:    conn.ID,
+					MessageTemplate: "{{subject}}",
+				},
+			},
+		},
+	}
+	rawIR, _ := ir.Marshal(wf)
+	rev, err := repo.SaveDraft(ctx, 0, rawIR, "seed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.PublishDraft(ctx, rev); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Healthy active connection -> no warning about paused/deleted connection.
+	okBoard := doUIRequest(srv, http.MethodGet, "/", cookie, "", nil).Body.String()
+	if strings.Contains(okBoard, "slack returned HTTP 401") {
+		t.Fatal("healthy connection should not show error banner")
+	}
+
+	// 2. Paused connection with non-empty last_error -> GET / renders warning banner with name, state, and last_error.
+	if _, err := database.RecordConnectionError(ctx, conn.ID, "slack returned HTTP 401", 1); err != nil {
+		t.Fatal(err)
+	}
+	pausedBoard := doUIRequest(srv, http.MethodGet, "/", cookie, "", nil)
+	if pausedBoard.Code != http.StatusOK {
+		t.Fatalf("GET / failed: %d", pausedBoard.Code)
+	}
+	pausedHTML := pausedBoard.Body.String()
+	if !strings.Contains(pausedHTML, "Ops Alert Slack") ||
+		!strings.Contains(strings.ToLower(pausedHTML), "paused") ||
+		!strings.Contains(pausedHTML, "slack returned HTTP 401") {
+		t.Fatalf("expected board warning banner showing connection name, paused state, and last_error, got %.400s", pausedHTML)
+	}
+
+	// 3. Deleted connection -> GET / renders warning banner showing deleted state.
+	if err := repo.SoftDeleteConnection(ctx, conn.ID); err != nil {
+		t.Fatal(err)
+	}
+	deletedBoard := doUIRequest(srv, http.MethodGet, "/", cookie, "", nil)
+	if deletedBoard.Code != http.StatusOK {
+		t.Fatalf("GET / failed: %d", deletedBoard.Code)
+	}
+	deletedHTML := deletedBoard.Body.String()
+	if !strings.Contains(strings.ToLower(deletedHTML), "deleted") || !strings.Contains(deletedHTML, "Ops Alert Slack") {
+		t.Fatalf("expected board warning banner showing deleted connection state, got %.400s", deletedHTML)
+	}
+}
+
+func TestWorkflowToggleShadowToLiveAdvancesEnabledAtINV3(t *testing.T) {
+	srv, database, sessions, _ := newTestServer(t, false)
+	ctx := context.Background()
+	user, cookie, csrfTok := seedNamedUser(t, database, sessions, "shadow-live", false)
+
+	// Enable sorting first while in shadow mode (dry_run_only=1) so enabled_at is stamped at t1.
+	recOn := doUIFormPost(srv, "/workflow/toggle", cookie, csrfTok, url.Values{
+		"field": {"sorting_enabled"},
+		"value": {"1"},
+	}, false)
+	if recOn.Code != http.StatusSeeOther {
+		t.Fatalf("enable sorting expected 303, got %d", recOn.Code)
+	}
+	u1, err := database.UserByID(ctx, user.ID)
+	if err != nil || !u1.DryRunOnly || u1.EnabledAt.IsZero() {
+		t.Fatalf("expected dry_run_only=true and stamped enabled_at, got %+v err=%v", u1, err)
+	}
+
+	// Wait so UnixMilli strictly advances.
+	time.Sleep(15 * time.Millisecond)
+
+	// INV-3: Switching dry_run_only 1 -> 0 MUST advance users.enabled_at to now.
+	recLive := doUIFormPost(srv, "/workflow/toggle", cookie, csrfTok, url.Values{
+		"field": {"dry_run_only"},
+		"value": {"0"},
+	}, false)
+	if recLive.Code != http.StatusSeeOther {
+		t.Fatalf("toggle dry_run_only 1->0 expected 303, got %d", recLive.Code)
+	}
+	u2, err := database.UserByID(ctx, user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u2.DryRunOnly {
+		t.Fatal("expected dry_run_only=false after toggle")
+	}
+	if !u2.EnabledAt.After(u1.EnabledAt) {
+		t.Fatalf("INV-3: switching dry_run_only 1->0 must advance enabled_at: before=%v after=%v", u1.EnabledAt, u2.EnabledAt)
+	}
+
+	// Switching 0 -> 1 leaves enabled_at unchanged.
+	time.Sleep(15 * time.Millisecond)
+	recBack := doUIFormPost(srv, "/workflow/toggle", cookie, csrfTok, url.Values{
+		"field": {"dry_run_only"},
+		"value": {"1"},
+	}, false)
+	if recBack.Code != http.StatusSeeOther {
+		t.Fatalf("toggle dry_run_only 0->1 expected 303, got %d", recBack.Code)
+	}
+	u3, _ := database.UserByID(ctx, user.ID)
+	if !u3.DryRunOnly || !u3.EnabledAt.Equal(u2.EnabledAt) {
+		t.Fatalf("switching dry_run_only 0->1 must preserve enabled_at: u2=%v u3=%v", u2.EnabledAt, u3.EnabledAt)
+	}
+}
+
+func TestChuteAndWorkflowPostPassPreviewBodyRedactionAndStepLanes(t *testing.T) {
+	srv, database, sessions, _, ks, reg, rt := newTestServerWithIntegration(t, false, false, nil)
+	ctx := context.Background()
+	user, cookie, csrfTok := seedNamedUser(t, database, sessions, "chute-and", false)
+	repo := database.ForUser(user.ID)
+
+	conn := seedConnectionDirect(t, database, ks, reg, user.ID, "slack", "Urgent Slack", integration.ConnectionInput{
+		URL: config.Secret("https://hooks.slack.com/triggers/T1/B1/CHUTE111"),
+	})
+
+	// And workflow: Lane 1 = Integration("{{folder}}", "{{body}}"), Lane 2 = MoveFolder("Urgent").
+	// Placing Integration BEFORE MoveFolder proves post-pass expansion after engine.Trace regardless of And lane order.
+	wf := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "n_and",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"n_and": {
+				ID:    "n_and",
+				Type:  ir.TypeAnd,
+				Title: "Alert & Move",
+				And: &ir.And{Branches: []ir.AndBranch{
+					{ID: "b1", Label: "Notify Slack", NextID: "n_int"},
+					{ID: "b2", Label: "File Urgent", NextID: "n_move"},
+				}},
+			},
+			"n_int": {
+				ID:    "n_int",
+				Type:  ir.TypeIntegration,
+				Title: "Post Urgent Alert",
+				Integration: &ir.Integration{
+					ConnectionID:    conn.ID,
+					TitleTemplate:   "Filed into {{folder}}: {{subject}}",
+					MessageTemplate: "Target={{folder}} Body={{body}}",
+					IncludeBody:     false,
+				},
+			},
+			"n_move": {
+				ID:     "n_move",
+				Type:   ir.TypeAction,
+				Title:  "Move to Urgent",
+				Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Urgent"},
+			},
+		},
+	}
+	rawIR, _ := ir.Marshal(wf)
+	if _, err := repo.SaveDraft(ctx, 0, rawIR, "seed and"); err != nil {
+		t.Fatal(err)
+	}
+
+	const bodyCanary = "CONFIDENTIAL_BODY_CANARY_XYZ789"
+	customBody := strings.Repeat("Safe preview intro text. ", 20) + bodyCanary
+	rt.reset()
+
+	dropRec := doUIFormPost(srv, "/test/drop", cookie, csrfTok, url.Values{
+		"mode":       {"custom"},
+		"from_name":  {"PagerDuty"},
+		"from_email": {"alerts@pagerduty.example"},
+		"subject":    {"Database failover"},
+		"body":       {customBody},
+	}, true)
+	if dropRec.Code != http.StatusOK {
+		t.Fatalf("POST /test/drop failed: code=%d body=%.240s", dropRec.Code, dropRec.Body.String())
+	}
+	dropHTML := dropRec.Body.String()
+
+	// 1. Ephemeral integration preview expands {{folder}} -> "Urgent" even though Integration was on Lane 1 before MoveFolder on Lane 2.
+	if !strings.Contains(dropHTML, "Filed into Urgent: Database failover") && !strings.Contains(dropHTML, "Target=Urgent") {
+		t.Fatalf("expected post-pass expanded integration preview with folder=Urgent in chute output, got %.500s", dropHTML)
+	}
+
+	// 2. Body canary MUST NOT appear when include_body is false.
+	if strings.Contains(dropHTML, bodyCanary) {
+		t.Fatal("canary secret from custom email body leaked when include_body=false")
+	}
+
+	// 3. INV-3: Test drop enqueues ZERO integration_deliveries rows and makes ZERO outbound HTTP calls.
+	pending, err := repo.CountPendingDeliveries(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics, err := database.AdminMetrics(ctx, time.Unix(0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var totalSent, totalFailed int64
+	for _, m := range metrics {
+		totalSent += m.DeliveriesSent
+		totalFailed += m.DeliveriesFailed
+	}
+	if pending != 0 || totalSent != 0 || totalFailed != 0 || rt.callCount() != 0 {
+		t.Fatalf("INV-3: /test/drop must enqueue zero deliveries and send zero HTTP requests: pending=%d sent=%d failed=%d http=%d",
+			pending, totalSent, totalFailed, rt.callCount())
+	}
+
+	// 4. Emits \x1f-delimited data-step-lanes="b1\x1fb2" on the TypeAnd trace step.
+	foundAndStep := false
+	gotStepLanes := ""
+	walkHTML(parseHTMLDoc(t, dropHTML), func(n *html.Node) {
+		if n.Type != html.ElementNode {
+			return
+		}
+		if nid, ok := htmlAttr(n, "data-step-node"); ok && nid == "n_and" {
+			foundAndStep = true
+			gotStepLanes, _ = htmlAttr(n, "data-step-lanes")
+		}
+	})
+	if !foundAndStep {
+		t.Fatal("expected trace step element with data-step-node=\"n_and\"")
+	}
+	if gotStepLanes != "b1\x1fb2" {
+		t.Fatalf("expected data-step-lanes=%q on TypeAnd trace step, got %q", "b1\x1fb2", gotStepLanes)
+	}
+
+	// 5. Even if node sets IncludeBody=true, server IntegrationAllowBody=false still suppresses body canary.
+	wf.Nodes["n_int"].Integration.IncludeBody = true
+	rawIR2, _ := ir.Marshal(wf)
+	dr, _ := repo.Draft(ctx)
+	if _, err := repo.SaveDraft(ctx, dr.Revision, rawIR2, "enable node include_body"); err != nil {
+		t.Fatal(err)
+	}
+	dropRec2 := doUIFormPost(srv, "/test/drop", cookie, csrfTok, url.Values{
+		"mode":       {"custom"},
+		"from_name":  {"PagerDuty"},
+		"from_email": {"alerts@pagerduty.example"},
+		"subject":    {"Database failover 2"},
+		"body":       {customBody},
+	}, true)
+	if dropRec2.Code != http.StatusOK {
+		t.Fatalf("second POST /test/drop failed: %d", dropRec2.Code)
+	}
+	if strings.Contains(dropRec2.Body.String(), bodyCanary) {
+		t.Fatal("canary body leaked when node include_body=true but server IntegrationAllowBody=false")
+	}
+}
+
+func TestIntegrationsStaticAssetsJSAndCSS(t *testing.T) {
+	// 1. pachinko-ui.js assertions.
+	jsBytes, err := fs.ReadFile(webassets.FS, "static/js/pachinko-ui.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsStr := string(jsBytes)
+
+	// Reads data-step-lanes / stepLanes and splits on \x1f.
+	if !strings.Contains(jsStr, "stepLanes") && !strings.Contains(jsStr, "data-step-lanes") {
+		t.Fatal("pachinko-ui.js must read data-step-lanes / stepLanes for multi-branch And traces")
+	}
+
+	// Extract applyTraceUpTo body and verify .peg-token deduplication per node.
+	applyIdx := strings.Index(jsStr, "function applyTraceUpTo")
+	animIdx := strings.Index(jsStr, "function animateTrace")
+	if applyIdx < 0 || animIdx <= applyIdx {
+		t.Fatal("could not locate applyTraceUpTo in pachinko-ui.js")
+	}
+	applyBody := jsStr[applyIdx:animIdx]
+	if !strings.Contains(applyBody, "stepLanes") && !strings.Contains(applyBody, "data-step-lanes") {
+		t.Fatal("applyTraceUpTo must read stepLanes / data-step-lanes")
+	}
+	hasDedup := strings.Contains(applyBody, `querySelector(".peg-token")`) ||
+		strings.Contains(applyBody, `querySelector('.peg-token')`) ||
+		strings.Contains(applyBody, "seenPeg") ||
+		strings.Contains(applyBody, "seenNode") ||
+		strings.Contains(applyBody, "tokenByNode") ||
+		strings.Contains(applyBody, "pegTokens") ||
+		regexp.MustCompile(`\b(seen|visited|tokens)\s*\[`).MatchString(applyBody)
+	if !hasDedup {
+		t.Fatal("applyTraceUpTo must deduplicate .peg-token per node")
+	}
+
+	// Extract syncBoardFit body and verify horizontal scroll handling when fit-mode clamps at 0.45.
+	fitIdx := strings.Index(jsStr, "function syncBoardFit")
+	obsIdx := strings.Index(jsStr, "function observeBoardFit")
+	if fitIdx < 0 || obsIdx <= fitIdx {
+		t.Fatal("could not locate syncBoardFit in pachinko-ui.js")
+	}
+	fitBody := jsStr[fitIdx:obsIdx]
+	if !strings.Contains(fitBody, "0.45") {
+		t.Fatal("syncBoardFit must retain 0.45 minimum scale clamp")
+	}
+	handlesClampScroll := strings.Contains(fitBody, "overflowX") ||
+		strings.Contains(fitBody, "overflow") ||
+		strings.Contains(fitBody, "scroll") ||
+		strings.Contains(fitBody, "clamped") ||
+		strings.Contains(fitBody, "scale <= 0.45") ||
+		strings.Contains(fitBody, "scale === 0.45") ||
+		regexp.MustCompile(`(scaledW|naturalW\s*\*\s*scale)[^;\n]*>\s*avail`).MatchString(fitBody)
+	if !handlesClampScroll {
+		t.Fatal("syncBoardFit must handle horizontal scroll when fit-mode scale clamps at 0.45")
+	}
+
+	// 2. Embedded CSS defines --and and --int tokens.
+	cssFiles, err := fs.Glob(webassets.FS, "static/css/*.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var allCSS strings.Builder
+	for _, p := range cssFiles {
+		b, err := fs.ReadFile(webassets.FS, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		allCSS.Write(b)
+		allCSS.WriteByte('\n')
+	}
+	cssText := allCSS.String()
+	for _, token := range []string{"--and:", "--int:"} {
+		if !strings.Contains(cssText, token) {
+			t.Fatalf("expected CSS custom property %s defined in static/css/*.css", token)
+		}
+	}
+}
+
+func TestActivityDeliveryBadgesSafeExternalURLsAndUndoNote(t *testing.T) {
+	srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, nil)
+	ctx := context.Background()
+	user, cookie, _ := seedNamedUser(t, database, sessions, "act-badges", false)
+	repo := database.ForUser(user.ID)
+
+	// Publish a workflow version so foreign keys on intents/deliveries are valid.
+	wf, _ := ir.Template("boss_jev")
+	rawIR, _ := ir.Marshal(wf)
+	rev, err := repo.SaveDraft(ctx, 0, rawIR, "init")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ver, err := repo.PublishDraft(ctx, rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	conn := seedConnectionDirect(t, database, ks, reg, user.ID, "jira", "Ops Jira", integration.ConnectionInput{
+		SiteHost: "acme.atlassian.net",
+		Email:    "bot@acme.com",
+		APIToken: config.Secret("ACT_JIRA_SECRET"),
+	})
+
+	if _, err := repo.CreateIntent(ctx, db.Intent{
+		ImmutableMsgID:    "msg-act-1",
+		WorkflowVersionID: ver.ID,
+		InternetMessageID: "<act-1@ex>",
+		Status:            db.IntentPlanned,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := repo.CompleteIntentWithDecision(ctx, db.CompleteIntentInput{
+		ImmutableMsgID:    "msg-act-1",
+		WorkflowVersionID: ver.ID,
+		Decision: db.Decision{
+			ImmutableMsgID:      "msg-act-1",
+			FinalImmutableMsgID: "msg-act-1",
+			InternetMessageID:   "<act-1@ex>",
+			WorkflowVersionID:   ver.ID,
+			Sender:              "alerts@vendor.example",
+			Subject:             "Outage notification",
+			DestinationFolder:   "Urgent",
+			PreActionJSON:       []byte(`{"parent_folder_id":"fld-inbox"}`),
+			DryRun:              false,
+			Source:              "delta",
+		},
+		Deliveries: []db.NewIntegrationDelivery{
+			{ID: "del_ok", NodeID: "n_ok", ConnectionID: conn.ID, PayloadCiphertext: []byte("ct")},
+			{ID: "del_retry", NodeID: "n_retry", ConnectionID: conn.ID, PayloadCiphertext: []byte("ct")},
+			{ID: "del_fail", NodeID: "n_fail", ConnectionID: conn.ID, PayloadCiphertext: []byte("ct")},
+			{ID: "del_js", NodeID: "n_js", ConnectionID: conn.ID, PayloadCiphertext: []byte("ct")},
+			{ID: "del_http", NodeID: "n_http", ConnectionID: conn.ID, PayloadCiphertext: []byte("ct")},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := database.MarkDeliveryDelivered(ctx, "del_ok", "https://acme.atlassian.net/browse/OPS-42"); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.MarkDeliveryRetry(ctx, "del_retry", time.Now().Add(time.Minute), "webhook returned HTTP 503"); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.MarkDeliveryRetry(ctx, "del_retry", time.Now().Add(2*time.Minute), "webhook returned HTTP 503"); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.MarkDeliveryFailed(ctx, "del_fail", "jira returned HTTP 403"); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.MarkDeliveryDelivered(ctx, "del_js", "javascript:alert(1)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.MarkDeliveryDelivered(ctx, "del_http", "http://insecure.example.com/browse/OPS-99"); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := doUIRequest(srv, http.MethodGet, "/activity", cookie, "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /activity failed: %d", rec.Code)
+	}
+	htmlStr := rec.Body.String()
+
+	// 1. Delivery status badges and scrubbed error.
+	for _, want := range []string{"Delivered", "Retrying (2/5)", "Failed", "jira returned HTTP 403"} {
+		if !strings.Contains(htmlStr, want) {
+			t.Fatalf("expected %q in GET /activity HTML", want)
+		}
+	}
+
+	// 2. Safe https:// external_url rendered with target="_blank" and rel containing noopener & noreferrer;
+	// non-https:// (javascript:, http://) MUST NOT render as links.
+	foundSafeLink := false
+	walkHTML(parseHTMLDoc(t, htmlStr), func(n *html.Node) {
+		if n.Type != html.ElementNode || n.Data != "a" {
+			return
+		}
+		href, ok := htmlAttr(n, "href")
+		if !ok {
+			return
+		}
+		lowHref := strings.ToLower(strings.TrimSpace(href))
+		if strings.HasPrefix(lowHref, "javascript:") || strings.Contains(lowHref, "insecure.example.com") {
+			t.Fatalf("forbidden unsafe external_url rendered as <a href=%q>", href)
+		}
+		if href == "https://acme.atlassian.net/browse/OPS-42" {
+			foundSafeLink = true
+			target, _ := htmlAttr(n, "target")
+			rel, _ := htmlAttr(n, "rel")
+			if target != "_blank" {
+				t.Fatalf("external_url link must set target=\"_blank\", got %q", target)
+			}
+			relTokens := strings.Fields(strings.ToLower(rel))
+			hasNoopener, hasNoreferrer := false, false
+			for _, tok := range relTokens {
+				if tok == "noopener" {
+					hasNoopener = true
+				}
+				if tok == "noreferrer" {
+					hasNoreferrer = true
+				}
+			}
+			if !hasNoopener || !hasNoreferrer {
+				t.Fatalf("external_url link must set rel=\"noopener noreferrer\", got %q", rel)
+			}
+		}
+	})
+	if !foundSafeLink {
+		t.Fatal("expected Go-validated https:// external_url link for OPS-42 on /activity")
+	}
+	if strings.Contains(strings.ToLower(htmlStr), "javascript:alert(1)") || strings.Contains(htmlStr, "http://insecure.example.com") {
+		t.Fatal("unsafe non-https external_url must be suppressed from /activity HTML")
+	}
+
+	// 3. Undo UI notes that mailbox moves undo while sent external actions/integrations do not reverse.
+	lowerHTML := strings.ToLower(htmlStr)
+	hasExternalNote := (strings.Contains(lowerHTML, "external") || strings.Contains(lowerHTML, "integration")) &&
+		(strings.Contains(lowerHTML, "do not reverse") || strings.Contains(lowerHTML, "cannot be undone") ||
+			strings.Contains(lowerHTML, "not reversed") || strings.Contains(lowerHTML, "are not undone") ||
+			strings.Contains(lowerHTML, "won't be undone") || strings.Contains(lowerHTML, "not reverse"))
+	if !hasExternalNote {
+		t.Fatal("expected Activity Undo UI note stating mailbox moves undo while sent external actions do not reverse")
+	}
+}
+
+func TestSanitizeTSVCellLeadingWhitespaceAndHTTPExport(t *testing.T) {
+	// Direct unit tests for sanitizeTSVCell.
+	dangerous := []string{
+		"=SUM(A1)",
+		"=HYPERLINK(\"https://evil.example\",\"click\")",
+		"  \"=1+1",
+		"\uFEFF=1+1",
+		"  =SUM(A1)",
+		"\t+cmd|' /C calc'!A0",
+		" -1+1",
+		" @HYPERLINK(\"https://evil.example\")",
+		"\r\n  =1+1",
+		"   \t -2+3",
+	}
+	for _, in := range dangerous {
+		got := sanitizeTSVCell(in)
+		if !strings.HasPrefix(got, "'") {
+			t.Fatalf("sanitizeTSVCell(%q) = %q; must neutralize formula prefix with leading '", in, got)
+		}
+		if strings.ContainsAny(got, "\t\r\n") {
+			t.Fatalf("sanitizeTSVCell(%q) = %q; must strip tabs and newlines", in, got)
+		}
+		if strings.ContainsRune(got, '\uFEFF') {
+			t.Fatalf("sanitizeTSVCell(%q) = %q; must strip UTF-8 BOM", in, got)
+		}
+	}
+
+	safe := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"Hello world", "Hello world"},
+		{"  normal text", "  normal text"},
+		{"a\tb\nc", "a b c"},
+	}
+	for _, tc := range safe {
+		got := sanitizeTSVCell(tc.in)
+		if got != tc.want {
+			t.Fatalf("sanitizeTSVCell(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// HTTP export test via GET /activity?format=tsv.
+	srv, database, sessions, _ := newTestServer(t, false)
+	ctx := context.Background()
+	user, cookie, _ := seedNamedUser(t, database, sessions, "tsv-ws", false)
+	repo := database.ForUser(user.ID)
+
+	subjects := []string{"  =SUM(A1)", "\t+cmd", " -1+1", " @HYPERLINK"}
+	for i, subj := range subjects {
+		if _, err := repo.InsertDecision(ctx, db.Decision{
+			ImmutableMsgID:    fmt.Sprintf("tsv-%d", i),
+			Sender:            "sender@example.com",
+			Subject:           subj,
+			DestinationFolder: "Receipts",
+			DryRun:            true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tsvRec := doUIRequest(srv, http.MethodGet, "/activity?format=tsv", cookie, "", nil)
+	if tsvRec.Code != http.StatusOK {
+		t.Fatalf("GET /activity?format=tsv failed: %d", tsvRec.Code)
+	}
+	lines := strings.Split(strings.TrimSpace(tsvRec.Body.String()), "\n")
+	if len(lines) != len(subjects)+1 {
+		t.Fatalf("expected %d TSV lines (header + rows), got %d:\n%s", len(subjects)+1, len(lines), tsvRec.Body.String())
+	}
+	for _, line := range lines[1:] {
+		cols := strings.Split(line, "\t")
+		if len(cols) < 3 {
+			t.Fatalf("unexpected TSV row: %q", line)
+		}
+		if !strings.HasPrefix(cols[2], "'") {
+			t.Fatalf("TSV subject column %q was not formula-neutralized with leading '", cols[2])
+		}
+	}
+}
+
+func TestAdminDeliveriesMetricsAndKillSwitchINV8(t *testing.T) {
+	srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, nil)
+	ctx := context.Background()
+
+	adminUser, adminCookie, adminCSRF := seedNamedUser(t, database, sessions, "admin-ks", true)
+	userA, _, _ := seedNamedUser(t, database, sessions, "usera-ks", false)
+	userB, _, _ := seedNamedUser(t, database, sessions, "userb-ks", false)
+	userC, _, _ := seedNamedUser(t, database, sessions, "userc-ks", false)
+	_ = adminUser
+
+	// Enable sorting for User A and User B; leave User C with sorting_enabled=false but active connection.
+	if err := database.ForUser(userA.ID).SetSortingEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.ForUser(userB.ID).SetSortingEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		canarySecretURL = "CANARYADMINSLACKSECRET777"
+		canarySubject   = "CANARY_ADMIN_EMAIL_SUBJECT_777"
+		canaryErrStr    = "CANARY_ADMIN_DELIVERY_ERR_777"
+	)
+
+	connA1 := seedConnectionDirect(t, database, ks, reg, userA.ID, "slack", "A Slack 1", integration.ConnectionInput{
+		URL: config.Secret("https://hooks.slack.com/triggers/T1/B1/" + canarySecretURL),
+	})
+	connA2 := seedConnectionDirect(t, database, ks, reg, userA.ID, "slack", "A Slack 2", integration.ConnectionInput{
+		URL: config.Secret("https://hooks.slack.com/triggers/T1/B2/SECOND222"),
+	})
+	connB1 := seedConnectionDirect(t, database, ks, reg, userB.ID, "slack", "B Slack 1", integration.ConnectionInput{
+		URL: config.Secret("https://hooks.slack.com/triggers/T2/B1/USERB333"),
+	})
+	connC1 := seedConnectionDirect(t, database, ks, reg, userC.ID, "slack", "C Slack 1", integration.ConnectionInput{
+		URL: config.Secret("https://hooks.slack.com/triggers/T3/B1/USERC444"),
+	})
+
+	// Seed 2 delivered + 1 failed delivery for User A so AdminMetrics has DeliveriesSent=2, DeliveriesFailed=1.
+	wf, _ := ir.Template("boss_jev")
+	rawIR, _ := ir.Marshal(wf)
+	rev, err := database.ForUser(userA.ID).SaveDraft(ctx, 0, rawIR, "init")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ver, err := database.ForUser(userA.ID).PublishDraft(ctx, rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = database.ForUser(userA.ID).CreateIntent(ctx, db.Intent{
+		ImmutableMsgID:    "msg-adm-1",
+		WorkflowVersionID: ver.ID,
+		InternetMessageID: "<adm-1@ex>",
+		Status:            db.IntentPlanned,
+	})
+	if err := database.ForUser(userA.ID).CompleteIntentWithDecision(ctx, db.CompleteIntentInput{
+		ImmutableMsgID:    "msg-adm-1",
+		WorkflowVersionID: ver.ID,
+		Decision: db.Decision{
+			ImmutableMsgID:      "msg-adm-1",
+			FinalImmutableMsgID: "msg-adm-1",
+			InternetMessageID:   "<adm-1@ex>",
+			WorkflowVersionID:   ver.ID,
+			Sender:              "secret-sender@example.com",
+			Subject:             canarySubject,
+			DestinationFolder:   "Urgent",
+			DryRun:              false,
+			Source:              "delta",
+		},
+		Deliveries: []db.NewIntegrationDelivery{
+			{ID: "del_adm_1", NodeID: "n1", ConnectionID: connA1.ID, PayloadCiphertext: []byte("ct")},
+			{ID: "del_adm_2", NodeID: "n2", ConnectionID: connA1.ID, PayloadCiphertext: []byte("ct")},
+			{ID: "del_adm_3", NodeID: "n3", ConnectionID: connA2.ID, PayloadCiphertext: []byte("ct")},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = database.MarkDeliveryDelivered(ctx, "del_adm_1", "https://acme.atlassian.net/browse/OPS-1")
+	_ = database.MarkDeliveryDelivered(ctx, "del_adm_2", "https://acme.atlassian.net/browse/OPS-2")
+	_ = database.MarkDeliveryFailed(ctx, "del_adm_3", canaryErrStr)
+
+	// 1. GET /admin displays numeric Deliveries (Sent / Failed) counts only (zero secret URLs, subjects, or error strings).
+	adminRec := doUIRequest(srv, http.MethodGet, "/admin", adminCookie, "", nil)
+	if adminRec.Code != http.StatusOK {
+		t.Fatalf("GET /admin failed: %d", adminRec.Code)
+	}
+	adminHTML := adminRec.Body.String()
+	if !strings.Contains(adminHTML, "Deliveries (Sent / Failed)") || !strings.Contains(adminHTML, "2 / 1") {
+		t.Fatalf("expected 'Deliveries (Sent / Failed)' header and '2 / 1' counts on /admin")
+	}
+	for _, forbidden := range []string{canarySecretURL, canarySubject, canaryErrStr, "secret-sender@example.com"} {
+		if strings.Contains(adminHTML, forbidden) {
+			t.Fatalf("/admin leaked sensitive value %q", forbidden)
+		}
+	}
+
+	// 2. Single-user kill switch pauses BOTH sorting_enabled=false AND all active connections for User A,
+	// leaving User B and User C untouched.
+	singleRec := doUIFormPost(srv, "/admin/kill-switch", adminCookie, adminCSRF, url.Values{
+		"user_id": {userA.ID},
+	}, false)
+	if singleRec.Code != http.StatusSeeOther {
+		t.Fatalf("single-user kill switch expected 303, got %d", singleRec.Code)
+	}
+	uA, _ := database.UserByID(ctx, userA.ID)
+	uB, _ := database.UserByID(ctx, userB.ID)
+	cA1, _ := database.ForUser(userA.ID).GetConnection(ctx, connA1.ID)
+	cA2, _ := database.ForUser(userA.ID).GetConnection(ctx, connA2.ID)
+	cB1, _ := database.ForUser(userB.ID).GetConnection(ctx, connB1.ID)
+	cC1, _ := database.ForUser(userC.ID).GetConnection(ctx, connC1.ID)
+	if uA.SortingEnabled || cA1.Status != db.ConnPaused || cA2.Status != db.ConnPaused {
+		t.Fatalf("single-user kill switch must pause User A sorting and all connections: sorting=%v cA1=%s cA2=%s",
+			uA.SortingEnabled, cA1.Status, cA2.Status)
+	}
+	if !uB.SortingEnabled || cB1.Status != db.ConnActive || cC1.Status != db.ConnActive {
+		t.Fatalf("single-user kill switch must not affect other users: uB.sorting=%v cB1=%s cC1=%s",
+			uB.SortingEnabled, cB1.Status, cC1.Status)
+	}
+
+	// 3. Global kill switch without confirm_kill=1 MUST NOT pause User B or User C.
+	noConfirm := doUIFormPost(srv, "/admin/kill-switch", adminCookie, adminCSRF, nil, false)
+	if noConfirm.Code != http.StatusSeeOther {
+		t.Fatalf("global kill switch without confirm expected 303, got %d", noConfirm.Code)
+	}
+	cB1Check, _ := database.ForUser(userB.ID).GetConnection(ctx, connB1.ID)
+	if cB1Check.Status != db.ConnActive {
+		t.Fatal("global kill switch without confirm_kill=1 must not pause connections")
+	}
+
+	// 4. INV-8: Global kill switch WITH confirm_kill=1 pauses sorting AND ALL active connections globally
+	// (including User C whose sorting_enabled was already false).
+	globalRec := doUIFormPost(srv, "/admin/kill-switch", adminCookie, adminCSRF, url.Values{
+		"confirm_kill": {"1"},
+	}, false)
+	if globalRec.Code != http.StatusSeeOther {
+		t.Fatalf("global kill switch expected 303, got %d", globalRec.Code)
+	}
+	uB2, _ := database.UserByID(ctx, userB.ID)
+	cB1After, _ := database.ForUser(userB.ID).GetConnection(ctx, connB1.ID)
+	cC1After, _ := database.ForUser(userC.ID).GetConnection(ctx, connC1.ID)
+	if uB2.SortingEnabled || cB1After.Status != db.ConnPaused || cC1After.Status != db.ConnPaused {
+		t.Fatalf("INV-8: global kill switch must pause all sorting and all active connections: uB.sorting=%v cB1=%s cC1=%s",
+			uB2.SortingEnabled, cB1After.Status, cC1After.Status)
+	}
+}
+
+func TestIntegrationsEndToEndFlowNoJSAndHTMX(t *testing.T) {
+	for _, htmxMode := range []bool{false, true} {
+		modeName := "no_js"
+		if htmxMode {
+			modeName = "htmx4"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			srv, database, sessions, _, _, _, rt := newTestServerWithIntegration(t, false, false, nil)
+			ctx := context.Background()
+			user, cookie, csrfTok := seedNamedUser(t, database, sessions, "e2e-"+modeName, false)
+			repo := database.ForUser(user.ID)
+
+			assertBoardPost := func(rec *httptest.ResponseRecorder, step string) string {
+				t.Helper()
+				if htmxMode {
+					if rec.Code != http.StatusOK {
+						t.Fatalf("[%s] %s expected 200 partial, got %d body=%.200s", modeName, step, rec.Code, rec.Body.String())
+					}
+					body := rec.Body.String()
+					if strings.Contains(strings.ToLower(body), "<!doctype html") || !strings.Contains(body, `id="board-fragment"`) {
+						t.Fatalf("[%s] %s expected #board-fragment partial without doctype", modeName, step)
+					}
+					return body
+				}
+				if rec.Code != http.StatusSeeOther {
+					t.Fatalf("[%s] %s expected 303 redirect, got %d body=%.200s", modeName, step, rec.Code, rec.Body.String())
+				}
+				followed := followIfRedirect(srv, rec, cookie)
+				if followed.Code != http.StatusOK {
+					t.Fatalf("[%s] %s redirect follow failed: %d", modeName, step, followed.Code)
+				}
+				return followed.Body.String()
+			}
+
+			// 1. Create Slack connection on /integrations.
+			intHTML := doUIRequest(srv, http.MethodGet, "/integrations", cookie, "", nil).Body.String()
+			slForm := findProviderCreateForm(t, intHTML, "slack")
+			slVals := slForm.defaultValues()
+			slVals.Del("csrf_token")
+			slVals.Set("provider", "slack")
+			slForm.setField(slVals, []string{"name"}, "E2E Slack")
+			slForm.setField(slVals, []string{"url", "trigger_url", "webhook_url"}, "https://hooks.slack.com/triggers/T1/B1/E2EFLOW123")
+			createRec := doUIFormPost(srv, "/integrations", cookie, csrfTok, slVals, htmxMode)
+			if createRec.Code != http.StatusSeeOther && createRec.Code != http.StatusOK && createRec.Code != http.StatusCreated {
+				t.Fatalf("[%s] create connection failed: %d", modeName, createRec.Code)
+			}
+			conns, _ := repo.ListConnections(ctx)
+			if len(conns) != 1 {
+				t.Fatalf("[%s] expected 1 connection, got %d", modeName, len(conns))
+			}
+
+			// 2. Initialize board & load empty template.
+			_ = doUIRequest(srv, http.MethodGet, "/", cookie, "", nil)
+			dr, _ := repo.Draft(ctx)
+			assertBoardPost(doUIFormPost(srv, "/templates/load", cookie, csrfTok, url.Values{
+				"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+				"template":       {"empty"},
+			}, htmxMode), "load empty")
+
+			// 3. Add root And node.
+			dr, _ = repo.Draft(ctx)
+			assertBoardPost(doUIFormPost(srv, "/draft/nodes", cookie, csrfTok, url.Values{
+				"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+				"parent_id":      {""},
+				"branch_id":      {""},
+				"kind":           {"and"},
+			}, htmxMode), "add and")
+
+			dr, _ = repo.Draft(ctx)
+			wf, _ := ir.Parse(dr.IRJSON)
+			andID := wf.RootID
+
+			// 4. Add a 3rd branch, then delete it back to 2 branches.
+			assertBoardPost(doUIFormPost(srv, "/draft/nodes/"+string(andID)+"/branches", cookie, csrfTok, url.Values{
+				"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+				"op":             {"add"},
+				"label":          {"Temp lane"},
+			}, htmxMode), "add branch")
+
+			dr, _ = repo.Draft(ctx)
+			wf, _ = ir.Parse(dr.IRJSON)
+			tempBranchID := wf.Nodes[andID].And.Branches[2].ID
+			assertBoardPost(doUIFormPost(srv, "/draft/nodes/"+string(andID)+"/branches", cookie, csrfTok, url.Values{
+				"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+				"op":             {"delete"},
+				"branch_id":      {tempBranchID},
+			}, htmxMode), "delete branch")
+
+			// 5. Add Integration on branch 0 and Action (MoveFolder("Escalations")) on branch 1.
+			dr, _ = repo.Draft(ctx)
+			wf, _ = ir.Parse(dr.IRJSON)
+			b0 := wf.Nodes[andID].And.Branches[0].ID
+			b1 := wf.Nodes[andID].And.Branches[1].ID
+
+			assertBoardPost(doUIFormPost(srv, "/draft/nodes", cookie, csrfTok, url.Values{
+				"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+				"parent_id":      {string(andID)},
+				"branch_id":      {b0},
+				"kind":           {"integration"},
+			}, htmxMode), "add integration")
+
+			dr, _ = repo.Draft(ctx)
+			wf, _ = ir.Parse(dr.IRJSON)
+			intID := wf.Nodes[andID].And.Branches[0].NextID
+			assertBoardPost(doUIFormPost(srv, "/draft/nodes/"+string(intID), cookie, csrfTok, url.Values{
+				"draft_revision":   {strconv.FormatInt(dr.Revision, 10)},
+				"title":            {"Notify Escalations"},
+				"connection_id":    {conns[0].ID},
+				"title_template":   {"Esc: {{subject}}"},
+				"message_template": {"Folder={{folder}}"},
+			}, htmxMode), "update integration")
+
+			dr, _ = repo.Draft(ctx)
+			assertBoardPost(doUIFormPost(srv, "/draft/nodes", cookie, csrfTok, url.Values{
+				"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+				"parent_id":      {string(andID)},
+				"branch_id":      {b1},
+				"kind":           {"action"},
+			}, htmxMode), "add action")
+
+			dr, _ = repo.Draft(ctx)
+			wf, _ = ir.Parse(dr.IRJSON)
+			actID := wf.Nodes[andID].And.Branches[1].NextID
+			assertBoardPost(doUIFormPost(srv, "/draft/nodes/"+string(actID), cookie, csrfTok, url.Values{
+				"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+				"title":          {"Move to Escalations"},
+				"placement":      {"move_folder"},
+				"folder":         {"Escalations"},
+			}, htmxMode), "update action")
+
+			// 6. Test drop in Chute: post-pass preview expands {{folder}} -> Escalations, zero HTTP calls.
+			rt.reset()
+			dropHTML := assertBoardPost(doUIFormPost(srv, "/test/drop", cookie, csrfTok, url.Values{
+				"mode":       {"custom"},
+				"from_name":  {"VP"},
+				"from_email": {"vp@example.com"},
+				"subject":    {"P0 Incident"},
+				"body":       {"Please escalate."},
+			}, htmxMode), "test drop")
+			if !strings.Contains(dropHTML, "Folder=Escalations") {
+				t.Fatalf("[%s] expected post-pass expanded preview 'Folder=Escalations' in chute HTML", modeName)
+			}
+			if rt.callCount() != 0 {
+				t.Fatalf("[%s] test drop must make zero outbound HTTP calls, got %d", modeName, rt.callCount())
+			}
+
+			// 7. Publish draft -> active version saved cleanly.
+			dr, _ = repo.Draft(ctx)
+			assertBoardPost(doUIFormPost(srv, "/workflow/publish", cookie, csrfTok, url.Values{
+				"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+			}, htmxMode), "publish")
+
+			activeVer, err := repo.ActiveVersion(ctx)
+			if err != nil || !activeVer.IsActive {
+				t.Fatalf("[%s] expected active published workflow version, err=%v", modeName, err)
+			}
+		})
+	}
+}
+
+func TestWorkflowPublishRevisionTOCTOU409(t *testing.T) {
+	srv, database, sessions, _ := newTestServer(t, false)
+	ctx := context.Background()
+	user, cookie, csrfTok := seedNamedUser(t, database, sessions, "publish-toctou", false)
+	repo := database.ForUser(user.ID)
+
+	// Load board to initialize draft at revision 1, then advance to revision 2.
+	if rec := doUIRequest(srv, http.MethodGet, "/", cookie, "", nil); rec.Code != http.StatusOK {
+		t.Fatalf("GET / failed: %d", rec.Code)
+	}
+	if rec := doUIFormPost(srv, "/templates/load", cookie, csrfTok, url.Values{
+		"template":       {"boss_jev"},
+		"draft_revision": {"1"},
+	}, false); rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /templates/load failed: %d", rec.Code)
+	}
+	dr, err := repo.Draft(ctx)
+	if err != nil || dr.Revision != 2 {
+		t.Fatalf("expected draft revision 2, got %+v err=%v", dr, err)
+	}
+
+	// Stale (< current) and future (> current) draft_revision MUST fail closed with 409 and publish nothing.
+	for _, tc := range []struct {
+		name string
+		rev  string
+	}{
+		{"stale_revision", "1"},
+		{"future_revision", "99"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doUIFormPost(srv, "/workflow/publish", cookie, csrfTok, url.Values{
+				"draft_revision": {tc.rev},
+			}, false)
+			if rec.Code != http.StatusConflict {
+				t.Fatalf("POST /workflow/publish(%s=%s) = %d, want 409", tc.name, tc.rev, rec.Code)
+			}
+			if _, aErr := repo.ActiveVersion(ctx); !errors.Is(aErr, db.ErrNotFound) {
+				t.Fatalf("publish with %s must not activate a version, got err=%v", tc.name, aErr)
+			}
+		})
+	}
+
+	// Matching draft_revision succeeds and publishes version 1.
+	okRec := doUIFormPost(srv, "/workflow/publish", cookie, csrfTok, url.Values{
+		"draft_revision": {"2"},
+	}, false)
+	if okRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /workflow/publish(current=2) = %d, want 303", okRec.Code)
+	}
+	ver, err := repo.ActiveVersion(ctx)
+	if err != nil || !ver.IsActive || ver.VersionNum != 1 {
+		t.Fatalf("expected active v1 after valid publish, got %+v err=%v", ver, err)
+	}
+}
+
+func TestIntegrationsCreate422PreservesNonSecretFieldsNeverSecrets(t *testing.T) {
+	srv, database, sessions, _, _, _, _ := newTestServerWithIntegration(t, false, false, nil)
+	_, cookie, csrfTok := seedNamedUser(t, database, sessions, "create-422", false)
+
+	t.Run("webhook_422_preserves_name_never_url_or_bearer", func(t *testing.T) {
+		const (
+			submittedName   = "Preserved Webhook Name"
+			canarySecretURL = "canary-create422-url-marker-001"
+			canaryBearer    = "canary-create422-bearer-marker-002"
+		)
+		rec := doUIFormPost(srv, "/integrations", cookie, csrfTok, url.Values{
+			"provider":     {"webhook"},
+			"name":         {submittedName},
+			"url":          {"http://hooks.example.com/" + canarySecretURL},
+			"auth_mode":    {"bearer"},
+			"bearer_token": {canaryBearer},
+		}, false)
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("expected 422 on invalid webhook URL, got %d", rec.Code)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, `value="`+submittedName+`"`) {
+			t.Fatalf("expected 422 form to preserve submitted name %q", submittedName)
+		}
+		for _, secret := range []string{canarySecretURL, canaryBearer} {
+			if strings.Contains(body, secret) {
+				t.Fatalf("422 response echoed secret %q", secret)
+			}
+		}
+	})
+
+	t.Run("jira_422_preserves_name_site_email_never_api_token", func(t *testing.T) {
+		const (
+			submittedName  = "Preserved Jira Name"
+			submittedHost  = "not-atlassian.example.com"
+			submittedEmail = "ops-bot@acme.example"
+			submittedValue = "jira-marker-aaa-bbb"
+		)
+		rec := doUIFormPost(srv, "/integrations", cookie, csrfTok, url.Values{
+			"provider":  {"jira"},
+			"name":      {submittedName},
+			"site_host": {submittedHost},
+			"email":     {submittedEmail},
+			"api_token": {submittedValue},
+		}, false)
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("expected 422 on invalid Jira host, got %d", rec.Code)
+		}
+		body := rec.Body.String()
+		for _, want := range []string{
+			`value="` + submittedName + `"`,
+			`value="` + submittedHost + `"`,
+			`value="` + submittedEmail + `"`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("expected 422 form to preserve %s", want)
+			}
+		}
+		if strings.Contains(body, submittedValue) {
+			t.Fatalf("422 response echoed Jira API token %q", submittedValue)
+		}
+	})
+}
+
+func TestAndNodeEditWithTwoPlacementLanesSavesDraftPublishRejects422(t *testing.T) {
+	srv, database, sessions, _ := newTestServer(t, false)
+	ctx := context.Background()
+	user, cookie, csrfTok := seedNamedUser(t, database, sessions, "and-two-lanes", false)
+	repo := database.ForUser(user.ID)
+
+	wf := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "n_and",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"n_and": {
+				ID:    "n_and",
+				Type:  ir.TypeAnd,
+				Title: "Parallel lanes",
+				And: &ir.And{
+					Branches: []ir.AndBranch{
+						{ID: "b1", Label: "Lane One", NextID: "n_act1"},
+						{ID: "b2", Label: "Lane Two", NextID: "n_act2"},
+					},
+				},
+			},
+			"n_act1": {
+				ID:     "n_act1",
+				Type:   ir.TypeAction,
+				Title:  "Move to Urgent",
+				Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Urgent"},
+			},
+			"n_act2": {
+				ID:     "n_act2",
+				Type:   ir.TypeAction,
+				Title:  "Move to Finance",
+				Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Finance"},
+			},
+		},
+	}
+	rawIR, err := ir.Marshal(wf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.SaveDraft(ctx, 0, rawIR, "seed two placement lanes"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-HTMX edit of the And node title & branch label saves cleanly (303) and renders non-blocking checklist banner on redirect.
+	dr, err := repo.Draft(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noJSRec := doUIFormPost(srv, "/draft/nodes/n_and", cookie, csrfTok, url.Values{
+		"draft_revision":  {strconv.FormatInt(dr.Revision, 10)},
+		"title":           {"Parallel lanes renamed"},
+		"branch_id":       {"b1", "b2"},
+		"branch_label_b1": {"Urgent lane"},
+		"branch_label_b2": {"Finance lane"},
+	}, false)
+	if noJSRec.Code != http.StatusSeeOther {
+		t.Fatalf("non-HTMX And node edit with 2 placement lanes = %d, want 303; body=%.240s", noJSRec.Code, noJSRec.Body.String())
+	}
+	boardPage := followIfRedirect(srv, noJSRec, cookie)
+	if boardPage.Code != http.StatusOK || !strings.Contains(strings.ToLower(boardPage.Body.String()), "at most one lane") {
+		t.Fatalf("expected non-blocking placement checklist banner after non-HTMX And edit: code=%d body=%.300s", boardPage.Code, boardPage.Body.String())
+	}
+
+	// HTMX edit of the And node title & branch label also saves cleanly (200) with non-blocking checklist banner.
+	dr, err = repo.Draft(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	htmxRec := doUIFormPost(srv, "/draft/nodes/n_and", cookie, csrfTok, url.Values{
+		"draft_revision":  {strconv.FormatInt(dr.Revision, 10)},
+		"title":           {"Parallel lanes HTMX"},
+		"branch_id":       {"b1", "b2"},
+		"branch_label_b1": {"Urgent lane v2"},
+		"branch_label_b2": {"Finance lane v2"},
+	}, true)
+	if htmxRec.Code != http.StatusOK {
+		t.Fatalf("HTMX And node edit with 2 placement lanes = %d, want 200; body=%.240s", htmxRec.Code, htmxRec.Body.String())
+	}
+	if !strings.Contains(strings.ToLower(htmxRec.Body.String()), "at most one lane") {
+		t.Fatalf("expected non-blocking placement checklist banner after HTMX And edit, got %.300s", htmxRec.Body.String())
+	}
+
+	// Verify saved draft reflects the updated And title and branch labels.
+	dr, err = repo.Draft(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedWF, err := ir.Parse(dr.IRJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedAnd := savedWF.Nodes["n_and"]
+	if savedAnd == nil || savedAnd.Title != "Parallel lanes HTMX" ||
+		savedAnd.And.Branches[0].Label != "Urgent lane v2" || savedAnd.And.Branches[1].Label != "Finance lane v2" {
+		t.Fatalf("saved And node = %+v, want updated title and branch labels", savedAnd)
+	}
+
+	// Publish gate still strictly rejects the 2-placement-lanes draft with 422.
+	pubRec := doUIFormPost(srv, "/workflow/publish", cookie, csrfTok, url.Values{
+		"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+	}, false)
+	if pubRec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("POST /workflow/publish on 2-placement-lanes draft = %d, want 422", pubRec.Code)
+	}
+	if _, aErr := repo.ActiveVersion(ctx); !errors.Is(aErr, db.ErrNotFound) {
+		t.Fatalf("rejected publish must not create an active workflow version, got err=%v", aErr)
 	}
 }

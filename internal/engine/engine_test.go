@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -501,4 +503,464 @@ func FuzzBuildMarkedText(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestAndMultiBranchOrderAndPlannedIntegrations(t *testing.T) {
+	w := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "r",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"r": {
+				ID: "r", Type: ir.TypeRule, Title: "From pager",
+				Rule: &ir.Rule{Field: ir.FieldFrom, Value: "pager@example.com", YesNextID: "and1", NoNextID: ""},
+			},
+			"and1": {
+				ID: "and1", Type: ir.TypeAnd, Title: "Notify & File",
+				And: &ir.And{Branches: []ir.AndBranch{
+					{ID: "b_slack", Label: "Ping Slack", NextID: "int1"},
+					{ID: "b_jira", Label: "Open Ticket", NextID: "int2"},
+					{ID: "b_file", Label: "Move to Alerts", NextID: "act_move"},
+				}},
+			},
+			"int1": {
+				ID: "int1", Type: ir.TypeIntegration, Title: "Post to #ops",
+				Integration: &ir.Integration{
+					ConnectionID:    "conn_slack",
+					TitleTemplate:   "Alert: {{subject}}",
+					MessageTemplate: "From {{from}}",
+					IncludeBody:     false,
+					Params:          map[string]string{"channel": "ops"},
+				},
+			},
+			"int2": {
+				ID: "int2", Type: ir.TypeIntegration, Title: "Create Jira Issue",
+				Integration: &ir.Integration{
+					ConnectionID:    "conn_jira",
+					TitleTemplate:   "INC: {{subject}}",
+					MessageTemplate: "Details",
+					IncludeBody:     true,
+					Params:          map[string]string{"project": "IT", "priority": "High"},
+				},
+			},
+			"act_move": {
+				ID: "act_move", Type: ir.TypeAction, Title: "Move Alerts",
+				Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Alerts", Category: "Ops", Flag: true},
+			},
+		},
+	}
+
+	res := mustTrace(t, w, Email{FromAddress: "pager@example.com", Subject: "DB latency spike"}, Deps{})
+
+	// Verify deterministic left-to-right visit order and And step BranchIDs.
+	gotStepIDs := make([]ir.NodeID, 0, len(res.Steps))
+	for _, s := range res.Steps {
+		gotStepIDs = append(gotStepIDs, s.NodeID)
+	}
+	wantStepIDs := []ir.NodeID{"r", "and1", "int1", "int2", "act_move"}
+	if !slices.Equal(gotStepIDs, wantStepIDs) {
+		t.Fatalf("step order = %v, want %v", gotStepIDs, wantStepIDs)
+	}
+	andStep := res.Steps[1]
+	if andStep.NodeType != ir.TypeAnd {
+		t.Fatalf("and step NodeType = %q, want %q", andStep.NodeType, ir.TypeAnd)
+	}
+	if !slices.Equal(andStep.BranchIDs, []string{"b_slack", "b_jira", "b_file"}) {
+		t.Fatalf("and step BranchIDs = %v, want [b_slack b_jira b_file]", andStep.BranchIDs)
+	}
+
+	// Verify planned integrations collected in deterministic left-to-right order.
+	if len(res.Effects.Integrations) != 2 {
+		t.Fatalf("planned integrations = %d, want 2: %+v", len(res.Effects.Integrations), res.Effects.Integrations)
+	}
+	p0, p1 := res.Effects.Integrations[0], res.Effects.Integrations[1]
+	if p0.NodeID != "int1" || p0.Title != "Post to #ops" || p0.ConnectionID != "conn_slack" ||
+		p0.TitleTemplate != "Alert: {{subject}}" || p0.MessageTemplate != "From {{from}}" ||
+		p0.IncludeBody || p0.Params["channel"] != "ops" || p0.MatchedPath == "" {
+		t.Fatalf("first PlannedIntegration = %+v", p0)
+	}
+	if p1.NodeID != "int2" || p1.Title != "Create Jira Issue" || p1.ConnectionID != "conn_jira" ||
+		p1.TitleTemplate != "INC: {{subject}}" || p1.MessageTemplate != "Details" ||
+		!p1.IncludeBody || p1.Params["project"] != "IT" || p1.Params["priority"] != "High" || p1.MatchedPath == "" {
+		t.Fatalf("second PlannedIntegration = %+v", p1)
+	}
+	if p0.MatchedPath == p1.MatchedPath {
+		t.Fatalf("expected distinct MatchedPath values for different lanes, both got %q", p0.MatchedPath)
+	}
+
+	// Params must be cloned so mutating Result never mutates workflow.
+	res.Effects.Integrations[0].Params["channel"] = "mutated"
+	res.Effects.Integrations[0].Params["injected"] = "bad"
+	if w.Nodes["int1"].Integration.Params["channel"] != "ops" || len(w.Nodes["int1"].Integration.Params) != 1 {
+		t.Fatalf("Trace aliased Integration.Params into workflow: %+v", w.Nodes["int1"].Integration.Params)
+	}
+
+	// Verify PlannedIntegration wire JSON contract.
+	raw, err := json.Marshal(p1)
+	if err != nil {
+		t.Fatalf("marshal PlannedIntegration: %v", err)
+	}
+	var wire map[string]any
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"node_id", "title", "connection_id", "title_template", "message_template", "include_body", "params", "matched_path"} {
+		if _, ok := wire[key]; !ok {
+			t.Fatalf("PlannedIntegration JSON missing key %q: %s", key, raw)
+		}
+	}
+	minimalRaw, err := json.Marshal(PlannedIntegration{NodeID: "i", ConnectionID: "c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var minWire map[string]any
+	if err := json.Unmarshal(minimalRaw, &minWire); err != nil {
+		t.Fatal(err)
+	}
+	for _, omitted := range []string{"title", "title_template", "message_template", "include_body", "params", "matched_path"} {
+		if _, exists := minWire[omitted]; exists {
+			t.Fatalf("minimal PlannedIntegration must omit %q: %s", omitted, minimalRaw)
+		}
+	}
+}
+
+func TestAndMergesPlacementAndSideEffectsRegardlessOfLaneOrder(t *testing.T) {
+	t.Run("integration in lane 1 and move_folder in lane 2 produces both", func(t *testing.T) {
+		w := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "a",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"a": {
+					ID: "a", Type: ir.TypeAnd, Title: "Both",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b1", Label: "Notify", NextID: "i1"},
+						{ID: "b2", Label: "Move", NextID: "m1"},
+					}},
+				},
+				"i1": {ID: "i1", Type: ir.TypeIntegration, Title: "Slack", Integration: &ir.Integration{ConnectionID: "conn_slack"}},
+				"m1": {ID: "m1", Type: ir.TypeAction, Title: "Move", Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Alerts", Category: "Ops", Flag: true}},
+			},
+		}
+		res := mustTrace(t, w, Email{Subject: "Outage"}, Deps{})
+		if res.Effects.Placement != ir.PlacementMoveFolder || res.Effects.Folder != "Alerts" ||
+			!slices.Equal(res.Effects.Categories, []string{"Ops"}) || !res.Effects.Flag {
+			t.Fatalf("unexpected effects = %+v", res.Effects)
+		}
+		if len(res.Effects.Integrations) != 1 || res.Effects.Integrations[0].ConnectionID != "conn_slack" {
+			t.Fatalf("unexpected integrations = %+v", res.Effects.Integrations)
+		}
+	})
+
+	t.Run("move_folder in lane 1, integration in lane 2, modifier in lane 3 merges all", func(t *testing.T) {
+		w := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "a",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"a": {
+					ID: "a", Type: ir.TypeAnd, Title: "All three",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b1", Label: "Move", NextID: "m1"},
+						{ID: "b2", Label: "Notify", NextID: "i1"},
+						{ID: "b3", Label: "Tag", NextID: "tag1"},
+					}},
+				},
+				"m1":   {ID: "m1", Type: ir.TypeAction, Title: "Move", Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Alerts", Category: "Ops"}},
+				"i1":   {ID: "i1", Type: ir.TypeIntegration, Title: "Jira", Integration: &ir.Integration{ConnectionID: "conn_jira"}},
+				"tag1": {ID: "tag1", Type: ir.TypeAction, Title: "Tag", Action: &ir.Action{Placement: ir.PlacementNone, Category: "Escalated", MarkRead: true, Flag: true}},
+			},
+		}
+		res := mustTrace(t, w, Email{Subject: "Outage"}, Deps{})
+		if res.Effects.Placement != ir.PlacementMoveFolder || res.Effects.Folder != "Alerts" ||
+			!res.Effects.MarkRead || !res.Effects.Flag ||
+			!slices.Equal(res.Effects.Categories, []string{"Ops", "Escalated"}) {
+			t.Fatalf("unexpected merged effects = %+v", res.Effects)
+		}
+		if len(res.Effects.Integrations) != 1 || res.Effects.Integrations[0].NodeID != "i1" {
+			t.Fatalf("unexpected integrations = %+v", res.Effects.Integrations)
+		}
+	})
+
+	t.Run("side-effect-only lanes stay in Inbox", func(t *testing.T) {
+		w := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "a",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"a": {
+					ID: "a", Type: ir.TypeAnd, Title: "Side effects",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b1", Label: "Notify", NextID: "i1"},
+						{ID: "b2", Label: "Tag", NextID: "tag1"},
+					}},
+				},
+				"i1":   {ID: "i1", Type: ir.TypeIntegration, Title: "Slack", Integration: &ir.Integration{ConnectionID: "conn_slack"}},
+				"tag1": {ID: "tag1", Type: ir.TypeAction, Title: "Tag", Action: &ir.Action{Placement: ir.PlacementNone, Category: "Logged"}},
+			},
+		}
+		res := mustTrace(t, w, Email{}, Deps{})
+		if res.Effects.Placement != ir.PlacementKeepInbox || res.Effects.Folder != ir.BinInbox ||
+			!slices.Equal(res.Effects.Categories, []string{"Logged"}) || len(res.Effects.Integrations) != 1 {
+			t.Fatalf("unexpected side-effect-only effects = %+v", res.Effects)
+		}
+	})
+
+	t.Run("conditional branches inside And lanes collect only reached integrations", func(t *testing.T) {
+		w := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "a",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"a": {
+					ID: "a", Type: ir.TypeAnd, Title: "Conditional",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b1", Label: "Attachment?", NextID: "r1"},
+						{ID: "b2", Label: "From CEO?", NextID: "r2"},
+					}},
+				},
+				"r1": {ID: "r1", Type: ir.TypeRule, Title: "Has file", Rule: &ir.Rule{Field: ir.FieldHasAttachment, YesNextID: "i1"}},
+				"i1": {ID: "i1", Type: ir.TypeIntegration, Title: "Archive File", Integration: &ir.Integration{ConnectionID: "conn_drive"}},
+				"r2": {ID: "r2", Type: ir.TypeRule, Title: "CEO", Rule: &ir.Rule{Field: ir.FieldFrom, Value: "ceo@example.com", YesNextID: "i2"}},
+				"i2": {ID: "i2", Type: ir.TypeIntegration, Title: "Page", Integration: &ir.Integration{ConnectionID: "conn_pager"}},
+			},
+		}
+		res := mustTrace(t, w, Email{FromAddress: "vendor@example.com", HasAttachments: true}, Deps{})
+		if len(res.Effects.Integrations) != 1 || res.Effects.Integrations[0].NodeID != "i1" {
+			t.Fatalf("expected only i1, got %+v", res.Effects.Integrations)
+		}
+	})
+
+	t.Run("deciders across And lanes sum usage and return partial steps on error", func(t *testing.T) {
+		w := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "a",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"a": {
+					ID: "a", Type: ir.TypeAnd, Title: "Two AI lanes",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b1", Label: "L1", NextID: "d1"},
+						{ID: "b2", Label: "L2", NextID: "d2"},
+					}},
+				},
+				"d1": {ID: "d1", Type: ir.TypeDecider, Title: "D1", Decider: &ir.Decider{Mode: ir.ModeYesNo, Question: "q1?", YesCriteria: "y", NoCriteria: "n", Threshold: 50, YesNextID: "i1"}},
+				"i1": {ID: "i1", Type: ir.TypeIntegration, Title: "Slack", Integration: &ir.Integration{ConnectionID: "c1"}},
+				"d2": {ID: "d2", Type: ir.TypeDecider, Title: "D2", Decider: &ir.Decider{Mode: ir.ModeYesNo, Question: "q2?", YesCriteria: "y", NoCriteria: "n", Threshold: 50, YesNextID: "m1"}},
+				"m1": {ID: "m1", Type: ir.TypeAction, Title: "Move", Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Alerts"}},
+			},
+		}
+		res := mustTrace(t, w, Email{}, Deps{Decide: func(_ context.Context, n *ir.Node, _ Email) (DeciderAnswer, error) {
+			return DeciderAnswer{Probability: 0.9, Provider: "jev", Model: "jev-1", InputTokens: 40, OutputTokens: 2}, nil
+		}})
+		if res.Usage.InputTokens != 80 || res.Usage.OutputTokens != 4 || len(res.Effects.Integrations) != 1 || res.Effects.Folder != "Alerts" {
+			t.Fatalf("usage=%+v effects=%+v", res.Usage, res.Effects)
+		}
+
+		boom := errors.New("lane2 down")
+		partial, err := Trace(context.Background(), w, Email{}, Deps{Decide: func(_ context.Context, n *ir.Node, _ Email) (DeciderAnswer, error) {
+			if n.ID == "d2" {
+				return DeciderAnswer{}, boom
+			}
+			return DeciderAnswer{Probability: 0.9}, nil
+		}})
+		if !errors.Is(err, boom) {
+			t.Fatalf("expected lane2 error, got %v", err)
+		}
+		if len(partial.Effects.Integrations) != 1 {
+			t.Fatalf("expected partial lane1 progress preserved, got %+v", partial)
+		}
+	})
+
+	t.Run("open and dangling And lanes skipped cleanly", func(t *testing.T) {
+		w := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "a",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"a": {
+					ID: "a", Type: ir.TypeAnd, Title: "Sparse",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b1", Label: "Open", NextID: ""},
+						{ID: "b2", Label: "Dangling", NextID: "ghost"},
+						{ID: "b3", Label: "Live", NextID: "i1"},
+					}},
+				},
+				"i1": {ID: "i1", Type: ir.TypeIntegration, Title: "Slack", Integration: &ir.Integration{ConnectionID: "c1"}},
+			},
+		}
+		res := mustTrace(t, w, Email{}, Deps{})
+		if len(res.Effects.Integrations) != 1 || res.Effects.Integrations[0].NodeID != "i1" {
+			t.Fatalf("expected i1 after open/dangling lanes, got %+v", res.Effects.Integrations)
+		}
+	})
+
+	t.Run("shape, cycle, and cancel guards for And and Integration", func(t *testing.T) {
+		nilAnd := &ir.Workflow{IRVersion: ir.Version, RootID: "a", Nodes: map[ir.NodeID]*ir.Node{"a": {ID: "a", Type: ir.TypeAnd}}}
+		if _, err := Trace(context.Background(), nilAnd, Email{}, Deps{}); !errors.Is(err, ErrUnknownNodeShape) {
+			t.Fatalf("nil And err = %v, want ErrUnknownNodeShape", err)
+		}
+		nilInt := &ir.Workflow{IRVersion: ir.Version, RootID: "i", Nodes: map[ir.NodeID]*ir.Node{"i": {ID: "i", Type: ir.TypeIntegration}}}
+		if _, err := Trace(context.Background(), nilInt, Email{}, Deps{}); !errors.Is(err, ErrUnknownNodeShape) {
+			t.Fatalf("nil Integration err = %v, want ErrUnknownNodeShape", err)
+		}
+		cyclic := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "a",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"a": {ID: "a", Type: ir.TypeAnd, Title: "Cycle", And: &ir.And{Branches: []ir.AndBranch{
+					{ID: "b1", Label: "Loop", NextID: "a"},
+					{ID: "b2", Label: "Open"},
+				}}},
+			},
+		}
+		if _, err := Trace(context.Background(), cyclic, Email{}, Deps{}); !errors.Is(err, ErrCycle) {
+			t.Fatalf("cycle err = %v, want ErrCycle", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := Trace(ctx, cyclic, Email{}, Deps{}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled err = %v, want context.Canceled", err)
+		}
+	})
+}
+
+// TestTraceClearsTrackThreadOnTerminalActionAndFollowThread uses defensive
+// invalid-IR workflows (valid IR forbids two placement lanes under And) to
+// prove left-to-right terminal traceAction and followThread both clear any
+// prior TrackThread and TrackNodeID.
+func TestTraceClearsTrackThreadOnTerminalActionAndFollowThread(t *testing.T) {
+	t.Run("traceAction without TrackThread clears prior TrackThread and TrackNodeID", func(t *testing.T) {
+		w := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "a",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"a": {
+					ID: "a", Type: ir.TypeAnd, Title: "Overwrite placement",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b1", Label: "Tracked Move", NextID: "act1"},
+						{ID: "b2", Label: "Untracked Archive", NextID: "act2"},
+					}},
+				},
+				"act1": {ID: "act1", Type: ir.TypeAction, Title: "Move", Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Old", TrackThread: true}},
+				"act2": {ID: "act2", Type: ir.TypeAction, Title: "Archive", Action: &ir.Action{Placement: ir.PlacementArchive, TrackThread: false}},
+			},
+		}
+		res := mustTrace(t, w, Email{}, Deps{})
+		if res.Effects.Placement != ir.PlacementArchive {
+			t.Fatalf("Placement = %s, want archive", res.Effects.Placement)
+		}
+		if res.Effects.TrackThread || res.Effects.TrackNodeID != "" {
+			t.Fatalf("stale TrackThread/TrackNodeID after untracked terminal action: %+v", res.Effects)
+		}
+	})
+
+	t.Run("followThread clears prior TrackThread and TrackNodeID", func(t *testing.T) {
+		w := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "a",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"a": {
+					ID: "a", Type: ir.TypeAnd, Title: "Tracked then Follow",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b1", Label: "Tracked Move", NextID: "act1"},
+						{ID: "b2", Label: "Follow Thread", NextID: "kt"},
+					}},
+				},
+				"act1": {ID: "act1", Type: ir.TypeAction, Title: "Move", Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Old", TrackThread: true}},
+				"kt":   {ID: "kt", Type: ir.TypeRule, Title: "Known thread", Rule: &ir.Rule{Field: ir.FieldKnownThread, YesNextID: ""}},
+			},
+		}
+		route := ThreadRoute{OriginNodeID: "orig_node", DestinationFolder: "Projects/Beta", WorkflowVersionID: 9}
+		lookup := func(context.Context, string) (ThreadRoute, bool, error) { return route, true, nil }
+		res := mustTrace(t, w, Email{ConversationID: "conv-9"}, Deps{KnownThread: lookup})
+		if res.Effects.Placement != ir.PlacementMoveFolder || res.Effects.Folder != "Projects/Beta" || res.Effects.FollowedThread == nil {
+			t.Fatalf("expected followThread placement, got %+v", res.Effects)
+		}
+		if res.Effects.TrackThread || res.Effects.TrackNodeID != "" {
+			t.Fatalf("stale TrackThread/TrackNodeID after followThread: %+v", res.Effects)
+		}
+	})
+}
+
+func TestTraceNeverLeaksEmailBodyIntoResultINV2(t *testing.T) {
+	const canaryBody = "TOP_SECRET_EMAIL_BODY_CANARY_9f3a8c2d_NEVER_SERIALIZE"
+	w := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "a",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"a": {
+				ID: "a", Type: ir.TypeAnd, Title: "Escalate & File",
+				And: &ir.And{Branches: []ir.AndBranch{
+					{ID: "b1", Label: "Jira", NextID: "i1"},
+					{ID: "b2", Label: "File", NextID: "m1"},
+				}},
+			},
+			"i1": {
+				ID: "i1", Type: ir.TypeIntegration, Title: "Create Ticket",
+				Integration: &ir.Integration{
+					ConnectionID:    "conn_jira",
+					TitleTemplate:   "Ticket: {{subject}}",
+					MessageTemplate: "Body forwarded by runner",
+					IncludeBody:     true,
+					Params:          map[string]string{"project": "OPS"},
+				},
+			},
+			"m1": {
+				ID: "m1", Type: ir.TypeAction, Title: "Move",
+				Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Alerts"},
+			},
+		},
+	}
+
+	res := mustTrace(t, w, Email{
+		FromAddress: "ops@example.com",
+		Subject:     "Production incident",
+		Body:        canaryBody,
+	}, Deps{})
+
+	if len(res.Effects.Integrations) != 1 || !res.Effects.Integrations[0].IncludeBody {
+		t.Fatalf("expected planned integration with IncludeBody=true, got %+v", res.Effects.Integrations)
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("json.Marshal(Result): %v", err)
+	}
+	if strings.Contains(string(raw), canaryBody) {
+		t.Fatalf("INV-2 violation: email body canary leaked into serialized Trace Result: %s", raw)
+	}
+}
+
+func TestTraceIsPureZeroNetworkIOINV3(t *testing.T) {
+	hit := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	w := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "a",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"a": {
+				ID: "a", Type: ir.TypeAnd, Title: "Webhook & Move",
+				And: &ir.And{Branches: []ir.AndBranch{
+					{ID: "b1", Label: "Notify", NextID: "i1"},
+					{ID: "b2", Label: "Keep", NextID: "k1"},
+				}},
+			},
+			"i1": {
+				ID: "i1", Type: ir.TypeIntegration, Title: "Webhook",
+				Integration: &ir.Integration{
+					ConnectionID:    "conn_webhook",
+					TitleTemplate:   "Alert",
+					MessageTemplate: srv.URL,
+					Params:          map[string]string{"target_url": srv.URL},
+				},
+			},
+			"k1": {ID: "k1", Type: ir.TypeAction, Title: "Keep", Action: &ir.Action{Placement: ir.PlacementKeepInbox}},
+		},
+	}
+
+	res := mustTrace(t, w, Email{Subject: "Test"}, Deps{})
+	if hit {
+		t.Fatal("INV-3 violation: Trace performed network I/O to integration endpoint")
+	}
+	if len(res.Effects.Integrations) != 1 || res.Effects.Integrations[0].ConnectionID != "conn_webhook" {
+		t.Fatalf("expected planned integration recorded offline, got %+v", res.Effects.Integrations)
+	}
 }

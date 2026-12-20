@@ -12,16 +12,20 @@ import (
 // structural invariants (single-parent acyclic tree, all nodes reachable,
 // <= MaxNodes, <= MaxBytes).
 var (
-	ErrNodeNotFound      = errors.New("ir: node not found")
-	ErrDuplicateID       = errors.New("ir: id already in use")
-	ErrBranchOccupied    = errors.New("ir: lane already leads to a node")
-	ErrNewNodeHasLanes   = errors.New("ir: new node must have only open lanes")
-	ErrTerminalAction    = errors.New("ir: only a placement=none action can continue to another step")
-	ErrNotChoiceDecider  = errors.New("ir: node is not a choice decider")
-	ErrBucketNotFound    = errors.New("ir: bucket not found")
-	ErrTooManyBuckets    = errors.New("ir: bucket limit reached")
-	ErrPatchNotForType   = errors.New("ir: patch field does not apply to this node")
-	ErrRootAlreadyExists = errors.New("ir: workflow already has a root")
+	ErrNodeNotFound       = errors.New("ir: node not found")
+	ErrDuplicateID        = errors.New("ir: id already in use")
+	ErrBranchOccupied     = errors.New("ir: lane already leads to a node")
+	ErrNewNodeHasLanes    = errors.New("ir: new node must have only open lanes")
+	ErrTerminalAction     = errors.New("ir: only a placement=none action can continue to another step")
+	ErrNotChoiceDecider   = errors.New("ir: node is not a choice decider")
+	ErrBucketNotFound     = errors.New("ir: bucket not found")
+	ErrTooManyBuckets     = errors.New("ir: bucket limit reached")
+	ErrPatchNotForType    = errors.New("ir: patch field does not apply to this node")
+	ErrRootAlreadyExists  = errors.New("ir: workflow already has a root")
+	ErrNotAndNode         = errors.New("ir: node is not an and node")
+	ErrAndBranchNotFound  = errors.New("ir: and branch not found")
+	ErrTooManyAndBranches = errors.New("ir: and branch limit reached")
+	ErrTooFewAndBranches  = errors.New("ir: and node needs at least 2 branches")
 )
 
 // AddChild attaches node to an open lane of parentID. An empty parentID adds
@@ -76,18 +80,28 @@ func InsertBefore(w *Workflow, targetID NodeID, node *Node) (*Workflow, error) {
 		return nil, fmt.Errorf("%w: %q", ErrNodeNotFound, targetID)
 	}
 	inserted := node.Clone()
-	if inserted.Type == TypeAction && inserted.Action != nil {
-		if inserted.Action.Placement != PlacementNone {
+	switch inserted.Type {
+	case TypeAnd:
+		if inserted.And == nil || len(inserted.And.Branches) == 0 {
+			return nil, ErrTooFewAndBranches
+		}
+		inserted.And.Branches[0].NextID = targetID
+	case TypeAction:
+		if inserted.Action != nil {
+			if inserted.Action.Placement != PlacementNone {
+				return nil, ErrTerminalAction
+			}
+			inserted.Action.ContinueNext = true
+		}
+		fallthrough
+	default:
+		fallback, ok := inserted.FallbackBranch()
+		if !ok {
 			return nil, ErrTerminalAction
 		}
-		inserted.Action.ContinueNext = true
-	}
-	fallback, ok := inserted.FallbackBranch()
-	if !ok {
-		return nil, ErrTerminalAction
-	}
-	if err := inserted.SetBranch(fallback, targetID); err != nil {
-		return nil, err
+		if err := inserted.SetBranch(fallback, targetID); err != nil {
+			return nil, err
+		}
 	}
 
 	if out.RootID == targetID {
@@ -131,6 +145,12 @@ type NodePatch struct {
 	Flag         *bool
 	TrackThread  *bool
 	ContinueNext *bool
+
+	// and
+	AndBranches []AndBranchPatch
+
+	// integration
+	Integration *IntegrationPatch
 }
 
 // BucketPatch edits one bucket's text by ID.
@@ -140,6 +160,22 @@ type BucketPatch struct {
 	Description *string
 	Example     *string
 	NotHere     *string
+}
+
+// AndBranchPatch edits one And branch label by ID.
+type AndBranchPatch struct {
+	ID    string
+	Label *string
+}
+
+// IntegrationPatch edits an integration node's settings. Nil fields are unchanged.
+type IntegrationPatch struct {
+	ConnectionID    *string
+	TitleTemplate   *string
+	MessageTemplate *string
+	IncludeBody     *bool
+	Params          map[string]string
+	ParamsSet       bool
 }
 
 // UpdateNode applies patch to nodeID. Setting a terminal placement forces
@@ -158,7 +194,10 @@ func UpdateNode(w *Workflow, nodeID NodeID, patch NodePatch) (*Workflow, error) 
 		patch.LevelsSet || patch.Levels != nil || patch.SplitAt != nil || patch.HighLabel != nil || patch.LowLabel != nil
 	actionSet := patch.Placement != nil || patch.Folder != nil || patch.Category != nil ||
 		patch.MarkRead != nil || patch.Flag != nil || patch.TrackThread != nil || patch.ContinueNext != nil
-	if (ruleSet && n.Type != TypeRule) || (deciderSet && n.Type != TypeDecider) || (actionSet && n.Type != TypeAction) {
+	andSet := patch.AndBranches != nil
+	intSet := patch.Integration != nil
+	if (ruleSet && n.Type != TypeRule) || (deciderSet && n.Type != TypeDecider) || (actionSet && n.Type != TypeAction) ||
+		(andSet && n.Type != TypeAnd) || (intSet && n.Type != TypeIntegration) {
 		return nil, fmt.Errorf("%w: node %q is a %s", ErrPatchNotForType, nodeID, n.Type)
 	}
 
@@ -208,6 +247,32 @@ func UpdateNode(w *Workflow, nodeID NodeID, patch NodePatch) (*Workflow, error) 
 		}
 		if !a.ContinueNext && a.NextID != "" {
 			return nil, fmt.Errorf("%w: delete the steps after %q first", ErrBranchOccupied, nodeID)
+		}
+	case TypeAnd:
+		for _, bp := range patch.AndBranches {
+			br := andBranchByID(n.And, bp.ID)
+			if br == nil {
+				return nil, fmt.Errorf("%w: %q on node %q", ErrAndBranchNotFound, bp.ID, nodeID)
+			}
+			set(&br.Label, bp.Label)
+		}
+	case TypeIntegration:
+		if p := patch.Integration; p != nil {
+			in := n.Integration
+			set(&in.ConnectionID, p.ConnectionID)
+			set(&in.TitleTemplate, p.TitleTemplate)
+			set(&in.MessageTemplate, p.MessageTemplate)
+			set(&in.IncludeBody, p.IncludeBody)
+			if p.ParamsSet {
+				if p.Params == nil {
+					in.Params = nil
+				} else {
+					in.Params = make(map[string]string, len(p.Params))
+					for k, v := range p.Params {
+						in.Params[k] = v
+					}
+				}
+			}
 		}
 	}
 	return finish(out)
@@ -276,6 +341,58 @@ func DeleteBucket(w *Workflow, nodeID NodeID, bucketID string) (*Workflow, error
 	return finish(out)
 }
 
+// AddAndBranch appends an open branch to an And node up to MaxAndBranches.
+func AddAndBranch(w *Workflow, nodeID NodeID, branch AndBranch) (*Workflow, error) {
+	out := w.Clone()
+	a, err := andNodePayload(out, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	if branch.NextID != "" {
+		return nil, ErrNewNodeHasLanes
+	}
+	if len(a.Branches) >= MaxAndBranches {
+		return nil, ErrTooManyAndBranches
+	}
+	if !validID(branch.ID) {
+		return nil, fmt.Errorf("ir: branch id %q must be 1–%d characters of A-Z a-z 0-9 _ -", branch.ID, MaxIDLen)
+	}
+	if andBranchByID(a, branch.ID) != nil {
+		return nil, fmt.Errorf("%w: branch %q", ErrDuplicateID, branch.ID)
+	}
+	a.Branches = append(a.Branches, branch)
+	return finish(out)
+}
+
+// DeleteAndBranch removes a branch and the subtree its lane led to, preserving
+// at least MinAndBranches branches.
+func DeleteAndBranch(w *Workflow, nodeID NodeID, branchID string) (*Workflow, error) {
+	out := w.Clone()
+	a, err := andNodePayload(out, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	if len(a.Branches) <= MinAndBranches {
+		return nil, ErrTooFewAndBranches
+	}
+	idx := -1
+	for i, b := range a.Branches {
+		if b.ID == branchID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return nil, fmt.Errorf("%w: %q on node %q", ErrAndBranchNotFound, branchID, nodeID)
+	}
+	next := a.Branches[idx].NextID
+	a.Branches = append(a.Branches[:idx], a.Branches[idx+1:]...)
+	if next != "" {
+		removeSubtree(out, next)
+	}
+	return finish(out)
+}
+
 // CollectBins lists destination bins in tree order: Inbox first, then each
 // distinct folder, Archive, or Deleted Items reachable from the root.
 func CollectBins(w *Workflow) []string {
@@ -300,6 +417,8 @@ type PathStep struct {
 	BranchID string
 }
 
+const maxPathsIntoBin = 1024
+
 // PathsIntoBin lists every root-to-leaf path that ends in bin, in tree
 // order. For BinInbox that includes keep_inbox actions, open lanes, and
 // terminal placement=none actions, since all of those leave mail in Inbox.
@@ -313,8 +432,50 @@ func PathsIntoBin(w *Workflow, bin string) [][]PathStep {
 	}
 	var walk func(id NodeID, prefix []PathStep)
 	walk = func(id NodeID, prefix []PathStep) {
+		if len(out) >= maxPathsIntoBin {
+			return
+		}
 		n := w.Nodes[id]
 		if n == nil || len(prefix) > MaxNodes {
+			return
+		}
+		if n.Type == TypeAnd && n.And != nil {
+			branches := n.Branches()
+			if bin == BinInbox {
+				anyPlacement := false
+				for _, b := range branches {
+					if b.Next == "" {
+						continue
+					}
+					if alwaysNonInbox(w, b.Next, 0) {
+						return
+					}
+					if subtreeHasPlacement(w, b.Next, 0) {
+						anyPlacement = true
+					}
+				}
+				for _, b := range branches {
+					if len(out) >= maxPathsIntoBin {
+						return
+					}
+					if anyPlacement && (b.Next == "" || !subtreeHasPlacement(w, b.Next, 0)) {
+						continue
+					}
+					path := appendStep(prefix, PathStep{NodeID: id, BranchID: b.ID})
+					if b.Next == "" {
+						out = append(out, path)
+						continue
+					}
+					walk(b.Next, path)
+				}
+				return
+			}
+			for _, b := range branches {
+				if len(out) >= maxPathsIntoBin || b.Next == "" {
+					continue
+				}
+				walk(b.Next, appendStep(prefix, PathStep{NodeID: id, BranchID: b.ID}))
+			}
 			return
 		}
 		branches := n.Branches()
@@ -323,12 +484,15 @@ func PathsIntoBin(w *Workflow, bin string) [][]PathStep {
 			if n.Type == TypeAction && n.Action.Placement != PlacementNone {
 				landed = n.Action.Bin()
 			}
-			if landed == bin {
+			if landed == bin && len(out) < maxPathsIntoBin {
 				out = append(out, appendStep(prefix, PathStep{NodeID: id}))
 			}
 			return
 		}
 		for _, b := range branches {
+			if len(out) >= maxPathsIntoBin {
+				return
+			}
 			path := appendStep(prefix, PathStep{NodeID: id, BranchID: b.ID})
 			if b.Next == "" {
 				if bin == BinInbox {
@@ -341,6 +505,57 @@ func PathsIntoBin(w *Workflow, bin string) [][]PathStep {
 	}
 	walk(w.RootID, nil)
 	return out
+}
+
+func subtreeHasPlacement(w *Workflow, id NodeID, depth int) bool {
+	if depth > MaxNodes {
+		return false
+	}
+	n := w.Nodes[id]
+	if n == nil {
+		return false
+	}
+	if n.Type == TypeAction && n.Action != nil && n.Action.Placement != PlacementNone {
+		return true
+	}
+	if n.Type == TypeRule && n.Rule != nil && n.Rule.Field == FieldKnownThread && n.Rule.YesNextID == "" {
+		return true
+	}
+	for _, b := range n.Branches() {
+		if b.Next != "" && subtreeHasPlacement(w, b.Next, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
+func alwaysNonInbox(w *Workflow, id NodeID, depth int) bool {
+	if depth > MaxNodes {
+		return false
+	}
+	n := w.Nodes[id]
+	if n == nil {
+		return false
+	}
+	if n.Type == TypeAnd && n.And != nil {
+		for _, b := range n.Branches() {
+			if b.Next != "" && alwaysNonInbox(w, b.Next, depth+1) {
+				return true
+			}
+		}
+		return false
+	}
+	branches := n.Branches()
+	if len(branches) == 0 {
+		return n.Type == TypeAction && n.Action != nil &&
+			n.Action.Placement != PlacementNone && n.Action.Placement != PlacementKeepInbox
+	}
+	for _, b := range branches {
+		if b.Next == "" || !alwaysNonInbox(w, b.Next, depth+1) {
+			return false
+		}
+	}
+	return true
 }
 
 func appendStep(prefix []PathStep, step PathStep) []PathStep {
@@ -399,6 +614,12 @@ func hasAnyLane(n *Node) bool {
 			return true
 		}
 		for _, b := range d.Buckets {
+			if b.NextID != "" {
+				return true
+			}
+		}
+	case n.And != nil:
+		for _, b := range n.And.Branches {
 			if b.NextID != "" {
 				return true
 			}
@@ -466,6 +687,26 @@ func bucketByID(d *Decider, id string) *Bucket {
 	return nil
 }
 
+func andNodePayload(w *Workflow, nodeID NodeID) (*And, error) {
+	n := w.Nodes[nodeID]
+	if n == nil {
+		return nil, fmt.Errorf("%w: %q", ErrNodeNotFound, nodeID)
+	}
+	if n.Type != TypeAnd || n.And == nil {
+		return nil, fmt.Errorf("%w: %q", ErrNotAndNode, nodeID)
+	}
+	return n.And, nil
+}
+
+func andBranchByID(a *And, id string) *AndBranch {
+	for i := range a.Branches {
+		if a.Branches[i].ID == id {
+			return &a.Branches[i]
+		}
+	}
+	return nil
+}
+
 func set[T any](dst *T, src *T) {
 	if src != nil {
 		*dst = *src
@@ -482,6 +723,8 @@ func finish(w *Workflow) (*Workflow, error) {
 // SpliceSubtree merges subNodes (rooted at subRootID) into w according to mode:
 //   - "top": inserts the subtree as the new root and attaches the existing root
 //     onto the first open fallback lane of the subtree (No / Other / Low / Continue).
+//   - "insert_before": splices the subtree immediately before targetNodeID and
+//     attaches targetNodeID onto the subtree's canonical fallback lane.
 //   - "open_lane": attaches subRootID onto (targetNodeID, targetBranchID) if open.
 //   - "replace": replaces w entirely with the subtree.
 //
@@ -681,6 +924,10 @@ func remapNodeRefs(n *Node, idMap map[NodeID]NodeID) {
 		}
 	case n.Action != nil:
 		n.Action.NextID = remap(n.Action.NextID)
+	case n.And != nil:
+		for i := range n.And.Branches {
+			n.And.Branches[i].NextID = remap(n.And.Branches[i].NextID)
+		}
 	}
 }
 

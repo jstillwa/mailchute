@@ -26,50 +26,58 @@ const (
 
 type userFlightState struct {
 	sem     chan struct{} // cap-1 per-user mailbox lock serializing ReconcileUser and TriggerUser
+	refs    int
 	running bool
 	dirty   bool
 }
 
+// LeaseWorker runs a background subsystem scoped to the global runner lease.
+type LeaseWorker interface {
+	Run(ctx context.Context)
+}
+
 // RunnerConfig configures the lease-fenced single-flight mail runner.
 type RunnerConfig struct {
-	DB                 *db.DB
-	Graph              graph.MailClient
-	Executor           *Executor
-	OwnerID            string
-	LeaseKey           string
-	LeaseTTL           time.Duration
-	LeaseRenewInterval time.Duration
-	SweepInterval      time.Duration
-	CanaryInterval     time.Duration
-	PruneInterval      time.Duration
-	GALRefreshInterval time.Duration
-	UserStagger        time.Duration
-	CanaryUPNs         []string
-	AllowEmptyCanaries bool // strictly for unit tests without canary mailboxes
-	Logger             *slog.Logger
-	Now                func() time.Time
+	DB                    *db.DB
+	Graph                 graph.MailClient
+	Executor              *Executor
+	IntegrationDispatcher LeaseWorker
+	OwnerID               string
+	LeaseKey              string
+	LeaseTTL              time.Duration
+	LeaseRenewInterval    time.Duration
+	SweepInterval         time.Duration
+	CanaryInterval        time.Duration
+	PruneInterval         time.Duration
+	GALRefreshInterval    time.Duration
+	UserStagger           time.Duration
+	CanaryUPNs            []string
+	AllowEmptyCanaries    bool // strictly for unit tests without canary mailboxes
+	Logger                *slog.Logger
+	Now                   func() time.Time
 }
 
 // Runner coordinates multi-container lease exclusivity, RBAC canary gates,
 // startup/pre-delta intent reconciliation, per-user single-flight sweeps with
 // dirty-flag coalescing, and daily 14-day chunked pruning.
 type Runner struct {
-	db                 *db.DB
-	graph              graph.MailClient
-	executor           *Executor
-	ownerID            string
-	leaseKey           string
-	leaseTTL           time.Duration
-	leaseRenewInterval time.Duration
-	sweepInterval      time.Duration
-	canaryInterval     time.Duration
-	pruneInterval      time.Duration
-	galRefreshInterval time.Duration
-	userStagger        time.Duration
-	canaryUPNs         []string
-	allowEmptyCanaries bool
-	logger             *slog.Logger
-	now                func() time.Time
+	db                    *db.DB
+	graph                 graph.MailClient
+	executor              *Executor
+	integrationDispatcher LeaseWorker
+	ownerID               string
+	leaseKey              string
+	leaseTTL              time.Duration
+	leaseRenewInterval    time.Duration
+	sweepInterval         time.Duration
+	canaryInterval        time.Duration
+	pruneInterval         time.Duration
+	galRefreshInterval    time.Duration
+	userStagger           time.Duration
+	canaryUPNs            []string
+	allowEmptyCanaries    bool
+	logger                *slog.Logger
+	now                   func() time.Time
 
 	flightMu   sync.Mutex
 	userFlight map[string]*userFlightState
@@ -77,6 +85,7 @@ type Runner struct {
 	stateMu         sync.Mutex
 	leaseHeld       bool
 	leaseCtx        context.Context
+	wakeWG          sync.WaitGroup
 	canaryHealthy   bool
 	canaryHalted    bool
 	lastCanaryCheck time.Time
@@ -141,23 +150,24 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	}
 
 	return &Runner{
-		db:                 cfg.DB,
-		graph:              cfg.Graph,
-		executor:           cfg.Executor,
-		ownerID:            ownerID,
-		leaseKey:           leaseKey,
-		leaseTTL:           leaseTTL,
-		leaseRenewInterval: renewInterval,
-		sweepInterval:      sweepInterval,
-		canaryInterval:     canaryInterval,
-		pruneInterval:      pruneInterval,
-		galRefreshInterval: galInterval,
-		userStagger:        stagger,
-		canaryUPNs:         append([]string(nil), cfg.CanaryUPNs...),
-		allowEmptyCanaries: cfg.AllowEmptyCanaries,
-		logger:             logger,
-		now:                nowFn,
-		userFlight:         make(map[string]*userFlightState),
+		db:                    cfg.DB,
+		graph:                 cfg.Graph,
+		executor:              cfg.Executor,
+		integrationDispatcher: cfg.IntegrationDispatcher,
+		ownerID:               ownerID,
+		leaseKey:              leaseKey,
+		leaseTTL:              leaseTTL,
+		leaseRenewInterval:    renewInterval,
+		sweepInterval:         sweepInterval,
+		canaryInterval:        canaryInterval,
+		pruneInterval:         pruneInterval,
+		galRefreshInterval:    galInterval,
+		userStagger:           stagger,
+		canaryUPNs:            append([]string(nil), cfg.CanaryUPNs...),
+		allowEmptyCanaries:    cfg.AllowEmptyCanaries,
+		logger:                logger,
+		now:                   nowFn,
+		userFlight:            make(map[string]*userFlightState),
 	}, nil
 }
 
@@ -241,6 +251,15 @@ func (r *Runner) runWithLease(parentCtx context.Context) {
 		}
 	}()
 
+	// Lease-scoped integration outbox dispatcher (drained before releasing lease).
+	if r.integrationDispatcher != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r.integrationDispatcher.Run(leaseCtx)
+		}()
+	}
+
 	// Initial startup cycle immediately upon acquiring lease.
 	_ = r.runHeldCycle(leaseCtx)
 
@@ -251,9 +270,10 @@ func (r *Runner) runWithLease(parentCtx context.Context) {
 		select {
 		case <-leaseCtx.Done():
 			cancelLease()
-			wg.Wait()
 			r.setLeaseContext(false, nil)
-			relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			wg.Wait()
+			r.wakeWG.Wait()
+			relCtx, relCancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_ = r.db.ReleaseLease(relCtx, r.leaseKey, r.ownerID)
 			relCancel()
 			r.logger.Info("mailrun: released runner lease", "lease_key", r.leaseKey, "owner_id", r.ownerID)
@@ -373,15 +393,34 @@ func (r *Runner) getUserFlightLocked(userID string) *userFlightState {
 	return st
 }
 
-func (r *Runner) acquireUserLock(ctx context.Context, userID string) (func(), error) {
+func (r *Runner) acquireUserFlight(userID string) *userFlightState {
 	r.flightMu.Lock()
+	defer r.flightMu.Unlock()
 	st := r.getUserFlightLocked(userID)
-	r.flightMu.Unlock()
+	st.refs++
+	return st
+}
+
+func (r *Runner) releaseUserFlight(userID string, st *userFlightState) {
+	r.flightMu.Lock()
+	defer r.flightMu.Unlock()
+	st.refs--
+	if st.refs <= 0 && !st.running && !st.dirty {
+		delete(r.userFlight, userID)
+	}
+}
+
+func (r *Runner) acquireUserLock(ctx context.Context, userID string) (func(), error) {
+	st := r.acquireUserFlight(userID)
 
 	select {
 	case st.sem <- struct{}{}:
-		return func() { <-st.sem }, nil
+		return func() {
+			<-st.sem
+			r.releaseUserFlight(userID, st)
+		}, nil
 	case <-ctx.Done():
+		r.releaseUserFlight(userID, st)
 		return nil, ctx.Err()
 	}
 }
@@ -411,6 +450,9 @@ func (r *Runner) ReconcileUser(ctx context.Context, userID string) error {
 			return nil
 		}
 		return err
+	}
+	if !user.InRBACGroup {
+		return nil
 	}
 	return r.executor.ReconcileOpenIntents(ctx, user)
 }
@@ -487,12 +529,13 @@ func (r *Runner) maybePrune(ctx context.Context) {
 	r.stateMu.Lock()
 	r.lastPrune = now
 	r.stateMu.Unlock()
-	if res.Decisions+res.Intents+res.Failures+res.Sessions > 0 {
+	if res.Decisions+res.Intents+res.Failures+res.Sessions+res.Deliveries > 0 {
 		r.logger.Info("mailrun: daily prune complete",
 			"decisions", res.Decisions,
 			"intents", res.Intents,
 			"failures", res.Failures,
 			"sessions", res.Sessions,
+			"deliveries", res.Deliveries,
 		)
 	}
 }
@@ -575,22 +618,33 @@ func (r *Runner) TriggerUser(ctx context.Context, userID string) error {
 		return nil
 	}
 	st.running = true
+	st.refs++
 	r.flightMu.Unlock()
+
+	releaseFlight := func() {
+		r.flightMu.Lock()
+		st.running = false
+		st.refs--
+		if st.refs <= 0 && !st.running && !st.dirty {
+			delete(r.userFlight, userID)
+		}
+		r.flightMu.Unlock()
+	}
 
 	release, err := r.acquireUserLock(ctx, userID)
 	if err != nil {
 		r.flightMu.Lock()
 		st.running = false
 		st.dirty = false
+		st.refs--
+		if st.refs <= 0 && !st.running && !st.dirty {
+			delete(r.userFlight, userID)
+		}
 		r.flightMu.Unlock()
 		return err
 	}
 	defer release()
-	defer func() {
-		r.flightMu.Lock()
-		st.running = false
-		r.flightMu.Unlock()
-	}()
+	defer releaseFlight()
 
 	var lastErr error
 	for {
@@ -669,10 +723,14 @@ func (r *Runner) sweepUser(ctx context.Context, userID string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		user, err = r.db.UserByID(ctx, userID)
+		if err != nil {
+			return err
+		}
+		if !user.SortingEnabled || !user.InRBACGroup {
+			return nil
+		}
 		if pErr := r.executor.ProcessMessage(ctx, user, wfVersion, msg, ProcessOptions{Source: "delta"}); pErr != nil {
-			if errors.Is(pErr, ErrMoveRateExceeded) {
-				return pErr
-			}
 			// Do not advance delta cursor when an unexpected systemic failure occurs.
 			return pErr
 		}
@@ -688,5 +746,12 @@ func (r *Runner) sweepUser(ctx context.Context, userID string) error {
 		}
 	}
 
+	user, err = r.db.UserByID(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if !user.SortingEnabled || !user.InRBACGroup {
+		return nil
+	}
 	return r.executor.ReplayDeferred(ctx, user, wfVersion)
 }

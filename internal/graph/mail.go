@@ -117,6 +117,11 @@ type DeltaResult struct {
 	SelectFingerprint string
 }
 
+type MoveResult struct {
+	ID      string
+	WebLink string
+}
+
 type MessagePatch struct {
 	IsRead             *bool
 	FlagStatus         *string
@@ -562,6 +567,27 @@ func (b *runeCappedTextBuilder) String() string {
 	return b.buf.String()
 }
 
+func (c *Client) GetWebLink(ctx context.Context, mailboxID, messageID string) (string, error) {
+	escapedMailbox, err := requirePathSegment("mailboxID", mailboxID)
+	if err != nil {
+		return "", err
+	}
+	escapedMsg, err := requirePathSegment("messageID", messageID)
+	if err != nil {
+		return "", err
+	}
+
+	reqURL := c.endpointURL("/v1.0/users/" + escapedMailbox + "/messages/" + escapedMsg + "?$select=id,webLink")
+	var resp struct {
+		ID      string `json:"id"`
+		WebLink string `json:"webLink"`
+	}
+	if err := c.doJSON(ctx, mailboxID, http.MethodGet, reqURL, nil, &resp); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(resp.WebLink), nil
+}
+
 func (c *Client) FindByInternetMessageID(ctx context.Context, mailboxID, internetMessageID string) ([]MessageSummary, error) {
 	escapedMailbox, err := requirePathSegment("mailboxID", mailboxID)
 	if err != nil {
@@ -607,22 +633,22 @@ func (c *Client) FindByInternetMessageID(ctx context.Context, mailboxID, interne
 	return nil, fmt.Errorf("graph: FindByInternetMessageID exceeded %d pagination pages", maxPaginationPages)
 }
 
-func (c *Client) MoveMessage(ctx context.Context, mailboxID, messageID, destinationFolderID string) (string, error) {
+func (c *Client) MoveMessage(ctx context.Context, mailboxID, messageID, destinationFolderID string) (MoveResult, error) {
 	escapedMailbox, err := requirePathSegment("mailboxID", mailboxID)
 	if err != nil {
-		return "", err
+		return MoveResult{}, err
 	}
 	escapedMsg, err := requirePathSegment("messageID", messageID)
 	if err != nil {
-		return "", err
+		return MoveResult{}, err
 	}
 	dest := strings.TrimSpace(destinationFolderID)
 	if dest == "" {
-		return "", errors.New("graph: destinationFolderID is required")
+		return MoveResult{}, errors.New("graph: destinationFolderID is required")
 	}
 	for _, r := range dest {
 		if r < 0x20 || r == 0x7f {
-			return "", errors.New("graph: destinationFolderID contains control character")
+			return MoveResult{}, errors.New("graph: destinationFolderID contains control character")
 		}
 	}
 
@@ -633,16 +659,17 @@ func (c *Client) MoveMessage(ctx context.Context, mailboxID, messageID, destinat
 		DestinationID: dest,
 	}
 	var moved struct {
-		ID string `json:"id"`
+		ID      string `json:"id"`
+		WebLink string `json:"webLink"`
 	}
 	if err := c.doJSONNoAmbiguousRetry(ctx, mailboxID, http.MethodPost, reqURL, payload, &moved); err != nil {
-		return "", err
+		return MoveResult{}, err
 	}
 	newID := strings.TrimSpace(moved.ID)
 	if newID == "" {
-		return "", errors.New("graph: MoveMessage response missing new message id")
+		return MoveResult{}, errors.New("graph: MoveMessage response missing new message id")
 	}
-	return newID, nil
+	return MoveResult{ID: newID, WebLink: strings.TrimSpace(moved.WebLink)}, nil
 }
 
 type patchMessageWirePayload struct {

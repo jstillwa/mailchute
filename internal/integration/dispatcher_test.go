@@ -1,0 +1,1378 @@
+package integration
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jstillwa/mailchute/internal/config"
+	"github.com/jstillwa/mailchute/internal/db"
+)
+
+var dispSeq atomic.Int64
+
+func openDispDB(t *testing.T) (*db.DB, string) {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "dispatcher.db")
+	d, err := db.Open(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	return d, dbPath
+}
+
+func newTestKeystore(t *testing.T) *Keystore {
+	t.Helper()
+	ks, err := NewKeystore(testKey32(0x7a))
+	if err != nil {
+		t.Fatalf("NewKeystore: %v", err)
+	}
+	return ks
+}
+
+func createActiveSortingUser(t *testing.T, d *db.DB, tag string) db.User {
+	t.Helper()
+	n := dispSeq.Add(1)
+	u, err := d.CreateUser(context.Background(), db.NewUser{
+		OktaIssuer:    "https://idp.example.com",
+		OktaSub:       fmt.Sprintf("sub-%s-%d", tag, n),
+		ADImmutableID: fmt.Sprintf("ad-%s-%d", tag, n),
+		Email:         fmt.Sprintf("%s-%d@example.com", tag, n),
+		DisplayName:   "User " + tag,
+		InRBACGroup:   true,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(%s): %v", tag, err)
+	}
+	if err := d.ForUser(u.ID).SetSortingEnabled(context.Background(), true); err != nil {
+		t.Fatalf("SetSortingEnabled: %v", err)
+	}
+	if err := d.ForUser(u.ID).SetDryRunOnly(context.Background(), false); err != nil {
+		t.Fatalf("SetDryRunOnly: %v", err)
+	}
+	return u
+}
+
+func publishMinimalVersion(t *testing.T, r *db.UserRepo) db.WorkflowVersion {
+	t.Helper()
+	irJSON := []byte(`{"ir_version":1,"root_id":"root","nodes":{"root":{"id":"root"}}}`)
+	rev, err := r.SaveDraft(context.Background(), 0, irJSON, "init")
+	if err != nil {
+		t.Fatalf("SaveDraft: %v", err)
+	}
+	v, err := r.PublishDraft(context.Background(), rev)
+	if err != nil {
+		t.Fatalf("PublishDraft: %v", err)
+	}
+	return v
+}
+
+func seedConnection(
+	t *testing.T,
+	r *db.UserRepo,
+	ks *Keystore,
+	provider Provider,
+	in ConnectionInput,
+	overrideCfg []byte,
+) (db.IntegrationConnection, ValidatedConnection) {
+	t.Helper()
+	vc, err := provider.ValidateConnection(in)
+	if err != nil {
+		t.Fatalf("ValidateConnection(%s): %v", provider.ID(), err)
+	}
+	connID := fmt.Sprintf("conn_%s_%d", provider.ID(), dispSeq.Add(1))
+	ct, err := ks.Encrypt(vc.SecretsJSON, ConnAAD(r.UserID(), connID, provider.ID(), vc.Origin))
+	if err != nil {
+		t.Fatalf("Encrypt connection secrets: %v", err)
+	}
+	cfg := vc.ConfigJSON
+	if len(overrideCfg) > 0 {
+		cfg = overrideCfg
+	}
+	conn, err := r.CreateConnection(context.Background(), db.CreateConnectionInput{
+		ID:                connID,
+		Provider:          provider.ID(),
+		Name:              in.Name,
+		ConfigJSON:        cfg,
+		SecretsCiphertext: ct,
+	})
+	if err != nil {
+		t.Fatalf("CreateConnection(%s): %v", provider.ID(), err)
+	}
+	return conn, vc
+}
+
+func seedJiraClassicConnection(
+	t *testing.T,
+	r *db.UserRepo,
+	ks *Keystore,
+	jp Provider,
+	name, siteHost, email, apiToken string,
+) (db.IntegrationConnection, ValidatedConnection) {
+	t.Helper()
+	in := ConnectionInput{
+		Name:     name,
+		SiteHost: siteHost,
+		Email:    email,
+		APIToken: config.Secret(apiToken),
+	}
+	vc, err := jp.ValidateConnection(in)
+	if err != nil {
+		t.Fatalf("Jira ValidateConnection: %v", err)
+	}
+	bootClient := NewSafeHTTPClient(SafeClientConfig{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch {
+			case req.URL.Path == "/_edge/tenant_info":
+				return makeHTTPResp(http.StatusOK, []byte(`{"cloudId":"564480b4-007f-40f3-b439-190b8929e081"}`), nil), nil
+			case req.URL.Host == siteHost && strings.HasSuffix(req.URL.Path, "/project/search"):
+				return makeHTTPResp(http.StatusOK, []byte(`{"values":[{"key":"OPS"}]}`), nil), nil
+			default:
+				return makeHTTPResp(http.StatusUnauthorized, nil, nil), nil
+			}
+		}),
+	})
+	tr, err := jp.TestConnection(context.Background(), bootClient, vc.ConfigJSON, vc.SecretsJSON)
+	if err != nil || !tr.OK {
+		t.Fatalf("Jira bootstrap TestConnection: tr=%+v err=%v", tr, err)
+	}
+	return seedConnection(t, r, ks, jp, in, tr.UpdatedConfigJSON)
+}
+
+func enqueueDelivery(
+	t *testing.T,
+	r *db.UserRepo,
+	ks *Keystore,
+	wfVerID int64,
+	msgID, delID, nodeID, connID string,
+	payload DeliveryPayload,
+) int64 {
+	t.Helper()
+	if payload.Email.DeliveryID == "" {
+		payload.Email.DeliveryID = delID
+	}
+	if payload.Node.NodeID == "" {
+		payload.Node.NodeID = nodeID
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal DeliveryPayload: %v", err)
+	}
+	ct, err := ks.Encrypt(raw, DeliveryAAD(r.UserID(), delID))
+	if err != nil {
+		t.Fatalf("Encrypt delivery payload: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := r.CreateIntent(ctx, db.Intent{
+		ImmutableMsgID:    msgID,
+		WorkflowVersionID: wfVerID,
+		Status:            db.IntentPatching,
+	}); err != nil {
+		t.Fatalf("CreateIntent(%s): %v", msgID, err)
+	}
+	if err := r.CompleteIntentWithDecision(ctx, db.CompleteIntentInput{
+		ImmutableMsgID:    msgID,
+		WorkflowVersionID: wfVerID,
+		Decision: db.Decision{
+			ImmutableMsgID:    msgID,
+			WorkflowVersionID: wfVerID,
+			Sender:            payload.Email.From,
+			Subject:           payload.Email.Subject,
+			DestinationFolder: "Archive",
+		},
+		Deliveries: []db.NewIntegrationDelivery{
+			{
+				ID:                delID,
+				NodeID:            nodeID,
+				ConnectionID:      connID,
+				PayloadCiphertext: ct,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CompleteIntentWithDecision(%s): %v", msgID, err)
+	}
+	decs, err := r.ListDecisions(ctx, db.DecisionQuery{Limit: 1000})
+	if err != nil {
+		t.Fatalf("ListDecisions: %v", err)
+	}
+	for _, dc := range decs {
+		if dc.ImmutableMsgID == msgID {
+			return dc.ID
+		}
+	}
+	t.Fatalf("decision for %s not found", msgID)
+	return 0
+}
+
+func loadDelivery(t *testing.T, r *db.UserRepo, decID int64, delID string) db.IntegrationDelivery {
+	t.Helper()
+	byDec, err := r.ListDeliveriesForDecisions(context.Background(), []int64{decID})
+	if err != nil {
+		t.Fatalf("ListDeliveriesForDecisions: %v", err)
+	}
+	for _, dl := range byDec[decID] {
+		if dl.ID == delID {
+			return dl
+		}
+	}
+	t.Fatalf("delivery %s for decision %d not found", delID, decID)
+	return db.IntegrationDelivery{}
+}
+
+func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+}
+
+func startDispatcher(t *testing.T, disp *Dispatcher) (stop func()) {
+	t.Helper()
+	runCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		disp.Run(runCtx)
+	}()
+	var once sync.Once
+	stop = func() {
+		once.Do(func() {
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Errorf("Dispatcher.Run did not exit within 5s after context cancellation")
+			}
+		})
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+func sqlBackdateCreatedAt(t *testing.T, dbPath, delID string, createdAt time.Time) {
+	t.Helper()
+	conn, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)&_txlock=immediate")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.Exec(`UPDATE integration_deliveries SET created_at = ? WHERE id = ?`, createdAt.UnixMilli(), delID); err != nil {
+		t.Fatalf("backdate created_at(%s): %v", delID, err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+func TestNewDispatcherValidation(t *testing.T) {
+	d, _ := openDispDB(t)
+	ks := newTestKeystore(t)
+	cl := NewSafeHTTPClient(SafeClientConfig{})
+	reg := NewDefaultRegistry(DefaultRegistryConfig{WebhookAllowedHosts: []string{"*"}})
+
+	cases := []struct {
+		name string
+		cfg  DispatcherConfig
+	}{
+		{"missing_db", DispatcherConfig{Keystore: ks, Client: cl, Registry: reg}},
+		{"missing_keystore", DispatcherConfig{DB: d, Client: cl, Registry: reg}},
+		{"missing_client", DispatcherConfig{DB: d, Keystore: ks, Registry: reg}},
+		{"missing_registry", DispatcherConfig{DB: d, Keystore: ks, Client: cl}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := NewDispatcher(tc.cfg); err == nil {
+				t.Fatalf("NewDispatcher(%s) succeeded, want error", tc.name)
+			}
+		})
+	}
+}
+
+func TestDispatcherStartupResetsOrphanedSendingDeliveries(t *testing.T) {
+	d, _ := openDispDB(t)
+	ks := newTestKeystore(t)
+	u := createActiveSortingUser(t, d, "orphan")
+	r := d.ForUser(u.ID)
+	v := publishMinimalVersion(t, r)
+
+	reg := NewDefaultRegistry(DefaultRegistryConfig{WebhookAllowedHosts: []string{"*"}})
+	wh, _ := reg.Get("webhook")
+	conn, _ := seedConnection(t, r, ks, wh, ConnectionInput{
+		Name: "Hook",
+		URL:  config.Secret("https://hooks.example.com/orphan"),
+	}, nil)
+
+	decID := enqueueDelivery(t, r, ks, v.ID, "msg_orphan", "del_orphan", "n1", conn.ID, DeliveryPayload{
+		Email: sampleEmailContext(),
+		Node:  NodeConfig{NodeID: "n1"},
+	})
+
+	// Simulate a prior process crash that left del_orphan stuck in status='sending'.
+	claimed, err := d.ClaimDueDeliveries(context.Background(), 1)
+	if err != nil || len(claimed) != 1 || claimed[0].Delivery.ID != "del_orphan" {
+		t.Fatalf("pre-claim orphan failed: claimed=%+v err=%v", claimed, err)
+	}
+	if dl := loadDelivery(t, r, decID, "del_orphan"); dl.Status != db.DeliverySending {
+		t.Fatalf("pre-start status = %s, want sending", dl.Status)
+	}
+
+	var calls atomic.Int32
+	client := NewSafeHTTPClient(SafeClientConfig{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return makeHTTPResp(http.StatusOK, []byte(`{"ok":true}`), nil), nil
+		}),
+	})
+
+	disp, err := NewDispatcher(DispatcherConfig{
+		DB:           d,
+		Keystore:     ks,
+		Client:       client,
+		Registry:     reg,
+		Workers:      2,
+		PollInterval: 15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	stop := startDispatcher(t, disp)
+	defer stop()
+
+	waitUntil(t, 5*time.Second, "orphaned delivery recovered and delivered", func() bool {
+		return loadDelivery(t, r, decID, "del_orphan").Status == db.DeliveryDelivered
+	})
+	if calls.Load() != 1 {
+		t.Fatalf("HTTP calls = %d, want 1", calls.Load())
+	}
+	dl := loadDelivery(t, r, decID, "del_orphan")
+	if len(dl.PayloadCiphertext) != 0 {
+		t.Fatalf("delivered payload not wiped: len=%d", len(dl.PayloadCiphertext))
+	}
+}
+
+func TestDispatcherEndToEndDeliveryWipesPayloadAndStoresExternalURL(t *testing.T) {
+	d, _ := openDispDB(t)
+	ks := newTestKeystore(t)
+	u := createActiveSortingUser(t, d, "e2e")
+	r := d.ForUser(u.ID)
+	v := publishMinimalVersion(t, r)
+
+	reg := NewDefaultRegistry(DefaultRegistryConfig{WebhookAllowedHosts: []string{"*"}})
+	jp, _ := reg.Get("jira")
+	conn, _ := seedJiraClassicConnection(t, r, ks, jp, "Jira Ops", "acme.atlassian.net", "bot@acme.example", "tok-e2e")
+
+	decID := enqueueDelivery(t, r, ks, v.ID, "msg_e2e", "del_e2e", "n_jira", conn.ID, DeliveryPayload{
+		Email: sampleEmailContext(),
+		Node: NodeConfig{
+			NodeID: "n_jira",
+			Params: map[string]string{"project_key": "OPS", "issue_type": "Task"},
+		},
+	})
+
+	client := NewSafeHTTPClient(SafeClientConfig{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.Contains(req.URL.Path, "/createmeta") {
+				return makeHTTPResp(http.StatusOK, []byte(`{"projects":[{"key":"OPS","issuetypes":[{"id":"10001","name":"Task","fields":{"summary":{},"labels":{}}}]}],"issueTypes":[{"id":"10001","name":"Task"}],"values":[{"fieldId":"summary","key":"summary"},{"fieldId":"labels","key":"labels"}],"fields":[{"fieldId":"summary","key":"summary"},{"fieldId":"labels","key":"labels"}]}`), nil), nil
+			}
+			if strings.HasSuffix(req.URL.Path, "/issue") {
+				return makeHTTPResp(http.StatusCreated, []byte(`{"id":"10007","key":"OPS-7"}`), nil), nil
+			}
+			return makeHTTPResp(http.StatusNotFound, nil, nil), nil
+		}),
+	})
+
+	disp, err := NewDispatcher(DispatcherConfig{
+		DB:           d,
+		Keystore:     ks,
+		Client:       client,
+		Registry:     reg,
+		Workers:      2,
+		PollInterval: 15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := startDispatcher(t, disp)
+	defer stop()
+	disp.Notify()
+
+	waitUntil(t, 5*time.Second, "e2e Jira delivery", func() bool {
+		return loadDelivery(t, r, decID, "del_e2e").Status == db.DeliveryDelivered
+	})
+
+	dl := loadDelivery(t, r, decID, "del_e2e")
+	if len(dl.PayloadCiphertext) != 0 {
+		t.Fatalf("payload_ciphertext must be wiped on delivery, len=%d", len(dl.PayloadCiphertext))
+	}
+	if dl.ExternalURL != "https://acme.atlassian.net/browse/OPS-7" {
+		t.Fatalf("ExternalURL = %q, want https://acme.atlassian.net/browse/OPS-7", dl.ExternalURL)
+	}
+	if dl.Attempts != 1 || dl.LastError != "" {
+		t.Fatalf("Attempts=%d LastError=%q, want 1 / empty", dl.Attempts, dl.LastError)
+	}
+}
+
+func TestDispatcherHourlyUserQuotaDefersWithoutBurningAttempts(t *testing.T) {
+	d, _ := openDispDB(t)
+	ks := newTestKeystore(t)
+	uA := createActiveSortingUser(t, d, "quotaA")
+	uB := createActiveSortingUser(t, d, "quotaB")
+	rA, rB := d.ForUser(uA.ID), d.ForUser(uB.ID)
+	vA, vB := publishMinimalVersion(t, rA), publishMinimalVersion(t, rB)
+
+	reg := NewDefaultRegistry(DefaultRegistryConfig{WebhookAllowedHosts: []string{"*"}})
+	wh, _ := reg.Get("webhook")
+	connA, _ := seedConnection(t, rA, ks, wh, ConnectionInput{Name: "A", URL: config.Secret("https://a.example.com/hook")}, nil)
+	connB, _ := seedConnection(t, rB, ks, wh, ConnectionInput{Name: "B", URL: config.Secret("https://b.example.com/hook")}, nil)
+
+	decIDsA := make([]int64, 4)
+	delIDsA := make([]string, 4)
+	for i := 0; i < 4; i++ {
+		delIDsA[i] = fmt.Sprintf("del_qa_%d", i)
+		decIDsA[i] = enqueueDelivery(t, rA, ks, vA.ID, fmt.Sprintf("msg_qa_%d", i), delIDsA[i], "n1", connA.ID, DeliveryPayload{
+			Email: sampleEmailContext(),
+			Node:  NodeConfig{NodeID: "n1"},
+		})
+	}
+	decB := enqueueDelivery(t, rB, ks, vB.ID, "msg_qb_0", "del_qb_0", "n1", connB.ID, DeliveryPayload{
+		Email: sampleEmailContext(),
+		Node:  NodeConfig{NodeID: "n1"},
+	})
+
+	var callsA, callsB atomic.Int32
+	client := NewSafeHTTPClient(SafeClientConfig{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Hostname() == "a.example.com" {
+				callsA.Add(1)
+			} else {
+				callsB.Add(1)
+			}
+			return makeHTTPResp(http.StatusOK, nil, nil), nil
+		}),
+	})
+
+	disp, err := NewDispatcher(DispatcherConfig{
+		DB:              d,
+		Keystore:        ks,
+		Client:          client,
+		Registry:        reg,
+		Workers:         4,
+		PollInterval:    15 * time.Millisecond,
+		HourlyUserQuota: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := startDispatcher(t, disp)
+	defer stop()
+	disp.Notify()
+
+	waitUntil(t, 5*time.Second, "user A hits quota=2 and defers remainder while user B delivers", func() bool {
+		if loadDelivery(t, rB, decB, "del_qb_0").Status != db.DeliveryDelivered {
+			return false
+		}
+		deliveredA := 0
+		deferredA := 0
+		for i := 0; i < 4; i++ {
+			dl := loadDelivery(t, rA, decIDsA[i], delIDsA[i])
+			switch dl.Status {
+			case db.DeliveryDelivered:
+				deliveredA++
+			case db.DeliveryPending:
+				if dl.NextAttemptAt.After(time.Now().Add(time.Second)) {
+					deferredA++
+				}
+			}
+		}
+		return deliveredA == 2 && deferredA == 2
+	})
+
+	if callsA.Load() != 2 {
+		t.Fatalf("user A HTTP calls = %d, want 2 (quota=2)", callsA.Load())
+	}
+	if callsB.Load() != 1 {
+		t.Fatalf("user B HTTP calls = %d, want 1 (independent quota)", callsB.Load())
+	}
+	for i := 0; i < 4; i++ {
+		dl := loadDelivery(t, rA, decIDsA[i], delIDsA[i])
+		if dl.Status == db.DeliveryPending {
+			if dl.Attempts != 0 {
+				t.Fatalf("quota-deferred delivery %s burned attempts=%d, want 0", dl.ID, dl.Attempts)
+			}
+			if !dl.NextAttemptAt.After(time.Now().Add(time.Second)) {
+				t.Fatalf("quota-deferred delivery %s next_attempt_at=%v not in future", dl.ID, dl.NextAttemptAt)
+			}
+		}
+	}
+}
+
+func TestDispatcherRetryAfterClampingAndJiraMinBackoff(t *testing.T) {
+	t.Run("webhook_retry_after_clamped_to_10s_15m", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			retryAfter string
+			minDelay   time.Duration
+			maxDelay   time.Duration
+		}{
+			{"clamp_floor_10s", "1", 9 * time.Second, 20 * time.Second},
+			{"honors_mid_range_120s", "120", 115 * time.Second, 130 * time.Second},
+			{"clamp_ceiling_15m", "7200", 14*time.Minute + 50*time.Second, 15*time.Minute + 15*time.Second},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				d, _ := openDispDB(t)
+				ks := newTestKeystore(t)
+				u := createActiveSortingUser(t, d, tc.name)
+				r := d.ForUser(u.ID)
+				v := publishMinimalVersion(t, r)
+				reg := NewDefaultRegistry(DefaultRegistryConfig{WebhookAllowedHosts: []string{"*"}})
+				wh, _ := reg.Get("webhook")
+				conn, _ := seedConnection(t, r, ks, wh, ConnectionInput{Name: "H", URL: config.Secret("https://hooks.example.com/ra")}, nil)
+
+				t0 := time.Now()
+				decID := enqueueDelivery(t, r, ks, v.ID, "msg_ra", "del_ra", "n1", conn.ID, DeliveryPayload{
+					Email: sampleEmailContext(),
+					Node:  NodeConfig{NodeID: "n1"},
+				})
+
+				client := NewSafeHTTPClient(SafeClientConfig{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						hdr := make(http.Header)
+						hdr.Set("Retry-After", tc.retryAfter)
+						return makeHTTPResp(http.StatusTooManyRequests, nil, hdr), nil
+					}),
+				})
+				disp, err := NewDispatcher(DispatcherConfig{
+					DB:           d,
+					Keystore:     ks,
+					Client:       client,
+					Registry:     reg,
+					Workers:      1,
+					PollInterval: 15 * time.Millisecond,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				stop := startDispatcher(t, disp)
+				defer stop()
+
+				waitUntil(t, 5*time.Second, "retry scheduled", func() bool {
+					dl := loadDelivery(t, r, decID, "del_ra")
+					return dl.Status == db.DeliveryPending && dl.Attempts == 1
+				})
+				dl := loadDelivery(t, r, decID, "del_ra")
+				delay := dl.NextAttemptAt.Sub(t0)
+				if delay < tc.minDelay || delay > tc.maxDelay {
+					t.Fatalf("Retry-After=%s scheduled delay=%v, want within [%v, %v]", tc.retryAfter, delay, tc.minDelay, tc.maxDelay)
+				}
+			})
+		}
+	})
+
+	t.Run("jira_retry_enforces_minimum_30s_backoff", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			status     int
+			retryAfter string
+		}{
+			{"500_without_retry_after", http.StatusInternalServerError, ""},
+			{"429_with_small_retry_after_10s", http.StatusTooManyRequests, "10"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				d, _ := openDispDB(t)
+				ks := newTestKeystore(t)
+				u := createActiveSortingUser(t, d, tc.name)
+				r := d.ForUser(u.ID)
+				v := publishMinimalVersion(t, r)
+				reg := NewDefaultRegistry(DefaultRegistryConfig{WebhookAllowedHosts: []string{"*"}})
+				jp, _ := reg.Get("jira")
+				conn, _ := seedJiraClassicConnection(t, r, ks, jp, "Jira", "acme.atlassian.net", "bot@acme.example", "tok")
+
+				t0 := time.Now()
+				decID := enqueueDelivery(t, r, ks, v.ID, "msg_j", "del_j", "n1", conn.ID, DeliveryPayload{
+					Email: sampleEmailContext(),
+					Node:  NodeConfig{NodeID: "n1", Params: map[string]string{"project_key": "OPS", "issue_type": "Task"}},
+				})
+
+				client := NewSafeHTTPClient(SafeClientConfig{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						if strings.Contains(req.URL.Path, "/createmeta") {
+							return makeHTTPResp(http.StatusOK, []byte(`{"projects":[{"key":"OPS","issuetypes":[{"id":"10001","name":"Task","fields":{"summary":{},"labels":{}}}]}],"issueTypes":[{"id":"10001","name":"Task"}],"values":[{"fieldId":"summary","key":"summary"},{"fieldId":"labels","key":"labels"}],"fields":[{"fieldId":"summary","key":"summary"},{"fieldId":"labels","key":"labels"}]}`), nil), nil
+						}
+						hdr := make(http.Header)
+						if tc.retryAfter != "" {
+							hdr.Set("Retry-After", tc.retryAfter)
+						}
+						return makeHTTPResp(tc.status, nil, hdr), nil
+					}),
+				})
+				disp, err := NewDispatcher(DispatcherConfig{
+					DB:           d,
+					Keystore:     ks,
+					Client:       client,
+					Registry:     reg,
+					Workers:      1,
+					PollInterval: 15 * time.Millisecond,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				stop := startDispatcher(t, disp)
+				defer stop()
+
+				waitUntil(t, 5*time.Second, "jira retry scheduled", func() bool {
+					dl := loadDelivery(t, r, decID, "del_j")
+					return dl.Status == db.DeliveryPending && dl.Attempts == 1
+				})
+				dl := loadDelivery(t, r, decID, "del_j")
+				if delay := dl.NextAttemptAt.Sub(t0); delay < 29*time.Second {
+					t.Fatalf("Jira retry backoff = %v, want >= 30s", delay)
+				}
+			})
+		}
+	})
+}
+
+func TestDispatcherMaxAttemptsTransitionsToFailedAndWipesPayload(t *testing.T) {
+	d, _ := openDispDB(t)
+	ks := newTestKeystore(t)
+	u := createActiveSortingUser(t, d, "maxatt")
+	r := d.ForUser(u.ID)
+	v := publishMinimalVersion(t, r)
+
+	reg := NewDefaultRegistry(DefaultRegistryConfig{WebhookAllowedHosts: []string{"*"}})
+	wh, _ := reg.Get("webhook")
+	conn, _ := seedConnection(t, r, ks, wh, ConnectionInput{Name: "H", URL: config.Secret("https://hooks.example.com/fail")}, nil)
+
+	decID := enqueueDelivery(t, r, ks, v.ID, "msg_max", "del_max", "n1", conn.ID, DeliveryPayload{
+		Email: sampleEmailContext(),
+		Node:  NodeConfig{NodeID: "n1"},
+	})
+
+	client := NewSafeHTTPClient(SafeClientConfig{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return makeHTTPResp(http.StatusInternalServerError, []byte("boom"), nil), nil
+		}),
+	})
+	disp, err := NewDispatcher(DispatcherConfig{
+		DB:           d,
+		Keystore:     ks,
+		Client:       client,
+		Registry:     reg,
+		Workers:      1,
+		PollInterval: 15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := startDispatcher(t, disp)
+	defer stop()
+
+	// Attempts 1..4 stay pending with payload preserved; expedite next_attempt_at via MarkDeliveryDeferred.
+	for attempt := 1; attempt <= 4; attempt++ {
+		waitUntil(t, 5*time.Second, fmt.Sprintf("attempt %d pending", attempt), func() bool {
+			dl := loadDelivery(t, r, decID, "del_max")
+			return dl.Status == db.DeliveryPending && dl.Attempts == attempt
+		})
+		dl := loadDelivery(t, r, decID, "del_max")
+		if len(dl.PayloadCiphertext) == 0 {
+			t.Fatalf("attempt %d wiped payload_ciphertext prematurely", attempt)
+		}
+		if err := d.MarkDeliveryDeferred(context.Background(), "del_max", time.Now().Add(-time.Second)); err != nil {
+			t.Fatalf("expedite attempt %d: %v", attempt+1, err)
+		}
+		disp.Notify()
+	}
+
+	// Attempt 5 must transition to failed and wipe payload_ciphertext.
+	waitUntil(t, 5*time.Second, "attempt 5 failed", func() bool {
+		return loadDelivery(t, r, decID, "del_max").Status == db.DeliveryFailed
+	})
+	dl := loadDelivery(t, r, decID, "del_max")
+	if dl.Attempts != 5 {
+		t.Fatalf("terminal Attempts = %d, want 5", dl.Attempts)
+	}
+	if len(dl.PayloadCiphertext) != 0 {
+		t.Fatalf("terminal failed delivery retained payload_ciphertext (len=%d)", len(dl.PayloadCiphertext))
+	}
+	if dl.LastError == "" {
+		t.Fatal("terminal failed delivery should record scrubbed LastError")
+	}
+}
+
+func TestDispatcherCircuitBreaker(t *testing.T) {
+	t.Run("5_consecutive_auth_or_gone_auto_pauses_connection", func(t *testing.T) {
+		d, _ := openDispDB(t)
+		ks := newTestKeystore(t)
+		u := createActiveSortingUser(t, d, "cb_auth")
+		r := d.ForUser(u.ID)
+		v := publishMinimalVersion(t, r)
+		reg := NewDefaultRegistry(DefaultRegistryConfig{WebhookAllowedHosts: []string{"*"}})
+		wh, _ := reg.Get("webhook")
+		conn, _ := seedConnection(t, r, ks, wh, ConnectionInput{Name: "AuthCB", URL: config.Secret("https://hooks.example.com/authcb")}, nil)
+
+		for i := 0; i < 6; i++ {
+			enqueueDelivery(t, r, ks, v.ID, fmt.Sprintf("msg_a_%d", i), fmt.Sprintf("del_a_%d", i), "n1", conn.ID, DeliveryPayload{
+				Email: sampleEmailContext(),
+				Node:  NodeConfig{NodeID: "n1"},
+			})
+		}
+
+		statuses := []int{401, 403, 404, 410, 401, 200}
+		var calls atomic.Int32
+		client := NewSafeHTTPClient(SafeClientConfig{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				idx := int(calls.Add(1)) - 1
+				code := http.StatusOK
+				if idx < len(statuses) {
+					code = statuses[idx]
+				}
+				return makeHTTPResp(code, nil, nil), nil
+			}),
+		})
+
+		disp, err := NewDispatcher(DispatcherConfig{
+			DB:           d,
+			Keystore:     ks,
+			Client:       client,
+			Registry:     reg,
+			Workers:      2,
+			PollInterval: 15 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop := startDispatcher(t, disp)
+		defer stop()
+
+		waitUntil(t, 5*time.Second, "connection auto-paused at 5 auth errors", func() bool {
+			c, err := r.GetConnection(context.Background(), conn.ID)
+			return err == nil && c.Status == db.ConnPaused
+		})
+		time.Sleep(60 * time.Millisecond)
+
+		c, err := r.GetConnection(context.Background(), conn.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.ConsecutiveErrors != 5 {
+			t.Fatalf("ConsecutiveErrors = %d, want 5", c.ConsecutiveErrors)
+		}
+		if calls.Load() != 5 {
+			t.Fatalf("HTTP calls = %d, want 5 (6th delivery must not fire after auto-pause)", calls.Load())
+		}
+	})
+
+	t.Run("10_consecutive_500_or_timeout_auto_pauses_connection", func(t *testing.T) {
+		d, _ := openDispDB(t)
+		ks := newTestKeystore(t)
+		u := createActiveSortingUser(t, d, "cb_5xx")
+		r := d.ForUser(u.ID)
+		v := publishMinimalVersion(t, r)
+		reg := NewDefaultRegistry(DefaultRegistryConfig{WebhookAllowedHosts: []string{"*"}})
+		wh, _ := reg.Get("webhook")
+		conn, _ := seedConnection(t, r, ks, wh, ConnectionInput{Name: "TransientCB", URL: config.Secret("https://hooks.example.com/5xx")}, nil)
+
+		for i := 0; i < 11; i++ {
+			enqueueDelivery(t, r, ks, v.ID, fmt.Sprintf("msg_t_%d", i), fmt.Sprintf("del_t_%d", i), "n1", conn.ID, DeliveryPayload{
+				Email: sampleEmailContext(),
+				Node:  NodeConfig{NodeID: "n1"},
+			})
+		}
+
+		var calls atomic.Int32
+		client := NewSafeHTTPClient(SafeClientConfig{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				n := calls.Add(1)
+				if n%2 == 0 {
+					return nil, context.DeadlineExceeded
+				}
+				return makeHTTPResp(http.StatusInternalServerError, nil, nil), nil
+			}),
+		})
+
+		disp, err := NewDispatcher(DispatcherConfig{
+			DB:           d,
+			Keystore:     ks,
+			Client:       client,
+			Registry:     reg,
+			Workers:      2,
+			PollInterval: 15 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop := startDispatcher(t, disp)
+		defer stop()
+
+		waitUntil(t, 5*time.Second, "connection auto-paused at 10 transient errors", func() bool {
+			c, err := r.GetConnection(context.Background(), conn.ID)
+			return err == nil && c.Status == db.ConnPaused
+		})
+		time.Sleep(60 * time.Millisecond)
+
+		c, err := r.GetConnection(context.Background(), conn.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.ConsecutiveErrors != 10 {
+			t.Fatalf("ConsecutiveErrors = %d, want 10", c.ConsecutiveErrors)
+		}
+		if calls.Load() != 10 {
+			t.Fatalf("HTTP calls = %d, want 10 (11th delivery must not fire after auto-pause)", calls.Load())
+		}
+	})
+
+	t.Run("per_node_400_marks_failed_and_never_increments_consecutive_errors_or_pauses", func(t *testing.T) {
+		d, _ := openDispDB(t)
+		ks := newTestKeystore(t)
+		u := createActiveSortingUser(t, d, "cb_400")
+		r := d.ForUser(u.ID)
+		v := publishMinimalVersion(t, r)
+		reg := NewDefaultRegistry(DefaultRegistryConfig{WebhookAllowedHosts: []string{"*"}})
+		wh, _ := reg.Get("webhook")
+		conn, _ := seedConnection(t, r, ks, wh, ConnectionInput{Name: "BadReq", URL: config.Secret("https://hooks.example.com/400")}, nil)
+
+		decIDs := make([]int64, 6)
+		delIDs := make([]string, 6)
+		for i := 0; i < 6; i++ {
+			delIDs[i] = fmt.Sprintf("del_400_%d", i)
+			decIDs[i] = enqueueDelivery(t, r, ks, v.ID, fmt.Sprintf("msg_400_%d", i), delIDs[i], "n1", conn.ID, DeliveryPayload{
+				Email: sampleEmailContext(),
+				Node:  NodeConfig{NodeID: "n1"},
+			})
+		}
+
+		client := NewSafeHTTPClient(SafeClientConfig{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return makeHTTPResp(http.StatusBadRequest, []byte("invalid node payload"), nil), nil
+			}),
+		})
+		disp, err := NewDispatcher(DispatcherConfig{
+			DB:           d,
+			Keystore:     ks,
+			Client:       client,
+			Registry:     reg,
+			Workers:      2,
+			PollInterval: 15 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop := startDispatcher(t, disp)
+		defer stop()
+
+		waitUntil(t, 5*time.Second, "all 6 per-node 400 deliveries marked failed", func() bool {
+			for i := 0; i < 6; i++ {
+				if loadDelivery(t, r, decIDs[i], delIDs[i]).Status != db.DeliveryFailed {
+					return false
+				}
+			}
+			return true
+		})
+
+		for i := 0; i < 6; i++ {
+			dl := loadDelivery(t, r, decIDs[i], delIDs[i])
+			if dl.Attempts != 1 || len(dl.PayloadCiphertext) != 0 {
+				t.Fatalf("delivery %s: attempts=%d payload_len=%d, want 1 and 0", dl.ID, dl.Attempts, len(dl.PayloadCiphertext))
+			}
+		}
+		c, err := r.GetConnection(context.Background(), conn.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Status != db.ConnActive || c.ConsecutiveErrors != 0 {
+			t.Fatalf("connection after 400s: status=%s consecutive_errors=%d, want active / 0", c.Status, c.ConsecutiveErrors)
+		}
+	})
+}
+
+func TestDispatcherFairnessConcurrencyCaps(t *testing.T) {
+	d, _ := openDispDB(t)
+	ks := newTestKeystore(t)
+	u1 := createActiveSortingUser(t, d, "fair1")
+	u2 := createActiveSortingUser(t, d, "fair2")
+	r1, r2 := d.ForUser(u1.ID), d.ForUser(u2.ID)
+	v1, v2 := publishMinimalVersion(t, r1), publishMinimalVersion(t, r2)
+
+	reg := NewDefaultRegistry(DefaultRegistryConfig{WebhookAllowedHosts: []string{"*"}})
+	wh, _ := reg.Get("webhook")
+
+	// User 1: 3 connections, 2 deliveries each (6 deliveries).
+	// User 2: 2 connections, 1 delivery each (2 deliveries).
+	type tracked struct {
+		r     *db.UserRepo
+		decID int64
+		delID string
+	}
+	var all []tracked
+
+	for cIdx := 1; cIdx <= 3; cIdx++ {
+		conn, _ := seedConnection(t, r1, ks, wh, ConnectionInput{
+			Name: fmt.Sprintf("u1-c%d", cIdx),
+			URL:  config.Secret(fmt.Sprintf("https://u1-c%d.example.com/hook", cIdx)),
+		}, nil)
+		for dIdx := 1; dIdx <= 2; dIdx++ {
+			delID := fmt.Sprintf("del_u1_c%d_%d", cIdx, dIdx)
+			decID := enqueueDelivery(t, r1, ks, v1.ID, fmt.Sprintf("msg_u1_c%d_%d", cIdx, dIdx), delID, "n1", conn.ID, DeliveryPayload{
+				Email: sampleEmailContext(),
+				Node:  NodeConfig{NodeID: "n1"},
+			})
+			all = append(all, tracked{r: r1, decID: decID, delID: delID})
+		}
+	}
+	for cIdx := 1; cIdx <= 2; cIdx++ {
+		conn, _ := seedConnection(t, r2, ks, wh, ConnectionInput{
+			Name: fmt.Sprintf("u2-c%d", cIdx),
+			URL:  config.Secret(fmt.Sprintf("https://u2-c%d.example.com/hook", cIdx)),
+		}, nil)
+		delID := fmt.Sprintf("del_u2_c%d", cIdx)
+		decID := enqueueDelivery(t, r2, ks, v2.ID, fmt.Sprintf("msg_u2_c%d", cIdx), delID, "n1", conn.ID, DeliveryPayload{
+			Email: sampleEmailContext(),
+			Node:  NodeConfig{NodeID: "n1"},
+		})
+		all = append(all, tracked{r: r2, decID: decID, delID: delID})
+	}
+
+	var (
+		mu             sync.Mutex
+		connActive     = map[string]int{}
+		maxConnActive  = map[string]int{}
+		userActive     = map[string]int{}
+		maxUserActive  = map[string]int{}
+		totalActive    int
+		maxTotalActive int
+	)
+
+	client := NewSafeHTTPClient(SafeClientConfig{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			host := req.URL.Hostname()
+			userKey := host[:2] // "u1" or "u2"
+
+			mu.Lock()
+			connActive[host]++
+			if connActive[host] > maxConnActive[host] {
+				maxConnActive[host] = connActive[host]
+			}
+			userActive[userKey]++
+			if userActive[userKey] > maxUserActive[userKey] {
+				maxUserActive[userKey] = userActive[userKey]
+			}
+			totalActive++
+			if totalActive > maxTotalActive {
+				maxTotalActive = totalActive
+			}
+			mu.Unlock()
+
+			time.Sleep(60 * time.Millisecond)
+
+			mu.Lock()
+			connActive[host]--
+			userActive[userKey]--
+			totalActive--
+			mu.Unlock()
+			return makeHTTPResp(http.StatusOK, nil, nil), nil
+		}),
+	})
+
+	disp, err := NewDispatcher(DispatcherConfig{
+		DB:           d,
+		Keystore:     ks,
+		Client:       client,
+		Registry:     reg,
+		Workers:      6,
+		PollInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := startDispatcher(t, disp)
+	defer stop()
+	disp.Notify()
+
+	waitUntil(t, 5*time.Second, "all 8 fairness deliveries complete", func() bool {
+		for _, item := range all {
+			if loadDelivery(t, item.r, item.decID, item.delID).Status != db.DeliveryDelivered {
+				return false
+			}
+		}
+		return true
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	for host, mx := range maxConnActive {
+		if mx > 1 {
+			t.Errorf("connection %s exceeded cap 1 in-flight: max=%d", host, mx)
+		}
+	}
+	for userKey, mx := range maxUserActive {
+		if mx > 2 {
+			t.Errorf("user %s exceeded cap 2 in-flight: max=%d", userKey, mx)
+		}
+	}
+	if maxTotalActive < 3 {
+		t.Errorf("expected concurrent worker execution across users (>=3 in-flight), got maxTotal=%d", maxTotalActive)
+	}
+}
+
+func TestDispatcherGracefulDrainOnContextCancel(t *testing.T) {
+	d, _ := openDispDB(t)
+	ks := newTestKeystore(t)
+	u := createActiveSortingUser(t, d, "drain")
+	r := d.ForUser(u.ID)
+	v := publishMinimalVersion(t, r)
+
+	reg := NewDefaultRegistry(DefaultRegistryConfig{WebhookAllowedHosts: []string{"*"}})
+	wh, _ := reg.Get("webhook")
+	conn, _ := seedConnection(t, r, ks, wh, ConnectionInput{Name: "Drain", URL: config.Secret("https://hooks.example.com/drain")}, nil)
+
+	// Two due deliveries on the same connection: only del_1 can be in-flight while del_2 waits.
+	dec1 := enqueueDelivery(t, r, ks, v.ID, "msg_d1", "del_d1", "n1", conn.ID, DeliveryPayload{
+		Email: sampleEmailContext(),
+		Node:  NodeConfig{NodeID: "n1"},
+	})
+	dec2 := enqueueDelivery(t, r, ks, v.ID, "msg_d2", "del_d2", "n1", conn.ID, DeliveryPayload{
+		Email: sampleEmailContext(),
+		Node:  NodeConfig{NodeID: "n1"},
+	})
+
+	startedCh := make(chan struct{}, 1)
+	releaseCh := make(chan struct{})
+	var calls atomic.Int32
+
+	client := NewSafeHTTPClient(SafeClientConfig{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			select {
+			case startedCh <- struct{}{}:
+			default:
+			}
+			// Simulate in-flight HTTP response finishing shortly after ctx cancel.
+			<-releaseCh
+			return makeHTTPResp(http.StatusOK, nil, nil), nil
+		}),
+	})
+
+	disp, err := NewDispatcher(DispatcherConfig{
+		DB:           d,
+		Keystore:     ks,
+		Client:       client,
+		Registry:     reg,
+		Workers:      2,
+		PollInterval: 15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		disp.Run(runCtx)
+	}()
+
+	select {
+	case <-startedCh:
+	case <-time.After(5 * time.Second):
+		cancel()
+		close(releaseCh)
+		t.Fatal("timed out waiting for first delivery to start")
+	}
+
+	// Simulate lease loss / shutdown while del_d1 is in-flight.
+	cancel()
+
+	// Run must wait for the in-flight worker rather than returning early.
+	select {
+	case <-runDone:
+		close(releaseCh)
+		t.Fatal("Dispatcher.Run returned before in-flight delivery finished draining")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Release the in-flight HTTP response; worker must commit via detached commit context.
+	close(releaseCh)
+
+	select {
+	case <-runDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Dispatcher.Run did not exit cleanly after in-flight delivery completed")
+	}
+
+	dl1 := loadDelivery(t, r, dec1, "del_d1")
+	dl2 := loadDelivery(t, r, dec2, "del_d2")
+	if dl1.Status != db.DeliveryDelivered || len(dl1.PayloadCiphertext) != 0 {
+		t.Fatalf("in-flight del_d1 must commit delivered with wiped payload via detached ctx: status=%s payload_len=%d", dl1.Status, len(dl1.PayloadCiphertext))
+	}
+	if dl2.Status != db.DeliveryPending || dl2.Attempts != 0 {
+		t.Fatalf("queued del_d2 must not be claimed after ctx cancel: status=%s attempts=%d", dl2.Status, dl2.Attempts)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("HTTP calls = %d, want 1", calls.Load())
+	}
+}
+
+func TestDispatcherPeriodicScrubExpiredDeliveryPayloads(t *testing.T) {
+	d, dbPath := openDispDB(t)
+	ks := newTestKeystore(t)
+	u := createActiveSortingUser(t, d, "scrub")
+	r := d.ForUser(u.ID)
+	v := publishMinimalVersion(t, r)
+
+	reg := NewDefaultRegistry(DefaultRegistryConfig{WebhookAllowedHosts: []string{"*"}})
+	wh, _ := reg.Get("webhook")
+	conn, _ := seedConnection(t, r, ks, wh, ConnectionInput{Name: "Scrub", URL: config.Secret("https://hooks.example.com/scrub")}, nil)
+
+	decExpired := enqueueDelivery(t, r, ks, v.ID, "msg_exp", "del_exp", "n1", conn.ID, DeliveryPayload{
+		Email: sampleEmailContext(),
+		Node:  NodeConfig{NodeID: "n1"},
+	})
+	decFresh := enqueueDelivery(t, r, ks, v.ID, "msg_fresh", "del_fresh", "n1", conn.ID, DeliveryPayload{
+		Email: sampleEmailContext(),
+		Node:  NodeConfig{NodeID: "n1"},
+	})
+
+	// Defer both far in the future so workers do not claim them; backdate del_exp > 24h.
+	future := time.Now().Add(2 * time.Hour)
+	if err := d.MarkDeliveryDeferred(context.Background(), "del_exp", future); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.MarkDeliveryDeferred(context.Background(), "del_fresh", future); err != nil {
+		t.Fatal(err)
+	}
+	sqlBackdateCreatedAt(t, dbPath, "del_exp", time.Now().Add(-25*time.Hour))
+
+	client := NewSafeHTTPClient(SafeClientConfig{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return makeHTTPResp(http.StatusOK, nil, nil), nil
+		}),
+	})
+	disp, err := NewDispatcher(DispatcherConfig{
+		DB:            d,
+		Keystore:      ks,
+		Client:        client,
+		Registry:      reg,
+		Workers:       1,
+		PollInterval:  20 * time.Millisecond,
+		ScrubInterval: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := startDispatcher(t, disp)
+	defer stop()
+
+	waitUntil(t, 5*time.Second, "expired delivery payload scrubbed and failed", func() bool {
+		dl := loadDelivery(t, r, decExpired, "del_exp")
+		return len(dl.PayloadCiphertext) == 0 && dl.Status == db.DeliveryFailed
+	})
+
+	exp := loadDelivery(t, r, decExpired, "del_exp")
+	if exp.Status != db.DeliveryFailed || exp.LastError != "delivery payload expired" {
+		t.Fatalf("expired delivery = status:%s last_error:%q, want failed / 'delivery payload expired'", exp.Status, exp.LastError)
+	}
+	fresh := loadDelivery(t, r, decFresh, "del_fresh")
+	if fresh.Status != db.DeliveryPending || len(fresh.PayloadCiphertext) == 0 {
+		t.Fatalf("fresh (<24h) delivery must remain pending with intact payload: status=%s payload_len=%d", fresh.Status, len(fresh.PayloadCiphertext))
+	}
+}
+
+func TestDispatcherCanarySecretLeakInLogsAndDB(t *testing.T) {
+	const (
+		canaryWebhookBearer = "CANARY_DISP_WH_BEARER_001"
+		canaryWebhookQuery  = "CANARY_DISP_WH_QUERY_002"
+		canaryHMACQuery     = "CANARY_DISP_HMAC_QUERY_003"
+		canarySlackTeam     = "T0CANARYDISP04"
+		canarySlackFlow     = "998877665544"
+		canarySlackToken    = "CanaryDispSlackTok005"
+		canaryTeamsSig      = "CANARY_DISP_TEAMS_SIG_006"
+		canaryJiraEmail     = "canary-disp-jira@acme.example"
+		canaryJiraToken     = "canary-jira-marker-001"
+		canaryEmailBody     = "CANARY_DISP_EMAIL_BODY_008"
+		canaryEmailSubject  = "CANARY_DISP_EMAIL_SUBJ_009"
+	)
+	canaryJiraBasic := base64.StdEncoding.EncodeToString([]byte(canaryJiraEmail + ":" + canaryJiraToken))
+
+	d, _ := openDispDB(t)
+	ks := newTestKeystore(t)
+	u := createActiveSortingUser(t, d, "canary")
+	r := d.ForUser(u.ID)
+	v := publishMinimalVersion(t, r)
+
+	reg := NewDefaultRegistry(DefaultRegistryConfig{WebhookAllowedHosts: []string{"*"}})
+	whProv, _ := reg.Get("webhook")
+	slackProv, _ := reg.Get("slack")
+	teamsProv, _ := reg.Get("teams")
+	jiraProv, _ := reg.Get("jira")
+
+	cWHBearer, _ := seedConnection(t, r, ks, whProv, ConnectionInput{
+		Name:        "WH Bearer",
+		URL:         config.Secret("https://bearer.example.com/in?key=" + canaryWebhookQuery),
+		AuthMode:    "bearer",
+		BearerToken: config.Secret(canaryWebhookBearer),
+	}, nil)
+	cWHHMAC, vcHMAC := seedConnection(t, r, ks, whProv, ConnectionInput{
+		Name:     "WH HMAC",
+		URL:      config.Secret("https://hmac.example.com/in?key=" + canaryHMACQuery),
+		AuthMode: "hmac",
+	}, nil)
+	cSlack, _ := seedConnection(t, r, ks, slackProv, ConnectionInput{
+		Name: "Slack",
+		URL:  config.Secret("https://hooks.slack.com/triggers/" + canarySlackTeam + "/" + canarySlackFlow + "/" + canarySlackToken),
+	}, nil)
+	cTeams, _ := seedConnection(t, r, ks, teamsProv, ConnectionInput{
+		Name: "Teams",
+		URL:  config.Secret("https://prod-01.westus.environment.api.powerplatform.com/workflows/w1/triggers/manual/paths/invoke?api-version=1&sig=" + canaryTeamsSig),
+	}, nil)
+	cJira, _ := seedJiraClassicConnection(t, r, ks, jiraProv, "Jira", "acme.atlassian.net", canaryJiraEmail, canaryJiraToken)
+
+	em := sampleEmailContext()
+	em.Subject = canaryEmailSubject
+	em.Body = canaryEmailBody
+
+	type seeded struct {
+		decID  int64
+		delID  string
+		connID string
+	}
+	items := []seeded{
+		{enqueueDelivery(t, r, ks, v.ID, "m_c1", "del_c1", "n1", cWHBearer.ID, DeliveryPayload{Email: em, Node: NodeConfig{NodeID: "n1"}}), "del_c1", cWHBearer.ID},
+		{enqueueDelivery(t, r, ks, v.ID, "m_c2", "del_c2", "n1", cWHHMAC.ID, DeliveryPayload{Email: em, Node: NodeConfig{NodeID: "n1"}}), "del_c2", cWHHMAC.ID},
+		{enqueueDelivery(t, r, ks, v.ID, "m_c3", "del_c3", "n1", cSlack.ID, DeliveryPayload{Email: em, Node: NodeConfig{NodeID: "n1"}}), "del_c3", cSlack.ID},
+		{enqueueDelivery(t, r, ks, v.ID, "m_c4", "del_c4", "n1", cTeams.ID, DeliveryPayload{Email: em, Node: NodeConfig{NodeID: "n1"}}), "del_c4", cTeams.ID},
+		{enqueueDelivery(t, r, ks, v.ID, "m_c5", "del_c5", "n1", cJira.ID, DeliveryPayload{
+			Email: em,
+			Node:  NodeConfig{NodeID: "n1", Params: map[string]string{"project_key": "OPS", "issue_type": "Task"}},
+		}), "del_c5", cJira.ID},
+	}
+
+	// Hostile transport returns errors echoing URLs, query secrets, Authorization headers, and response bodies.
+	client := NewSafeHTTPClient(SafeClientConfig{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Hostname() {
+			case "bearer.example.com":
+				return nil, &url.Error{Op: "Post", URL: req.URL.String(), Err: errors.New("dial failed " + req.Header.Get("Authorization"))}
+			case "hmac.example.com":
+				return makeHTTPResp(http.StatusInternalServerError, []byte("echo "+canaryHMACQuery+" "+vcHMAC.OneTimeSecret), nil), nil
+			case "hooks.slack.com":
+				return makeHTTPResp(http.StatusNotFound, []byte("bad trigger "+req.URL.String()), nil), nil
+			case "prod-01.westus.environment.api.powerplatform.com":
+				return nil, &url.Error{Op: "Post", URL: req.URL.String(), Err: context.DeadlineExceeded}
+			case "acme.atlassian.net":
+				return makeHTTPResp(http.StatusUnauthorized, []byte("denied "+req.Header.Get("Authorization")+" "+canaryJiraEmail+" "+canaryJiraToken), nil), nil
+			default:
+				return makeHTTPResp(http.StatusInternalServerError, nil, nil), nil
+			}
+		}),
+	})
+
+	var (
+		logMu  sync.Mutex
+		logBuf bytes.Buffer
+	)
+	lockedBuf := &syncBuffer{mu: &logMu, buf: &logBuf}
+	logger := slog.New(slog.NewJSONHandler(lockedBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	disp, err := NewDispatcher(DispatcherConfig{
+		DB:           d,
+		Keystore:     ks,
+		Client:       client,
+		Registry:     reg,
+		Workers:      4,
+		PollInterval: 15 * time.Millisecond,
+		Logger:       logger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := startDispatcher(t, disp)
+	disp.Notify()
+
+	waitUntil(t, 5*time.Second, "all 5 canary deliveries attempted", func() bool {
+		for _, it := range items {
+			dl := loadDelivery(t, r, it.decID, it.delID)
+			if dl.Attempts < 1 {
+				return false
+			}
+		}
+		return true
+	})
+	stop()
+
+	allCanaries := []string{
+		canaryWebhookBearer,
+		canaryWebhookQuery,
+		canaryHMACQuery,
+		vcHMAC.OneTimeSecret,
+		canarySlackTeam,
+		canarySlackFlow,
+		canarySlackToken,
+		canaryTeamsSig,
+		canaryJiraEmail,
+		canaryJiraToken,
+		canaryJiraBasic,
+		canaryEmailBody,
+		canaryEmailSubject,
+	}
+	secretCanaries := []string{
+		canaryWebhookBearer,
+		canaryWebhookQuery,
+		canaryHMACQuery,
+		vcHMAC.OneTimeSecret,
+		canarySlackTeam,
+		canarySlackFlow,
+		canarySlackToken,
+		canaryTeamsSig,
+		canaryJiraToken,
+		canaryJiraBasic,
+	}
+
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+	assertNoCanary(t, "dispatcher slog output", logs, allCanaries...)
+
+	for _, it := range items {
+		dl := loadDelivery(t, r, it.decID, it.delID)
+		assertNoCanary(t, "delivery.LastError("+it.delID+")", dl.LastError, allCanaries...)
+		conn, err := r.GetConnection(context.Background(), it.connID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertNoCanary(t, "connection.LastError("+it.connID+")", conn.LastError, allCanaries...)
+		assertNoCanary(t, "connection.ConfigJSON("+it.connID+")", string(conn.ConfigJSON), secretCanaries...)
+	}
+}
+
+type syncBuffer struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}

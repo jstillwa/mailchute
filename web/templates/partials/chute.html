@@ -104,7 +104,7 @@
           </div>
           <ol class="trace-steps">
             {{range .LastDrop.VisibleSteps}}
-            <li class="trace-step" data-step-node="{{.NodeID}}" data-step-lane="{{.BranchID}}">
+            <li class="trace-step" data-step-node="{{.NodeID}}" data-step-lanes="{{joinLanes .}}">
               <div class="trace-step-head">
                 <strong>{{.Title}}</strong>
                 <span class="trace-branch">{{.BranchLabel}}</span>
@@ -114,6 +114,20 @@
             </li>
             {{end}}
           </ol>
+          {{if .LastDrop.IntegrationPreviews}}
+          <section class="trace-integrations" aria-label="Integration preview">
+            <h4>Integration preview (not sent)</h4>
+            <ul>
+              {{range .LastDrop.IntegrationPreviews}}
+              <li>
+                <strong>{{.NodeTitle}}</strong> ({{.ConnName}}{{if .Provider}} · {{.Provider}}{{end}})
+                {{if .Title}}<div><span class="trace-kind">Title</span> {{.Title}}</div>{{end}}
+                {{if .Message}}<div><span class="trace-kind">Message</span> {{.Message}}</div>{{end}}
+              </li>
+              {{end}}
+            </ul>
+          </section>
+          {{end}}
           <div class="trace-result" id="trace-result" data-step-bin="{{.LastDrop.Folder}}">
             <p>{{.LastDrop.Summary}}</p>
           </div>

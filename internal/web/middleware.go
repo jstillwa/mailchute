@@ -2,6 +2,10 @@ package web
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -66,7 +70,8 @@ func (s *Server) withSecurityAndRecovery(next http.Handler) http.Handler {
 			h.Set("Cache-Control", "no-store")
 		}
 
-		if r.Method == http.MethodPost && r.URL.Path != "/webhooks/graph" && r.URL.Path != "/webhooks/graph/lifecycle" {
+		isNonSafe := r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions
+		if isNonSafe {
 			r.Body = http.MaxBytesReader(w, r.Body, maxUIBodyBytes)
 			if r.URL.Path != "/dev/login" {
 				user, sess, err := s.sessions.Authenticate(r.Context(), r)
@@ -135,6 +140,46 @@ func writeJSON(w http.ResponseWriter, status int, payload string) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_, _ = w.Write([]byte(payload))
+}
+
+func (s *Server) signBanner(sess db.Session, param, msg string) string {
+	mac := hmac.New(sha256.New, sess.TokenHash)
+	_, _ = mac.Write([]byte("banner\x00" + param + "\x00" + msg))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:16])
+}
+
+func (s *Server) signedRedirectURL(sess db.Session, basePath string, params url.Values, bannerParam, bannerMsg string) string {
+	q := url.Values{}
+	for k, vals := range params {
+		for _, v := range vals {
+			q.Add(k, v)
+		}
+	}
+	if bannerParam != "" && bannerMsg != "" {
+		q.Set(bannerParam, bannerMsg)
+		q.Set("bmac", s.signBanner(sess, bannerParam, bannerMsg))
+	}
+	if encoded := q.Encode(); encoded != "" {
+		return basePath + "?" + encoded
+	}
+	return basePath
+}
+
+func (s *Server) verifiedBanner(r *http.Request, sess db.Session, param string) string {
+	q := r.URL.Query()
+	msg := q.Get(param)
+	if msg == "" {
+		return ""
+	}
+	want := s.signBanner(sess, param, msg)
+	got := q.Get("bmac_" + param)
+	if got == "" {
+		got = q.Get("bmac")
+	}
+	if got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
+		return ""
+	}
+	return strings.TrimSpace(msg)
 }
 
 func logWarn(logger *slog.Logger, msg string, err error) {

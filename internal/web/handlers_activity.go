@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/jstillwa/mailchute/internal/db"
 	"github.com/jstillwa/mailchute/internal/ir"
@@ -123,12 +124,22 @@ func (s *Server) handleActivityGet(w http.ResponseWriter, r *http.Request, user 
 		return
 	}
 
+	decisionIDs := make([]int64, 0, len(decisions))
+	for _, dc := range decisions {
+		decisionIDs = append(decisionIDs, dc.ID)
+	}
+	deliveriesByDec, _ := repo.ListDeliveriesForDecisions(r.Context(), decisionIDs)
+
 	rows := make([]activityRowVM, 0, len(decisions))
 	hasRestorableLive := false
 	for _, dc := range decisions {
 		restored := !dc.RestoredAt.IsZero()
 		if !dc.DryRun && !restored {
 			hasRestorableLive = true
+		}
+		var delVMs []activityDeliveryVM
+		for _, dl := range deliveriesByDec[dc.ID] {
+			delVMs = append(delVMs, buildActivityDeliveryVM(dl))
 		}
 		rows = append(rows, activityRowVM{
 			ID:                dc.ID,
@@ -138,6 +149,7 @@ func (s *Server) handleActivityGet(w http.ResponseWriter, r *http.Request, user 
 			DestinationFolder: dc.DestinationFolder,
 			DryRun:            dc.DryRun,
 			Restored:          restored,
+			Deliveries:        delVMs,
 		})
 	}
 
@@ -166,9 +178,9 @@ func (s *Server) handleActivityGet(w http.ResponseWriter, r *http.Request, user 
 			DisableHistory: true,
 			User:           user,
 			CSRFToken:      s.sessions.CSRFToken(sess),
-			OKBanner:       strings.TrimSpace(r.URL.Query().Get("ok")),
-			WarnBanner:     strings.TrimSpace(r.URL.Query().Get("warn")),
-			ErrorBanner:    strings.TrimSpace(r.URL.Query().Get("err")),
+			OKBanner:       s.verifiedBanner(r, sess, "ok"),
+			WarnBanner:     s.verifiedBanner(r, sess, "warn"),
+			ErrorBanner:    s.verifiedBanner(r, sess, "err"),
 		},
 		Query: activityQueryVM{
 			Sort:           rawSort,
@@ -220,23 +232,83 @@ func (s *Server) writeActivityTSV(w http.ResponseWriter, decisions []db.Decision
 	}
 }
 
-// sanitizeTSVCell strips tabs/newlines and neutralizes spreadsheet formula prefixes
-// (=, +, -, @) per REF-Spreadsheet-Injection-Defense.md.
+// sanitizeTSVCell strips tabs/newlines/control chars/BOM and neutralizes
+// spreadsheet formula prefixes (=, +, -, @) even after leading whitespace,
+// quotes, BOM, or control characters per REF-Spreadsheet-Injection-Defense.md.
 func sanitizeTSVCell(val string) string {
-	clean := strings.NewReplacer("\t", " ", "\r", " ", "\n", " ").Replace(val)
+	replaced := strings.NewReplacer("\t", " ", "\r", " ", "\n", " ").Replace(val)
+	if replaced == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(replaced))
+	for _, r := range replaced {
+		if unicode.IsControl(r) || r == '\uFEFF' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	clean := b.String()
 	if clean == "" {
 		return ""
 	}
-	switch clean[0] {
-	case '=', '+', '-', '@':
-		return "'" + clean
+	trimmed := strings.TrimLeftFunc(clean, func(r rune) bool {
+		return unicode.IsSpace(r) || r == '"' || r == '\uFEFF' || unicode.IsControl(r)
+	})
+	if trimmed != "" {
+		switch trimmed[0] {
+		case '=', '+', '-', '@':
+			return "'" + clean
+		}
 	}
 	return clean
 }
 
-func (s *Server) handleActivityRestore(w http.ResponseWriter, r *http.Request, user db.User, _ db.Session) {
+func buildActivityDeliveryVM(dl db.IntegrationDelivery) activityDeliveryVM {
+	vm := activityDeliveryVM{}
+	switch dl.Status {
+	case db.DeliveryDelivered:
+		vm.BadgeClass = "badge--live"
+		vm.StatusText = "Delivered"
+		if safe := safeHTTPSURL(dl.ExternalURL); safe != "" {
+			vm.ExternalURL = safe
+			vm.ExternalLabel = "View"
+		}
+	case db.DeliveryFailed:
+		vm.BadgeClass = "badge--danger"
+		vm.StatusText = "Failed"
+		vm.ErrorText = dl.LastError
+	default:
+		if dl.Attempts > 0 {
+			vm.BadgeClass = "badge--dry"
+			vm.StatusText = fmt.Sprintf("Retrying (%d/5)", dl.Attempts)
+			vm.ErrorText = dl.LastError
+		} else {
+			vm.BadgeClass = "badge"
+			vm.StatusText = "Pending"
+		}
+	}
+	return vm
+}
+
+func safeHTTPSURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil {
+		return ""
+	}
+	if strings.ContainsAny(trimmed, "\r\n\t ") {
+		return ""
+	}
+	return u.String()
+}
+
+func (s *Server) handleActivityRestore(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
 	if s.executor == nil {
-		http.Redirect(w, r, "/activity?err="+url.QueryEscape("Mail executor unavailable."), http.StatusSeeOther)
+		http.Redirect(w, r, s.signedRedirectURL(sess, "/activity", nil, "err", "Mail executor unavailable."), http.StatusSeeOther)
 		return
 	}
 	if err := r.ParseForm(); err != nil {
@@ -251,26 +323,26 @@ func (s *Server) handleActivityRestore(w http.ResponseWriter, r *http.Request, u
 		}
 	}
 	if len(ids) == 0 {
-		http.Redirect(w, r, "/activity?warn="+url.QueryEscape("Select at least one live move to undo."), http.StatusSeeOther)
+		http.Redirect(w, r, s.signedRedirectURL(sess, "/activity", nil, "warn", "Select at least one live move to undo."), http.StatusSeeOther)
 		return
 	}
 
 	report, err := s.executor.RestoreMoves(r.Context(), user, mailrun.RestoreRequest{DecisionIDs: ids})
 	if err != nil {
-		http.Redirect(w, r, "/activity?err="+url.QueryEscape("Undo failed: "+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, s.signedRedirectURL(sess, "/activity", nil, "err", "Undo failed: "+err.Error()), http.StatusSeeOther)
 		return
 	}
 
 	msg := fmt.Sprintf("Restored %d · Conflicts %d · Missing %d · Skipped %d (sorting paused).",
 		report.RestoredCount, report.ConflictCount, report.MissingCount, report.SkippedCount)
-	http.Redirect(w, r, "/activity?ok="+url.QueryEscape(msg), http.StatusSeeOther)
+	http.Redirect(w, r, s.signedRedirectURL(sess, "/activity", nil, "ok", msg), http.StatusSeeOther)
 }
 
-func (s *Server) handleActivityCorrect(w http.ResponseWriter, r *http.Request, user db.User, _ db.Session) {
+func (s *Server) handleActivityCorrect(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
 	sender := strings.TrimSpace(r.FormValue("sender"))
 	folder := strings.TrimSpace(r.FormValue("folder"))
 	if sender == "" || folder == "" {
-		http.Redirect(w, r, "/activity?err="+url.QueryEscape("Sender and target folder are required."), http.StatusSeeOther)
+		http.Redirect(w, r, s.signedRedirectURL(sess, "/activity", nil, "err", "Sender and target folder are required."), http.StatusSeeOther)
 		return
 	}
 
@@ -315,7 +387,7 @@ func (s *Server) handleActivityCorrect(w http.ResponseWriter, r *http.Request, u
 		nextWF, err = ir.AddChild(wf, "", "", ruleNode)
 	}
 	if err != nil {
-		http.Redirect(w, r, "/activity?err="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, s.signedRedirectURL(sess, "/activity", nil, "err", err.Error()), http.StatusSeeOther)
 		return
 	}
 
@@ -331,11 +403,11 @@ func (s *Server) handleActivityCorrect(w http.ResponseWriter, r *http.Request, u
 	}
 	nextWF, err = ir.AddChild(nextWF, ruleID, ir.BranchYes, actNode)
 	if err != nil {
-		http.Redirect(w, r, "/activity?err="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, s.signedRedirectURL(sess, "/activity", nil, "err", err.Error()), http.StatusSeeOther)
 		return
 	}
 	if vErr := ir.Validate(nextWF); vErr != nil {
-		http.Redirect(w, r, "/activity?err="+url.QueryEscape(vErr.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, s.signedRedirectURL(sess, "/activity", nil, "err", vErr.Error()), http.StatusSeeOther)
 		return
 	}
 
@@ -345,9 +417,9 @@ func (s *Server) handleActivityCorrect(w http.ResponseWriter, r *http.Request, u
 		return
 	}
 	if _, err := s.db.ForUser(user.ID).SaveDraft(r.Context(), dr.Revision, irBytes, "Move & teach: "+sender); err != nil {
-		http.Redirect(w, r, "/activity?err="+url.QueryEscape("Draft changed concurrently; retry."), http.StatusSeeOther)
+		http.Redirect(w, r, s.signedRedirectURL(sess, "/activity", nil, "err", "Draft changed concurrently; retry."), http.StatusSeeOther)
 		return
 	}
 
-	http.Redirect(w, r, "/?edit="+url.QueryEscape(string(ruleID))+"&toast="+url.QueryEscape("Added rule to draft (publish to activate)"), http.StatusSeeOther)
+	http.Redirect(w, r, s.signedRedirectURL(sess, "/", url.Values{"edit": {string(ruleID)}}, "toast", "Added rule to draft (publish to activate)"), http.StatusSeeOther)
 }

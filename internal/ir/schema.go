@@ -26,20 +26,22 @@ func (id NodeID) MarshalJSON() ([]byte, error) {
 	return json.Marshal(string(id))
 }
 
-// NodeType discriminates the three node kinds.
+// NodeType discriminates the five node kinds.
 type NodeType string
 
 // Node kinds.
 const (
-	TypeRule    NodeType = "rule"
-	TypeDecider NodeType = "decider"
-	TypeAction  NodeType = "action"
+	TypeRule        NodeType = "rule"
+	TypeDecider     NodeType = "decider"
+	TypeAction      NodeType = "action"
+	TypeAnd         NodeType = "and"
+	TypeIntegration NodeType = "integration"
 )
 
 // RuleField selects which deterministic matcher a rule node runs.
 type RuleField string
 
-// The 12 deterministic rule fields.
+// The 13 deterministic rule fields.
 const (
 	FieldFrom            RuleField = "from"
 	FieldDomain          RuleField = "domain"
@@ -162,15 +164,17 @@ type Workflow struct {
 	Nodes     map[NodeID]*Node `json:"nodes"`
 }
 
-// Node is one step of the tree. Exactly one of Rule, Decider, or Action is
-// set, matching Type. The JSON form is flat (see MarshalJSON).
+// Node is one step of the tree. Exactly one payload field is set, matching
+// Type. The JSON form is flat (see MarshalJSON).
 type Node struct {
-	ID      NodeID
-	Type    NodeType
-	Title   string
-	Rule    *Rule
-	Decider *Decider
-	Action  *Action
+	ID          NodeID
+	Type        NodeType
+	Title       string
+	Rule        *Rule
+	Decider     *Decider
+	Action      *Action
+	And         *And
+	Integration *Integration
 }
 
 // Rule is a deterministic yes/no check.
@@ -232,6 +236,27 @@ type Action struct {
 	NextID       NodeID    `json:"next_id"`
 }
 
+// And runs 2–4 child lanes left-to-right for the same email.
+type And struct {
+	Branches []AndBranch `json:"branches"`
+}
+
+// AndBranch is one lane of an And node.
+type AndBranch struct {
+	ID     string `json:"id"`
+	Label  string `json:"label"`
+	NextID NodeID `json:"next_id"`
+}
+
+// Integration is a leaf side-effect node referencing an opaque connection_id.
+type Integration struct {
+	ConnectionID    string            `json:"connection_id"`
+	TitleTemplate   string            `json:"title_template,omitempty"`
+	MessageTemplate string            `json:"message_template,omitempty"`
+	IncludeBody     bool              `json:"include_body,omitempty"`
+	Params          map[string]string `json:"params,omitempty"`
+}
+
 type nodeHeader struct {
 	ID    NodeID   `json:"id"`
 	Type  NodeType `json:"type"`
@@ -246,6 +271,16 @@ type ruleWire struct {
 type actionWire struct {
 	nodeHeader
 	Action
+}
+
+type andWire struct {
+	nodeHeader
+	And
+}
+
+type integrationWire struct {
+	nodeHeader
+	Integration
 }
 
 type deciderHeader struct {
@@ -296,6 +331,20 @@ func (n Node) MarshalJSON() ([]byte, error) {
 			return nil, fmt.Errorf("ir: action node %q has no action payload", n.ID)
 		}
 		return json.Marshal(actionWire{h, *n.Action})
+	case TypeAnd:
+		if n.And == nil {
+			return nil, fmt.Errorf("ir: and node %q has no and payload", n.ID)
+		}
+		branches := n.And.Branches
+		if branches == nil {
+			branches = []AndBranch{}
+		}
+		return json.Marshal(andWire{h, And{Branches: branches}})
+	case TypeIntegration:
+		if n.Integration == nil {
+			return nil, fmt.Errorf("ir: integration node %q has no integration payload", n.ID)
+		}
+		return json.Marshal(integrationWire{h, *n.Integration})
 	case TypeDecider:
 		d := n.Decider
 		if d == nil {
@@ -348,6 +397,20 @@ func (n *Node) UnmarshalJSON(data []byte) error {
 		}
 		action := w.Action
 		*n = Node{ID: w.ID, Type: w.Type, Title: w.Title, Action: &action}
+	case TypeAnd:
+		var w andWire
+		if err := decodeStrict(data, &w); err != nil {
+			return err
+		}
+		and := w.And
+		*n = Node{ID: w.ID, Type: w.Type, Title: w.Title, And: &and}
+	case TypeIntegration:
+		var w integrationWire
+		if err := decodeStrict(data, &w); err != nil {
+			return err
+		}
+		integration := w.Integration
+		*n = Node{ID: w.ID, Type: w.Type, Title: w.Title, Integration: &integration}
 	case TypeDecider:
 		switch probe.Mode {
 		case ModeChoice:
@@ -450,6 +513,23 @@ func (n *Node) Clone() *Node {
 		a := *n.Action
 		out.Action = &a
 	}
+	if n.And != nil {
+		a := *n.And
+		if n.And.Branches != nil {
+			a.Branches = append([]AndBranch(nil), n.And.Branches...)
+		}
+		out.And = &a
+	}
+	if n.Integration != nil {
+		in := *n.Integration
+		if n.Integration.Params != nil {
+			in.Params = make(map[string]string, len(n.Integration.Params))
+			for k, v := range n.Integration.Params {
+				in.Params[k] = v
+			}
+		}
+		out.Integration = &in
+	}
 	if n.Decider != nil {
 		d := *n.Decider
 		if n.Decider.Buckets != nil {
@@ -501,6 +581,12 @@ func (n *Node) Branches() []Branch {
 		}
 	case n.Type == TypeAction && n.Action != nil && n.Action.ContinueNext:
 		return []Branch{{ID: BranchContinue, Label: "Then continue", Next: n.Action.NextID}}
+	case n.Type == TypeAnd && n.And != nil:
+		out := make([]Branch, 0, len(n.And.Branches))
+		for _, b := range n.And.Branches {
+			out = append(out, Branch{ID: b.ID, Label: b.Label, Next: b.NextID})
+		}
+		return out
 	}
 	return nil
 }
@@ -597,6 +683,13 @@ func (n *Node) SetBranch(branchID string, target NodeID) error {
 		if branchID == BranchContinue {
 			n.Action.NextID = target
 			return nil
+		}
+	case n.Type == TypeAnd && n.And != nil:
+		for i := range n.And.Branches {
+			if n.And.Branches[i].ID == branchID {
+				n.And.Branches[i].NextID = target
+				return nil
+			}
 		}
 	}
 	return fmt.Errorf("%w %q on node %q", ErrUnknownBranch, branchID, n.ID)

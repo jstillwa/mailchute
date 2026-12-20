@@ -20,6 +20,7 @@ var migrations = []migration{
 	{2, "gal_cache", schemaV2},
 	{3, "user_tutorial", schemaV3},
 	{4, "gal_country", schemaV4},
+	{5, "integrations", schemaV5},
 }
 
 // latestVersion is the newest schema this binary understands.
@@ -239,6 +240,55 @@ ALTER TABLE users ADD COLUMN tutorial_seen_at TEXT NOT NULL DEFAULT '';
 
 const schemaV4 = `
 ALTER TABLE gal_users ADD COLUMN country TEXT NOT NULL DEFAULT '';
+`
+
+const schemaV5 = `
+CREATE UNIQUE INDEX decisions_user_id ON decisions(user_id, id);
+
+CREATE TABLE integration_connections (
+	id                 TEXT    PRIMARY KEY,
+	user_id            TEXT    NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	provider           TEXT    NOT NULL,
+	name               TEXT    NOT NULL,
+	config_json        TEXT    NOT NULL DEFAULT '{}',
+	secrets_ciphertext BLOB    NOT NULL,
+	status             TEXT    NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'deleted')),
+	consecutive_errors INTEGER NOT NULL DEFAULT 0,
+	last_error         TEXT    NOT NULL DEFAULT '',
+	created_at         INTEGER NOT NULL,
+	updated_at         INTEGER NOT NULL,
+	UNIQUE (user_id, id)
+) STRICT;
+CREATE INDEX integration_connections_user ON integration_connections(user_id);
+
+CREATE TABLE integration_deliveries (
+	id                  TEXT    PRIMARY KEY,
+	user_id             TEXT    NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	decision_id         INTEGER NOT NULL,
+	immutable_msg_id    TEXT    NOT NULL,
+	workflow_version_id INTEGER NOT NULL,
+	node_id             TEXT    NOT NULL,
+	connection_id       TEXT    NOT NULL,
+	payload_ciphertext  BLOB    NOT NULL,
+	status              TEXT    NOT NULL CHECK (status IN ('pending', 'sending', 'delivered', 'failed')),
+	attempts            INTEGER NOT NULL DEFAULT 0,
+	next_attempt_at     INTEGER NOT NULL,
+	last_attempted_at   INTEGER NOT NULL DEFAULT 0,
+	ever_claimed        INTEGER NOT NULL DEFAULT 0 CHECK (ever_claimed IN (0, 1)),
+	last_error          TEXT    NOT NULL DEFAULT '',
+	external_url        TEXT    NOT NULL DEFAULT '',
+	created_at          INTEGER NOT NULL,
+	updated_at          INTEGER NOT NULL,
+	UNIQUE (user_id, immutable_msg_id, workflow_version_id, node_id),
+	FOREIGN KEY (user_id, decision_id) REFERENCES decisions(user_id, id) ON DELETE CASCADE,
+	FOREIGN KEY (user_id, workflow_version_id) REFERENCES workflow_versions(user_id, id) ON DELETE CASCADE,
+	FOREIGN KEY (user_id, connection_id) REFERENCES integration_connections(user_id, id)
+) STRICT;
+CREATE INDEX integration_deliveries_due ON integration_deliveries(status, next_attempt_at);
+CREATE INDEX integration_deliveries_user_decision ON integration_deliveries(user_id, decision_id);
+CREATE INDEX integration_deliveries_user_created ON integration_deliveries(user_id, created_at);
+CREATE INDEX integration_deliveries_user_attempted ON integration_deliveries(user_id, last_attempted_at);
+CREATE INDEX integration_deliveries_created ON integration_deliveries(created_at);
 `
 
 // migrate applies pending migrations and refuses a schema newer than this

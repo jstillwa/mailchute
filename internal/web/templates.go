@@ -32,11 +32,30 @@ func loadTemplates() (*templateSet, error) {
 			}
 			return errs["buckets."+bucketID+"."+field]
 		},
+		"joinLanes": func(st engine.TraceStep) string {
+			if len(st.BranchIDs) > 0 {
+				return strings.Join(st.BranchIDs, "\x1f")
+			}
+			return st.BranchID
+		},
+		"condStr": func(cond any, a, b string) string {
+			if s, ok := cond.(string); ok {
+				if s != "" {
+					return a
+				}
+				return b
+			}
+			if bv, ok := cond.(bool); ok && bv {
+				return a
+			}
+			return b
+		},
 	}
 
 	pageNames := []string{
 		"login.html",
 		"board.html",
+		"integrations.html",
 		"activity.html",
 		"admin.html",
 		"help.html",
@@ -112,6 +131,8 @@ type boardVM struct {
 	PreviousVersion       *db.WorkflowVersion
 	CanUndo               bool
 	PublishWarnings       []ir.Warning
+	DraftIssues           []string
+	ConnectionWarnings    []connectionWarningVM
 	Toast                 string
 	Assistant             assistantPanelVM
 	Root                  *treeNodeVM
@@ -127,6 +148,25 @@ type boardVM struct {
 	ShowTutorial          bool
 }
 
+type connectionWarningVM struct {
+	Name      string
+	Status    string
+	LastError string
+}
+
+type connOptionVM struct {
+	ID    string
+	Label string
+}
+
+type integrationPreviewVM struct {
+	NodeTitle string
+	ConnName  string
+	Provider  string
+	Title     string
+	Message   string
+}
+
 type binVM struct {
 	Name  string
 	Count int
@@ -139,10 +179,11 @@ type deckItemVM struct {
 }
 
 type dropTraceVM struct {
-	Email        coach.SampleEmail
-	VisibleSteps []engine.TraceStep
-	Folder       string
-	Summary      string
+	Email               coach.SampleEmail
+	VisibleSteps        []engine.TraceStep
+	Folder              string
+	Summary             string
+	IntegrationPreviews []integrationPreviewVM
 }
 
 type inspectorVM struct {
@@ -171,31 +212,37 @@ type coachDiffVM struct {
 }
 
 type treeNodeVM struct {
-	Node             *ir.Node
-	CSRFToken        string
-	DraftRevision    int64
-	Family           string
-	KindLabel        string
-	Summary          string
-	IsOpen           bool
-	IsRule           bool
-	IsDecider        bool
-	IsChoice         bool
-	IsYesNo          bool
-	IsScale          bool
-	IsAction         bool
-	IsTerminalAction bool
-	StopBin          string
-	StopClass        string
-	BinPathsAttr     string
-	RuleFields       []ruleFieldOption
-	FromChips        []fromChipVM
-	GALUsers         []db.GALUser
-	GALGroupOptions  []galGroupOption
-	LevelsText       string
-	FieldErrors      map[string]string
-	CoachDiff        *coachDiffVM
-	Branches         []branchVM
+	Node                   *ir.Node
+	CSRFToken              string
+	DraftRevision          int64
+	Family                 string
+	KindLabel              string
+	Summary                string
+	IsOpen                 bool
+	IsRule                 bool
+	IsDecider              bool
+	IsChoice               bool
+	IsYesNo                bool
+	IsScale                bool
+	IsAction               bool
+	IsTerminalAction       bool
+	IsAnd                  bool
+	IsIntegration          bool
+	IntegrationConnOptions []connOptionVM
+	IntegrationProjectKey  string
+	IntegrationIssueType   string
+	IntegrationAllowBody   bool
+	StopBin                string
+	StopClass              string
+	BinPathsAttr           string
+	RuleFields             []ruleFieldOption
+	FromChips              []fromChipVM
+	GALUsers               []db.GALUser
+	GALGroupOptions        []galGroupOption
+	LevelsText             string
+	FieldErrors            map[string]string
+	CoachDiff              *coachDiffVM
+	Branches               []branchVM
 }
 
 type fromChipVM struct {
@@ -276,6 +323,15 @@ type activityRowVM struct {
 	DestinationFolder string
 	DryRun            bool
 	Restored          bool
+	Deliveries        []activityDeliveryVM
+}
+
+type activityDeliveryVM struct {
+	BadgeClass    string
+	StatusText    string
+	ErrorText     string
+	ExternalURL   string
+	ExternalLabel string
 }
 
 type adminVM struct {
@@ -320,9 +376,23 @@ func buildTreeVM(
 	gal db.GALSummary,
 	draftRev int64,
 	csrfToken string,
+	allowBody bool,
+	conns ...db.IntegrationConnection,
 ) *treeNodeVM {
 	if wf == nil || wf.RootID == "" || wf.Nodes[wf.RootID] == nil {
 		return nil
+	}
+
+	connOpts := make([]connOptionVM, 0, len(conns))
+	for _, c := range conns {
+		label := c.Name + " (" + c.Provider + ")"
+		if c.Status != db.ConnActive {
+			label += " — " + string(c.Status)
+		}
+		connOpts = append(connOpts, connOptionVM{
+			ID:    c.ID,
+			Label: label,
+		})
 	}
 
 	userByEmail := make(map[string]db.GALUser, len(gal.Users))
@@ -431,6 +501,20 @@ func buildTreeVM(
 					vm.StopClass = "stop-cap--archive"
 				}
 			}
+		case ir.TypeAnd:
+			vm.Family = "and"
+			vm.KindLabel = "Do All (AND)"
+			vm.IsAnd = true
+		case ir.TypeIntegration:
+			vm.Family = "int"
+			vm.KindLabel = "Integration"
+			vm.IsIntegration = true
+			vm.IntegrationConnOptions = connOpts
+			vm.IntegrationAllowBody = allowBody
+			if n.Integration != nil && n.Integration.Params != nil {
+				vm.IntegrationProjectKey = n.Integration.Params["project_key"]
+				vm.IntegrationIssueType = n.Integration.Params["issue_type"]
+			}
 		}
 
 		for _, br := range n.Branches() {
@@ -476,6 +560,9 @@ func branchLabelClass(n *ir.Node, branchID string) string {
 	case ir.BranchLow:
 		return "lane-label--low"
 	default:
+		if n != nil && n.Type == ir.TypeAnd {
+			return "lane-label--and"
+		}
 		if n != nil && n.Type == ir.TypeDecider {
 			return "lane-label--bucket"
 		}
@@ -542,6 +629,16 @@ func summarizeNode(n *ir.Node, gal db.GALSummary) string {
 			parts = append(parts, "Stop")
 		}
 		return strings.Join(parts, " · ")
+	case n.Type == ir.TypeAnd && n.And != nil:
+		return fmt.Sprintf("Runs all %d branches", len(n.And.Branches))
+	case n.Type == ir.TypeIntegration && n.Integration != nil:
+		if n.Integration.TitleTemplate != "" {
+			return n.Integration.TitleTemplate
+		}
+		if n.Integration.MessageTemplate != "" {
+			return n.Integration.MessageTemplate
+		}
+		return "Send outbound action"
 	}
 	return ""
 }
@@ -714,10 +811,11 @@ type storedDeckState struct {
 }
 
 type storedDropTrace struct {
-	Email   coach.SampleEmail  `json:"email"`
-	Steps   []engine.TraceStep `json:"steps"`
-	Folder  string             `json:"folder"`
-	Summary string             `json:"summary"`
+	Email               coach.SampleEmail      `json:"email"`
+	Steps               []engine.TraceStep     `json:"steps"`
+	Folder              string                 `json:"folder"`
+	Summary             string                 `json:"summary"`
+	IntegrationPreviews []integrationPreviewVM `json:"integration_previews,omitempty"`
 }
 
 type pendingCoachState struct {

@@ -4,8 +4,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
+	"strings"
 	"time"
 
 	"github.com/jstillwa/mailchute/internal/auth"
@@ -14,9 +18,15 @@ import (
 	"github.com/jstillwa/mailchute/internal/db"
 	"github.com/jstillwa/mailchute/internal/decider"
 	"github.com/jstillwa/mailchute/internal/graph"
+	"github.com/jstillwa/mailchute/internal/integration"
 	"github.com/jstillwa/mailchute/internal/mailrun"
 	"github.com/jstillwa/mailchute/internal/web"
 )
+
+type devWiring struct {
+	integrationClient   *integration.SafeHTTPClient
+	integrationRegistry *integration.Registry
+}
 
 func wireApp(ctx context.Context, cfg *config.Config, database *db.DB, logger *slog.Logger) (*appWiring, error) {
 	sessions, err := auth.NewSessionManager(auth.SessionConfig{
@@ -36,47 +46,148 @@ func wireApp(ctx context.Context, cfg *config.Config, database *db.DB, logger *s
 	devCoach := coach.NewDevCoach()
 	stormLimiter := decider.NewStormLimiter(decider.DefaultStormLimitPerHour, nil)
 
-	executor, err := mailrun.NewExecutor(mailrun.ExecutorConfig{
+	keyBytes, err := cfg.IntegrationEncryptionKeyBytes()
+	if err != nil {
+		return nil, fmt.Errorf("init integration key: %w", err)
+	}
+	keystore, err := integration.NewKeystore(keyBytes)
+	if err != nil {
+		return nil, fmt.Errorf("init integration keystore: %w", err)
+	}
+	intClient := integration.NewSafeHTTPClient(integration.SafeClientConfig{
+		BlockedCIDRs: cfg.IntegrationBlockedCIDRs,
+		Transport:    devRoundTripper{},
+	})
+	intRegistry := integration.NewDefaultRegistry(integration.DefaultRegistryConfig{
+		WebhookAllowedHosts: cfg.IntegrationWebhookAllowedHosts,
+	})
+	dispatcher, err := integration.NewDispatcher(integration.DispatcherConfig{
 		DB:           database,
-		Graph:        mockGraph,
-		Decider:      dec,
-		StormLimiter: stormLimiter,
+		Keystore:     keystore,
+		Client:       intClient,
+		Registry:     intRegistry,
+		DisallowBody: !cfg.IntegrationAllowBody,
 		Logger:       logger,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init integration dispatcher: %w", err)
+	}
+
+	executor, err := mailrun.NewExecutor(mailrun.ExecutorConfig{
+		DB:                   database,
+		Graph:                mockGraph,
+		Decider:              dec,
+		StormLimiter:         stormLimiter,
+		Keystore:             keystore,
+		IntegrationAllowBody: cfg.IntegrationAllowBody,
+		OnDeliveriesEnqueued: dispatcher.Notify,
+		Logger:               logger,
 	})
 	if err != nil {
 		return nil, err
 	}
 
 	runner, err := mailrun.NewRunner(mailrun.RunnerConfig{
-		DB:                 database,
-		Graph:              mockGraph,
-		Executor:           executor,
-		AllowEmptyCanaries: true,
-		Logger:             logger,
+		DB:                    database,
+		Graph:                 mockGraph,
+		Executor:              executor,
+		IntegrationDispatcher: dispatcher,
+		AllowEmptyCanaries:    true,
+		Logger:                logger,
 	})
 	if err != nil {
 		return nil, err
 	}
 
 	srv, err := web.NewServer(web.Config{
-		DB:           database,
-		Sessions:     sessions,
-		Coach:        devCoach,
-		Decider:      dec,
-		StormLimiter: stormLimiter,
-		Executor:     executor,
-		OktaOrigin:   cfg.OktaOrigin(),
-		OrgName:      cfg.OrgName,
-		DevMode:      cfg.DevMode,
-		Logger:       logger,
+		DB:                   database,
+		Sessions:             sessions,
+		Coach:                devCoach,
+		Decider:              dec,
+		StormLimiter:         stormLimiter,
+		Executor:             executor,
+		Keystore:             keystore,
+		IntegrationClient:    intClient,
+		IntegrationRegistry:  intRegistry,
+		IntegrationAllowBody: cfg.IntegrationAllowBody,
+		OktaOrigin:           cfg.OktaOrigin(),
+		OrgName:              cfg.OrgName,
+		DevMode:              cfg.DevMode,
+		Logger:               logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init web server: %w", err)
 	}
 
 	return &appWiring{
+		devWiring: devWiring{
+			integrationClient:   intClient,
+			integrationRegistry: intRegistry,
+		},
 		server: srv,
 		runner: runner,
+	}, nil
+}
+
+type devRoundTripper struct{}
+
+func (devRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	host := strings.ToLower(req.URL.Hostname())
+	path := req.URL.Path
+	status := http.StatusOK
+	body := `{"ok":true}`
+
+	switch {
+	case strings.Contains(host, "powerplatform."), strings.Contains(host, "appsplatform.us"):
+		status, body = http.StatusAccepted, ""
+	case strings.HasSuffix(host, ".atlassian.net"), host == "api.atlassian.com":
+		switch {
+		case strings.Contains(path, "/_edge/tenant_info"):
+			body = `{"cloudId":"00000000-0000-4000-8000-000000000001"}`
+		case strings.Contains(path, "/project/search"):
+			body = `{"values":[{"key":"DEV"}]}`
+		case strings.Contains(path, "/createmeta"):
+			projKey := strings.TrimSpace(req.URL.Query().Get("projectKeys"))
+			if projKey == "" {
+				projKey = "DEV"
+			}
+			issueType := strings.TrimSpace(req.URL.Query().Get("issuetypeNames"))
+			if issueType == "" {
+				issueType = "Task"
+			}
+			b, _ := json.Marshal(map[string]any{
+				"projects": []map[string]any{
+					{
+						"key": projKey,
+						"issuetypes": []map[string]any{
+							{
+								"name":   issueType,
+								"fields": map[string]any{"labels": map[string]any{}},
+							},
+						},
+					},
+				},
+			})
+			body = string(b)
+		case strings.Contains(path, "/search/jql"):
+			body = `{"issues":[]}`
+		case req.Method == http.MethodPost && strings.HasSuffix(path, "/issue"):
+			status, body = http.StatusCreated, `{"id":"10101","key":"DEV-101"}`
+		default:
+			body = `{}`
+		}
+	}
+
+	hdr := make(http.Header)
+	if body != "" {
+		hdr.Set("Content-Type", "application/json")
+	}
+	return &http.Response{
+		StatusCode: status,
+		Status:     fmt.Sprintf("%d %s", status, http.StatusText(status)),
+		Header:     hdr,
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    req,
 	}, nil
 }
 

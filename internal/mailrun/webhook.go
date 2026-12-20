@@ -46,20 +46,26 @@ func (r *Runner) WakeUser(userID string) {
 	if r == nil || strings.TrimSpace(userID) == "" {
 		return
 	}
-	leaseCtx, ok := r.LeaseContext()
-	if !ok {
+	r.stateMu.Lock()
+	if !r.leaseHeld || r.leaseCtx == nil {
+		r.stateMu.Unlock()
 		return
 	}
+	leaseCtx := r.leaseCtx
+	r.wakeWG.Add(1)
+	r.stateMu.Unlock()
 
 	r.flightMu.Lock()
 	if st := r.userFlight[userID]; st != nil && st.running {
 		st.dirty = true
 		r.flightMu.Unlock()
+		r.wakeWG.Done()
 		return
 	}
 	r.flightMu.Unlock()
 
 	go func() {
+		defer r.wakeWG.Done()
 		ctx, cancel := context.WithTimeout(leaseCtx, webhookTriggerSweepWindow)
 		defer cancel()
 		if !r.HasLease() {

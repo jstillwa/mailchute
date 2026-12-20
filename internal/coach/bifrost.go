@@ -366,7 +366,7 @@ func (b *Bifrost) GenerateSampleDeck(ctx context.Context, userID string, wf *ir.
 	if wf == nil {
 		return nil, ErrInvalidWorkflow
 	}
-	irBytes, err := ir.Marshal(wf)
+	irBytes, err := ir.Marshal(scrubWorkflowForCoach(wf))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidWorkflow, err)
 	}
@@ -465,6 +465,22 @@ func (b *Bifrost) callChatCompletionsWithMaxTokens(ctx context.Context, systemPr
 		return "", fmt.Errorf("%w: empty completion content", ErrBadProposal)
 	}
 	return comp.Choices[0].Message.Content, nil
+}
+
+func scrubWorkflowForCoach(wf *ir.Workflow) *ir.Workflow {
+	if wf == nil {
+		return nil
+	}
+	cp := wf.Clone()
+	for _, n := range cp.Nodes {
+		if n == nil || n.Type != ir.TypeIntegration || n.Integration == nil {
+			continue
+		}
+		n.Integration.TitleTemplate = ""
+		n.Integration.MessageTemplate = ""
+		n.Integration.Params = nil
+	}
+	return cp
 }
 
 func validateImproveTarget(wf *ir.Workflow, nodeID ir.NodeID) (*ir.Node, error) {

@@ -256,6 +256,31 @@
   font-size: 0.875rem;
 }
 
+.trace-integrations {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.5rem 0.625rem;
+  border: 1px solid #d8b4fe;
+  border-left: 3px solid var(--int);
+  border-radius: 8px;
+  background: var(--int-tint);
+  font-size: 0.8125rem;
+}
+
+.trace-integrations h4 {
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--int);
+}
+
+.trace-integrations ul {
+  margin: 0;
+  padding-left: 1.1rem;
+  display: grid;
+  gap: 0.25rem;
+}
+
 .trace-body {
   display: grid;
   gap: 0.375rem;

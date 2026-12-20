@@ -3,8 +3,10 @@ package db_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"html/template"
+	"net/url"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/net/html"
+	_ "modernc.org/sqlite"
 
 	"github.com/jstillwa/mailchute/internal/db"
 	"github.com/jstillwa/mailchute/internal/engine"
@@ -184,6 +187,62 @@ func TestCrossTableForUserIsolation(t *testing.T) {
 		t.Fatalf("alice RecordFailure deferred: %v", err)
 	}
 
+	// 5. integration_connections & integration_deliveries
+	aliceConn, err := aliceRepo.CreateConnection(ctx, db.CreateConnectionInput{
+		Provider:          "slack",
+		Name:              "Alice Alerts",
+		ConfigJSON:        []byte(`{"channel":"#alice"}`),
+		SecretsCiphertext: []byte("alice-secret-ct"),
+	})
+	if err != nil {
+		t.Fatalf("alice CreateConnection: %v", err)
+	}
+	aliceDeletedConn, err := aliceRepo.CreateConnection(ctx, db.CreateConnectionInput{
+		Provider:          "webhook",
+		Name:              "Alice Deleted",
+		ConfigJSON:        []byte(`{"url":"https://alice.example/old"}`),
+		SecretsCiphertext: []byte("alice-old-secret"),
+	})
+	if err != nil {
+		t.Fatalf("alice CreateConnection deleted: %v", err)
+	}
+	if err := aliceRepo.SoftDeleteConnection(ctx, aliceDeletedConn.ID); err != nil {
+		t.Fatalf("alice SoftDeleteConnection: %v", err)
+	}
+	if created, err := aliceRepo.CreateIntent(ctx, db.Intent{
+		ImmutableMsgID:     "msg-alice-int",
+		WorkflowVersionID:  v2.ID,
+		PlannedEffectsJSON: []byte(`{"placement":"archive"}`),
+		Status:             db.IntentPatching,
+	}); err != nil || !created {
+		t.Fatalf("alice CreateIntent integration: created=%v err=%v", created, err)
+	}
+	if err := aliceRepo.CompleteIntentWithDecision(ctx, db.CompleteIntentInput{
+		ImmutableMsgID:    "msg-alice-int",
+		WorkflowVersionID: v2.ID,
+		Decision: db.Decision{
+			ImmutableMsgID:    "msg-alice-int",
+			WorkflowVersionID: v2.ID,
+			Sender:            "alerts@acme.example",
+			Subject:           "Alice Integration Event",
+			DestinationFolder: "Archive",
+		},
+		Deliveries: []db.NewIntegrationDelivery{
+			{ID: "del_alice_iso_1", NodeID: "n_alice_int_1", ConnectionID: aliceConn.ID, PayloadCiphertext: []byte("alice-payload-ct")},
+			{ID: "del_alice_iso_2", NodeID: "n_alice_int_2", ConnectionID: aliceConn.ID, PayloadCiphertext: []byte("alice-payload-ct-2")},
+		},
+	}); err != nil {
+		t.Fatalf("alice CompleteIntentWithDecision: %v", err)
+	}
+	if err := d.MarkDeliveryDelivered(ctx, "del_alice_iso_2", "https://alice.example/msg/2"); err != nil {
+		t.Fatalf("MarkDeliveryDelivered alice: %v", err)
+	}
+	aliceIntDecs, err := aliceRepo.ListDecisions(ctx, db.DecisionQuery{Search: "Alice Integration Event"})
+	if err != nil || len(aliceIntDecs) != 1 {
+		t.Fatalf("alice integration decision lookup = %+v, err=%v", aliceIntDecs, err)
+	}
+	aliceIntDecisionID := aliceIntDecs[0].ID
+
 	// ---- Verify Bob cannot read any of Alice's rows ----
 	if bu, err := bobRepo.User(ctx); err != nil || bu.ID != bob.ID {
 		t.Fatalf("bob User() = %+v, %v", bu, err)
@@ -236,6 +295,27 @@ func TestCrossTableForUserIsolation(t *testing.T) {
 	if due, err := bobRepo.ListDueDeferred(ctx); err != nil || len(due) != 0 {
 		t.Errorf("bob ListDueDeferred() = %d, %v", len(due), err)
 	}
+	if _, err := bobRepo.GetConnection(ctx, aliceConn.ID); !errors.Is(err, db.ErrNotFound) {
+		t.Errorf("bob GetConnection(alice active) = %v, want ErrNotFound", err)
+	}
+	if _, err := bobRepo.GetConnection(ctx, aliceDeletedConn.ID); !errors.Is(err, db.ErrNotFound) {
+		t.Errorf("bob GetConnection(alice deleted) = %v, want ErrNotFound", err)
+	}
+	if conns, err := bobRepo.ListConnections(ctx); err != nil || len(conns) != 0 {
+		t.Errorf("bob ListConnections() = %d, %v", len(conns), err)
+	}
+	if conns, err := bobRepo.ListConnectionsByIDs(ctx, []string{aliceConn.ID, aliceDeletedConn.ID}); err != nil || len(conns) != 0 {
+		t.Errorf("bob ListConnectionsByIDs(alice) = %d, %v", len(conns), err)
+	}
+	if dels, err := bobRepo.ListDeliveriesForDecisions(ctx, []int64{aliceIntDecisionID}); err != nil || len(dels) != 0 {
+		t.Errorf("bob ListDeliveriesForDecisions(alice) = %+v, %v", dels, err)
+	}
+	if pend, err := bobRepo.CountPendingDeliveries(ctx); err != nil || pend != 0 {
+		t.Errorf("bob CountPendingDeliveries() = %d, %v", pend, err)
+	}
+	if sent, err := bobRepo.CountUserDeliveriesSince(ctx, time.Now().Add(-time.Hour)); err != nil || sent != 0 {
+		t.Errorf("bob CountUserDeliveriesSince() = %d, %v", sent, err)
+	}
 
 	// ---- Verify Bob cannot mutate, publish, undo, activate, restore, hijack, or clear Alice's rows ----
 	if err := bobRepo.SetSortingEnabled(ctx, false); err != nil {
@@ -272,6 +352,49 @@ func TestCrossTableForUserIsolation(t *testing.T) {
 	}
 	if _, err := bobRepo.UndoDraft(ctx, bobRev1); !errors.Is(err, db.ErrNotFound) {
 		t.Errorf("bob UndoDraft with empty own history = %v, want ErrNotFound", err)
+	}
+
+	// Bob cannot publish a workflow referencing Alice's integration connection.
+	bobCrossIntWF := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "bob_int",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"bob_int": {
+				ID:          "bob_int",
+				Type:        ir.TypeIntegration,
+				Title:       "Steal Alice Conn",
+				Integration: &ir.Integration{ConnectionID: aliceConn.ID},
+			},
+		},
+	}
+	bobCrossIntBytes, err := ir.Marshal(bobCrossIntWF)
+	if err != nil {
+		t.Fatalf("ir.Marshal(bobCrossIntWF): %v", err)
+	}
+	bobRev2, err := bobRepo.SaveDraft(ctx, bobRev1, bobCrossIntBytes, "bob cross-user conn ref")
+	if err != nil {
+		t.Fatalf("bob SaveDraft rev2: %v", err)
+	}
+	if _, err := bobRepo.PublishDraft(ctx, bobRev2); !errors.Is(err, db.ErrInvalidConnectionRef) {
+		t.Errorf("bob PublishDraft referencing alice connection = %v, want ErrInvalidConnectionRef", err)
+	}
+
+	if _, err := bobRepo.UpdateConnection(ctx, aliceConn.ID, db.UpdateConnectionInput{
+		Name:              "hijacked",
+		ConfigJSON:        []byte(`{"channel":"#bob"}`),
+		SecretsCiphertext: []byte("bob-secret"),
+		ClearErrors:       true,
+	}); !errors.Is(err, db.ErrNotFound) {
+		t.Errorf("bob UpdateConnection(alice) = %v, want ErrNotFound", err)
+	}
+	if err := bobRepo.SetConnectionStatus(ctx, aliceConn.ID, db.ConnPaused, true); !errors.Is(err, db.ErrNotFound) {
+		t.Errorf("bob SetConnectionStatus(alice) = %v, want ErrNotFound", err)
+	}
+	if err := bobRepo.SoftDeleteConnection(ctx, aliceConn.ID); !errors.Is(err, db.ErrNotFound) {
+		t.Errorf("bob SoftDeleteConnection(alice) = %v, want ErrNotFound", err)
+	}
+	if paused, err := bobRepo.PauseAllForUser(ctx); err != nil || paused != 0 {
+		t.Errorf("bob PauseAllForUser() = %d, %v, want 0", paused, err)
 	}
 
 	if err := bobRepo.ActivateVersion(ctx, v1.ID); !errors.Is(err, db.ErrNotFound) {
@@ -375,6 +498,36 @@ func TestCrossTableForUserIsolation(t *testing.T) {
 	if due, err := aliceRepo.ListDueDeferred(ctx); err != nil || len(due) != 1 {
 		t.Errorf("alice deferred failure mutated: %+v, %v", due, err)
 	}
+	if ac, err := aliceRepo.GetConnection(ctx, aliceConn.ID); err != nil || ac.Status != db.ConnActive ||
+		ac.Name != "Alice Alerts" || string(ac.ConfigJSON) != `{"channel":"#alice"}` || !bytes.Equal(ac.SecretsCiphertext, []byte("alice-secret-ct")) {
+		t.Errorf("alice active connection mutated: %+v, %v", ac, err)
+	}
+	if dc, err := aliceRepo.GetConnection(ctx, aliceDeletedConn.ID); err != nil || dc.Status != db.ConnDeleted ||
+		len(dc.SecretsCiphertext) != 0 || string(dc.ConfigJSON) != "{}" {
+		t.Errorf("alice deleted connection mutated: %+v, %v", dc, err)
+	}
+	if conns, err := aliceRepo.ListConnections(ctx); err != nil || len(conns) != 1 || conns[0].ID != aliceConn.ID {
+		t.Errorf("alice ListConnections mutated: %+v, %v", conns, err)
+	}
+	if dels, err := aliceRepo.ListDeliveriesForDecisions(ctx, []int64{aliceIntDecisionID}); err != nil || len(dels[aliceIntDecisionID]) != 2 {
+		t.Errorf("alice integration_deliveries mutated: %+v, %v", dels, err)
+	} else {
+		foundPending := false
+		for _, dl := range dels[aliceIntDecisionID] {
+			if dl.ID == "del_alice_iso_1" && dl.Status == db.DeliveryPending && bytes.Equal(dl.PayloadCiphertext, []byte("alice-payload-ct")) {
+				foundPending = true
+			}
+		}
+		if !foundPending {
+			t.Errorf("alice pending delivery mutated: %+v", dels[aliceIntDecisionID])
+		}
+	}
+	if pend, err := aliceRepo.CountPendingDeliveries(ctx); err != nil || pend != 1 {
+		t.Errorf("alice CountPendingDeliveries = %d, %v, want 1", pend, err)
+	}
+	if sent, err := aliceRepo.CountUserDeliveriesSince(ctx, time.Now().Add(-time.Hour)); err != nil || sent != 1 {
+		t.Errorf("alice CountUserDeliveriesSince = %d, %v, want 1", sent, err)
+	}
 
 	// ---- Fail-closed empty user scope ----
 	empty := d.ForUser("")
@@ -390,10 +543,220 @@ func TestCrossTableForUserIsolation(t *testing.T) {
 		"ListOpenIntents": func() error { _, err := empty.ListOpenIntents(ctx); return err }(),
 		"ListDecisions":   func() error { _, err := empty.ListDecisions(ctx, db.DecisionQuery{}); return err }(),
 		"ListDueDeferred": func() error { _, err := empty.ListDueDeferred(ctx); return err }(),
+		"CreateConnection": func() error {
+			_, err := empty.CreateConnection(ctx, db.CreateConnectionInput{Provider: "slack", Name: "x", SecretsCiphertext: []byte("ct")})
+			return err
+		}(),
+		"ListConnections":           func() error { _, err := empty.ListConnections(ctx); return err }(),
+		"ListConnectionsByIDs":      func() error { _, err := empty.ListConnectionsByIDs(ctx, []string{aliceConn.ID}); return err }(),
+		"ListConnectionsByIDsEmpty": func() error { _, err := empty.ListConnectionsByIDs(ctx, nil); return err }(),
+		"GetConnection":             func() error { _, err := empty.GetConnection(ctx, aliceConn.ID); return err }(),
+		"UpdateConnection": func() error {
+			_, err := empty.UpdateConnection(ctx, aliceConn.ID, db.UpdateConnectionInput{Name: "y"})
+			return err
+		}(),
+		"SetConnectionStatus":             func() error { return empty.SetConnectionStatus(ctx, aliceConn.ID, db.ConnPaused, false) }(),
+		"SoftDeleteConnection":            func() error { return empty.SoftDeleteConnection(ctx, aliceConn.ID) }(),
+		"PauseAllForUser":                 func() error { _, err := empty.PauseAllForUser(ctx); return err }(),
+		"ListDeliveriesForDecisions":      func() error { _, err := empty.ListDeliveriesForDecisions(ctx, []int64{aliceIntDecisionID}); return err }(),
+		"ListDeliveriesForDecisionsEmpty": func() error { _, err := empty.ListDeliveriesForDecisions(ctx, nil); return err }(),
+		"CountUserDeliveriesSince":        func() error { _, err := empty.CountUserDeliveriesSince(ctx, time.Now().Add(-time.Hour)); return err }(),
+		"CountPendingDeliveries":          func() error { _, err := empty.CountPendingDeliveries(ctx); return err }(),
 	} {
 		if !errors.Is(opErr, db.ErrEmptyUserID) {
 			t.Errorf("ForUser(\"\").%s = %v, want ErrEmptyUserID", name, opErr)
 		}
+	}
+}
+
+func TestIntegrationCompositeForeignKeysAndCrossUserActivation(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "integration_fk.db")
+	d, err := db.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	q := url.Values{}
+	q.Add("_pragma", "foreign_keys(ON)")
+	q.Add("_pragma", "busy_timeout(5000)")
+	rawDB, err := sql.Open("sqlite", dbPath+"?"+q.Encode())
+	if err != nil {
+		t.Fatalf("raw sql.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+	var fkOn int
+	if err := rawDB.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&fkOn); err != nil || fkOn != 1 {
+		t.Fatalf("raw handle PRAGMA foreign_keys = %d, err=%v, want 1", fkOn, err)
+	}
+
+	alice, err := d.CreateUser(ctx, db.NewUser{
+		OktaIssuer:    "https://idp.example.com",
+		OktaSub:       "fk-alice",
+		ADImmutableID: "fk-alice-ad",
+		EntraOID:      "fk-alice-oid",
+		Email:         "fk-alice@example.com",
+		InRBACGroup:   true,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser alice: %v", err)
+	}
+	bob, err := d.CreateUser(ctx, db.NewUser{
+		OktaIssuer:    "https://idp.example.com",
+		OktaSub:       "fk-bob",
+		ADImmutableID: "fk-bob-ad",
+		EntraOID:      "fk-bob-oid",
+		Email:         "fk-bob@example.com",
+		InRBACGroup:   true,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser bob: %v", err)
+	}
+	aliceRepo, bobRepo := d.ForUser(alice.ID), d.ForUser(bob.ID)
+
+	emptyWF, err := ir.Template("empty")
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyBytes, err := ir.Marshal(emptyWF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aRev, err := aliceRepo.SaveDraft(ctx, 0, emptyBytes, "alice init")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceVer, err := aliceRepo.PublishDraft(ctx, aRev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bRev, err := bobRepo.SaveDraft(ctx, 0, emptyBytes, "bob init")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobVer, err := bobRepo.PublishDraft(ctx, bRev)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	aliceConn, err := aliceRepo.CreateConnection(ctx, db.CreateConnectionInput{
+		Provider:          "slack",
+		Name:              "Alice Conn",
+		SecretsCiphertext: []byte("alice-ct"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobConn, err := bobRepo.CreateConnection(ctx, db.CreateConnectionInput{
+		Provider:          "slack",
+		Name:              "Bob Conn",
+		SecretsCiphertext: []byte("bob-ct"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	aliceDecID, err := aliceRepo.InsertDecision(ctx, db.Decision{
+		ImmutableMsgID:    "msg-fk-a",
+		WorkflowVersionID: aliceVer.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobDecID, err := bobRepo.InsertDecision(ctx, db.Decision{
+		ImmutableMsgID:    "msg-fk-b",
+		WorkflowVersionID: bobVer.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nowMs := time.Now().UnixMilli()
+	const insertSQL = `INSERT INTO integration_deliveries
+		(id, user_id, decision_id, immutable_msg_id, workflow_version_id, node_id, connection_id, payload_ciphertext, status, next_attempt_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, x'01', 'pending', ?, ?, ?)`
+
+	// Composite FK decisions(user_id, id): Bob's user_id + Alice's decision_id MUST fail.
+	if _, err := rawDB.ExecContext(ctx, insertSQL,
+		"del_fk_cross_dec", bob.ID, aliceDecID, "msg-1", bobVer.ID, "n1", bobConn.ID, nowMs, nowMs, nowMs); err == nil {
+		t.Error("raw SQL insert with Bob user_id + Alice decision_id must fail composite FK decisions(user_id, id)")
+	}
+	// Composite FK integration_connections(user_id, id): Bob's user_id + Alice's connection_id MUST fail.
+	if _, err := rawDB.ExecContext(ctx, insertSQL,
+		"del_fk_cross_conn", bob.ID, bobDecID, "msg-2", bobVer.ID, "n1", aliceConn.ID, nowMs, nowMs, nowMs); err == nil {
+		t.Error("raw SQL insert with Bob user_id + Alice connection_id must fail composite FK integration_connections(user_id, id)")
+	}
+	// Composite FK workflow_versions(user_id, id): Bob's user_id + Alice's workflow_version_id MUST fail.
+	if _, err := rawDB.ExecContext(ctx, insertSQL,
+		"del_fk_cross_ver", bob.ID, bobDecID, "msg-3", aliceVer.ID, "n1", bobConn.ID, nowMs, nowMs, nowMs); err == nil {
+		t.Error("raw SQL insert with Bob user_id + Alice workflow_version_id must fail composite FK workflow_versions(user_id, id)")
+	}
+	// Positive control: all Bob-owned IDs succeed.
+	if _, err := rawDB.ExecContext(ctx, insertSQL,
+		"del_fk_bob_ok", bob.ID, bobDecID, "msg-ok", bobVer.ID, "n1", bobConn.ID, nowMs, nowMs, nowMs); err != nil {
+		t.Fatalf("positive control raw SQL insert with Bob's own IDs failed: %v", err)
+	}
+
+	// Cross-user ActivateVersion with Alice's connection_id must fail with ErrInvalidConnectionRef.
+	crossWF := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "n_cross",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"n_cross": {
+				ID:          "n_cross",
+				Type:        ir.TypeIntegration,
+				Title:       "Cross-user Conn",
+				Integration: &ir.Integration{ConnectionID: aliceConn.ID},
+			},
+		},
+	}
+	crossBytes, err := ir.Marshal(crossWF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bobBadVerID int64
+	if err := rawDB.QueryRowContext(ctx, `INSERT INTO workflow_versions (user_id, version_num, ir_version, ir_json, is_active, published_at)
+		VALUES (?, 99, 1, ?, 0, ?) RETURNING id`, bob.ID, string(crossBytes), nowMs).Scan(&bobBadVerID); err != nil {
+		t.Fatalf("seed bob tampered version: %v", err)
+	}
+	if err := bobRepo.ActivateVersion(ctx, bobBadVerID); !errors.Is(err, db.ErrInvalidConnectionRef) {
+		t.Errorf("bob ActivateVersion referencing alice connection = %v, want ErrInvalidConnectionRef", err)
+	}
+	if act, err := bobRepo.ActiveVersion(ctx); err != nil || act.ID != bobVer.ID {
+		t.Errorf("bob active version changed after failed ActivateVersion: got %+v, err=%v, want %d", act, err, bobVer.ID)
+	}
+
+	// Cross-user CompleteIntentWithDecision referencing Alice's connection_id never fails completion and inserts 0 cross-user deliveries.
+	if _, err := bobRepo.CreateIntent(ctx, db.Intent{
+		ImmutableMsgID:     "msg-bob-cross-outbox",
+		WorkflowVersionID:  bobVer.ID,
+		PlannedEffectsJSON: []byte(`{"placement":"archive"}`),
+		Status:             db.IntentPatching,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := bobRepo.CompleteIntentWithDecision(ctx, db.CompleteIntentInput{
+		ImmutableMsgID:    "msg-bob-cross-outbox",
+		WorkflowVersionID: bobVer.ID,
+		Decision: db.Decision{
+			ImmutableMsgID:    "msg-bob-cross-outbox",
+			WorkflowVersionID: bobVer.ID,
+			Subject:           "Cross outbox",
+		},
+		Deliveries: []db.NewIntegrationDelivery{
+			{NodeID: "n_cross", ConnectionID: aliceConn.ID, PayloadCiphertext: []byte("must-not-insert")},
+		},
+	}); err != nil {
+		t.Fatalf("bob CompleteIntentWithDecision with alice conn must not fail completion: %v", err)
+	}
+	bobDecs, err := bobRepo.ListDecisions(ctx, db.DecisionQuery{Search: "Cross outbox"})
+	if err != nil || len(bobDecs) != 1 {
+		t.Fatalf("bob decision lookup = %+v, err=%v", bobDecs, err)
+	}
+	bobCrossDels, err := bobRepo.ListDeliveriesForDecisions(ctx, []int64{bobDecs[0].ID})
+	if err != nil || len(bobCrossDels[bobDecs[0].ID]) != 0 {
+		t.Fatalf("bob cross-user delivery must be skipped, got %+v, err=%v", bobCrossDels, err)
 	}
 }
 

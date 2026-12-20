@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -110,11 +111,15 @@ func TestMockMailClientConcurrentAndFullLifecycle(t *testing.T) {
 		t.Fatalf("GetBodyPlainText unexpected: err=%v runes=%d", err, utf8.RuneCountInString(bodyText))
 	}
 
-	// Move to Archive rotates ID and records removal in subsequent Inbox delta.
-	newArchiveID, err := mock.MoveMessage(ctx, "oid-user-1", "imm-1", "archive")
-	if err != nil || newArchiveID == "imm-1" {
-		t.Fatalf("expected rotated Archive ID, got newID=%q err=%v", newArchiveID, err)
+	// Move to Archive rotates ID, returns OWA WebLink, and records removal in subsequent Inbox delta.
+	moved, err := mock.MoveMessage(ctx, "oid-user-1", "imm-1", "archive")
+	if err != nil || moved.ID == "imm-1" {
+		t.Fatalf("expected rotated Archive ID, got moved=%+v err=%v", moved, err)
 	}
+	if !strings.HasPrefix(moved.WebLink, "https://outlook.office.com/") {
+		t.Fatalf("expected OWA WebLink from MoveMessage, got %q", moved.WebLink)
+	}
+	newArchiveID := moved.ID
 
 	found, err := mock.FindByInternetMessageID(ctx, "oid-user-1", "<msg-1@example.com>")
 	if err != nil || len(found) != 1 || found[0].ID != newArchiveID {
@@ -171,4 +176,90 @@ func TestMockMailClientConcurrentAndFullLifecycle(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestMockMailClientMoveWebLinkAndGetWebLink(t *testing.T) {
+	t.Parallel()
+
+	mock := NewMockMailClient("grp-dev")
+	mock.SeedUser(UserProfile{
+		ID:                "oid-link-1",
+		UserPrincipalName: "link@example.com",
+		Mail:              "link@example.com",
+		AccountEnabled:    true,
+	}, true)
+	mock.SeedUser(UserProfile{
+		ID:                "oid-out-of-scope",
+		UserPrincipalName: "denied@example.com",
+		Mail:              "denied@example.com",
+		AccountEnabled:    true,
+	}, false)
+
+	receipts := mock.SeedFolder("oid-link-1", Folder{DisplayName: "Receipts", Path: "Receipts"})
+	mock.SeedMessage("oid-link-1", MessageSummary{
+		ID:                "msg-link-1",
+		InternetMessageID: "<msg-link-1@example.com>",
+		Subject:           "Receipt",
+	}, "text", "body")
+
+	ctx := context.Background()
+
+	assertValidOWALink := func(t *testing.T, raw string) {
+		t.Helper()
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme != "https" || u.Hostname() != "outlook.office.com" || u.User != nil {
+			t.Fatalf("expected valid https://outlook.office.com/... OWA link, got %q (err=%v)", raw, err)
+		}
+		if u.Path == "" || u.Path == "/" {
+			t.Fatalf("expected non-root OWA link path, got %q", raw)
+		}
+	}
+
+	// GetWebLink on existing message returns valid OWA URL.
+	wl, err := mock.GetWebLink(ctx, "oid-link-1", "msg-link-1")
+	if err != nil {
+		t.Fatalf("GetWebLink existing: %v", err)
+	}
+	assertValidOWALink(t, wl)
+
+	// MoveMessage to normal folder returns MoveResult with matching ID and valid OWA WebLink.
+	movedFolder, err := mock.MoveMessage(ctx, "oid-link-1", "msg-link-1", receipts.ID)
+	if err != nil {
+		t.Fatalf("MoveMessage folder: %v", err)
+	}
+	if movedFolder.ID != "msg-link-1" {
+		t.Fatalf("expected ID msg-link-1, got %q", movedFolder.ID)
+	}
+	assertValidOWALink(t, movedFolder.WebLink)
+
+	// MoveMessage to Archive rotates ID and returns valid OWA WebLink for rotated ID.
+	movedArch, err := mock.MoveMessage(ctx, "oid-link-1", "msg-link-1", "archive")
+	if err != nil {
+		t.Fatalf("MoveMessage archive: %v", err)
+	}
+	if movedArch.ID == "" || movedArch.ID == "msg-link-1" {
+		t.Fatalf("expected rotated Archive ID, got %+v", movedArch)
+	}
+	assertValidOWALink(t, movedArch.WebLink)
+
+	// GetWebLink on rotated ID succeeds; old ID returns NotFound.
+	wlArch, err := mock.GetWebLink(ctx, "oid-link-1", movedArch.ID)
+	if err != nil {
+		t.Fatalf("GetWebLink rotated: %v", err)
+	}
+	assertValidOWALink(t, wlArch)
+
+	if _, err := mock.GetWebLink(ctx, "oid-link-1", "msg-link-1"); !IsNotFound(err) {
+		t.Fatalf("expected IsNotFound for rotated-away ID, got %v", err)
+	}
+
+	// GetWebLink on missing message returns NotFound.
+	if _, err := mock.GetWebLink(ctx, "oid-link-1", "does-not-exist"); !IsNotFound(err) {
+		t.Fatalf("expected IsNotFound for missing message, got %v", err)
+	}
+
+	// GetWebLink enforces RBAC access checks on out-of-scope mailbox.
+	if _, err := mock.GetWebLink(ctx, "oid-out-of-scope", "msg-link-1"); !IsAccessDenied(err) {
+		t.Fatalf("expected IsAccessDenied for out-of-scope mailbox, got %v", err)
+	}
 }

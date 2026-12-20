@@ -192,20 +192,22 @@ func (d *DB) querySubscriptions(ctx context.Context, where string, args ...any) 
 
 // PruneResult counts rows removed by Prune.
 type PruneResult struct {
-	Decisions int64
-	Intents   int64
-	Failures  int64
-	Sessions  int64
-	Chunks    int
+	Deliveries int64
+	Decisions  int64
+	Intents    int64
+	Failures   int64
+	Sessions   int64
+	Chunks     int
 }
 
-// pruneTargets lists each table's chunked delete. Each statement deletes at
-// most pruneChunkSize rows, in its own short transaction, so the pruner
-// never holds the write lock for long.
+// pruneTargets lists each table's chunked delete. integration_deliveries runs
+// before decisions so old deliveries are counted explicitly rather than
+// cascade-deleted under decisions.
 var pruneTargets = []struct {
 	name string
 	sql  string
 }{
+	{"integration_deliveries", `DELETE FROM integration_deliveries WHERE id IN (SELECT id FROM integration_deliveries WHERE created_at < ? LIMIT ?)`},
 	{"decisions", `DELETE FROM decisions WHERE id IN (SELECT id FROM decisions WHERE decided_at < ? LIMIT ?)`},
 	{"execution_intents", `DELETE FROM execution_intents WHERE rowid IN (SELECT rowid FROM execution_intents
 		WHERE status IN ('done', 'outcome_unknown') AND updated_at < ? LIMIT ?)`},
@@ -213,14 +215,14 @@ var pruneTargets = []struct {
 	{"sessions", `DELETE FROM sessions WHERE token_hash IN (SELECT token_hash FROM sessions WHERE expires_at < ? LIMIT ?)`},
 }
 
-// Prune deletes decisions, finished intents, and failures older than 14
-// days plus expired sessions, in chunks of 500. It stops early if ctx is
-// cancelled between chunks.
+// Prune deletes integration deliveries, decisions, finished intents, and
+// failures older than 14 days plus expired sessions, in chunks of 500. It stops
+// early if ctx is cancelled between chunks.
 func (d *DB) Prune(ctx context.Context) (PruneResult, error) {
 	var res PruneResult
 	now := d.now()
 	cutoff := now.Add(-retention).UnixMilli()
-	counts := []*int64{&res.Decisions, &res.Intents, &res.Failures, &res.Sessions}
+	counts := []*int64{&res.Deliveries, &res.Decisions, &res.Intents, &res.Failures, &res.Sessions}
 	for i, target := range pruneTargets {
 		limit := cutoff
 		if target.name == "sessions" {

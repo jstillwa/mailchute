@@ -2,10 +2,13 @@ package mailrun
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,9 +16,13 @@ import (
 
 	"github.com/jstillwa/mailchute/internal/db"
 	"github.com/jstillwa/mailchute/internal/decider"
+	"github.com/jstillwa/mailchute/internal/engine"
 	"github.com/jstillwa/mailchute/internal/graph"
+	"github.com/jstillwa/mailchute/internal/integration"
 	"github.com/jstillwa/mailchute/internal/ir"
 )
+
+var _ LeaseWorker = (*integration.Dispatcher)(nil)
 
 // fakeGraph is an in-memory thread-safe MailClient for mailrun unit tests.
 type fakeGraph struct {
@@ -24,14 +31,16 @@ type fakeGraph struct {
 	folders   []graph.Folder
 	messages  map[string]graph.MessageSummary
 	bodies    map[string]string
+	webLinks  map[string]string
 	deltaMsgs []graph.MessageSummary
 	deltaLink string
 
-	moveCalls   []moveCall
-	patchCalls  []patchCall
-	createCalls []string
-	bodyCalls   []string
-	deleteCalls int // must always stay 0
+	moveCalls    []moveCall
+	patchCalls   []patchCall
+	createCalls  []string
+	bodyCalls    []string
+	webLinkCalls []string
+	deleteCalls  int // must always stay 0
 
 	rotateOnArchive        bool
 	ambiguousOnceAfterMove bool
@@ -39,7 +48,9 @@ type fakeGraph struct {
 	canaryErr              error
 	deltaErr               error
 	getBodyErr             error
+	getWebLinkErr          error
 	getMsgErr              map[string]error
+	onMove                 func(mailboxID, messageID, destID string)
 	galUsers               []graph.GALDirectoryUser
 	galGroups              []graph.GALDirectoryGroup
 	galMembers             map[string][]string
@@ -68,6 +79,7 @@ func newFakeGraph() *fakeGraph {
 		},
 		messages:  make(map[string]graph.MessageSummary),
 		bodies:    make(map[string]string),
+		webLinks:  make(map[string]string),
 		getMsgErr: make(map[string]error),
 	}
 }
@@ -143,13 +155,35 @@ func (f *fakeGraph) FindByInternetMessageID(_ context.Context, _ string, interne
 	}
 	return out, nil
 }
-func (f *fakeGraph) MoveMessage(_ context.Context, mailboxID, messageID, destinationFolderID string) (string, error) {
+func (f *fakeGraph) GetWebLink(_ context.Context, _ string, msgID string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.webLinkCalls = append(f.webLinkCalls, msgID)
+	if f.getWebLinkErr != nil {
+		return "", f.getWebLinkErr
+	}
+	if _, ok := f.messages[msgID]; !ok {
+		return "", &graph.GraphError{Method: http.MethodGet, Status: 404, Code: "ErrorItemNotFound"}
+	}
+	if wl, ok := f.webLinks[msgID]; ok {
+		return wl, nil
+	}
+	return "https://outlook.office.com/mail/id/" + msgID, nil
+}
+func (f *fakeGraph) MoveMessage(_ context.Context, mailboxID, messageID, destinationFolderID string) (graph.MoveResult, error) {
+	f.mu.Lock()
+	hook := f.onMove
+	f.mu.Unlock()
+	if hook != nil {
+		hook(mailboxID, messageID, destinationFolderID)
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.moveCalls = append(f.moveCalls, moveCall{MailboxID: mailboxID, MessageID: messageID, DestID: destinationFolderID})
 	msg, ok := f.messages[messageID]
 	if !ok {
-		return "", &graph.GraphError{Method: http.MethodPost, Status: 404, Code: "ErrorItemNotFound"}
+		return graph.MoveResult{}, &graph.GraphError{Method: http.MethodPost, Status: 404, Code: "ErrorItemNotFound"}
 	}
 	destParent := destinationFolderID
 	if destinationFolderID == "archive" {
@@ -168,9 +202,16 @@ func (f *fakeGraph) MoveMessage(_ context.Context, mailboxID, messageID, destina
 	f.messages[newID] = msg
 	if f.ambiguousOnceAfterMove {
 		f.ambiguousOnceAfterMove = false
-		return "", graph.ErrAmbiguousOutcome
+		return graph.MoveResult{}, graph.ErrAmbiguousOutcome
 	}
-	return newID, nil
+	wl, hasWL := f.webLinks[newID]
+	if !hasWL {
+		wl, hasWL = f.webLinks[messageID]
+	}
+	if !hasWL {
+		wl = "https://outlook.office.com/mail/id/" + newID
+	}
+	return graph.MoveResult{ID: newID, WebLink: wl}, nil
 }
 func (f *fakeGraph) PatchMessage(_ context.Context, mailboxID, messageID string, patch graph.MessagePatch) error {
 	f.mu.Lock()
@@ -255,7 +296,7 @@ func (d *fakeDecider) Decide(ctx context.Context, req decider.Request) (decider.
 	}, nil
 }
 
-func openTestDB(t *testing.T) *db.DB {
+func openTestDBWithPath(t *testing.T) (*db.DB, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "test.db")
 	d, err := db.Open(context.Background(), path)
@@ -263,6 +304,12 @@ func openTestDB(t *testing.T) *db.DB {
 		t.Fatalf("db.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = d.Close() })
+	return d, path
+}
+
+func openTestDB(t *testing.T) *db.DB {
+	t.Helper()
+	d, _ := openTestDBWithPath(t)
 	return d
 }
 
@@ -1258,10 +1305,16 @@ func (g *serializedCheckGraph) PatchMessage(ctx context.Context, mailboxID, mess
 	return g.fakeGraph.PatchMessage(ctx, mailboxID, messageID, patch)
 }
 
-func (g *serializedCheckGraph) MoveMessage(ctx context.Context, mailboxID, messageID, destinationFolderID string) (string, error) {
+func (g *serializedCheckGraph) MoveMessage(ctx context.Context, mailboxID, messageID, destinationFolderID string) (graph.MoveResult, error) {
 	g.trackEnter()
 	defer g.trackExit()
 	return g.fakeGraph.MoveMessage(ctx, mailboxID, messageID, destinationFolderID)
+}
+
+func (g *serializedCheckGraph) GetWebLink(ctx context.Context, mailboxID, messageID string) (string, error) {
+	g.trackEnter()
+	defer g.trackExit()
+	return g.fakeGraph.GetWebLink(ctx, mailboxID, messageID)
 }
 
 func TestRecoveryCanaryGateConcurrencyAndPausedUser(t *testing.T) {
@@ -1591,5 +1644,1607 @@ func TestQueuedUserLockChecksCanaryHaltAfterAcquire(t *testing.T) {
 	}
 	if len(fg.moveCalls) != 0 || len(fg.patchCalls) != 0 {
 		t.Fatalf("queued callers must perform 0 moves/patches after canary halt, got moves=%d patches=%d", len(fg.moveCalls), len(fg.patchCalls))
+	}
+}
+
+func newTestKeystore(t *testing.T) *integration.Keystore {
+	t.Helper()
+	key := []byte("0123456789abcdef0123456789abcdef")
+	ks, err := integration.NewKeystore(key)
+	if err != nil {
+		t.Fatalf("NewKeystore: %v", err)
+	}
+	return ks
+}
+
+func seedUserWithConnections(
+	t *testing.T,
+	d *db.DB,
+	dryRun bool,
+	connInputs []db.CreateConnectionInput,
+	buildWF func(connIDs []string) *ir.Workflow,
+) (db.User, db.WorkflowVersion, []db.IntegrationConnection) {
+	t.Helper()
+	ctx := context.Background()
+	seq := testUserSeq.Add(1)
+	suffix := fmt.Sprintf("%s-%d-%d", t.Name(), seq, time.Now().UnixNano())
+	u, err := d.CreateUser(ctx, db.NewUser{
+		OktaIssuer:    "https://idp.example.com",
+		OktaSub:       "sub-" + suffix,
+		ADImmutableID: "ad-" + suffix,
+		EntraOID:      "oid-" + suffix,
+		Email:         "user-" + suffix + "@example.com",
+		DisplayName:   "Test User",
+		InRBACGroup:   true,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	repo := d.ForUser(u.ID)
+	if err := repo.SetDryRunOnly(ctx, dryRun); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetSortingEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	u, err = repo.User(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	conns := make([]db.IntegrationConnection, 0, len(connInputs))
+	connIDs := make([]string, 0, len(connInputs))
+	for _, ci := range connInputs {
+		c, cErr := repo.CreateConnection(ctx, ci)
+		if cErr != nil {
+			t.Fatalf("CreateConnection: %v", cErr)
+		}
+		conns = append(conns, c)
+		connIDs = append(connIDs, c.ID)
+	}
+
+	wf := buildWF(connIDs)
+	irBytes, err := ir.Marshal(wf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.SaveDraft(ctx, 0, irBytes, "init"); err != nil {
+		t.Fatal(err)
+	}
+	ver, err := repo.PublishDraft(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u, ver, conns
+}
+
+func listAllUserDeliveries(t *testing.T, d *db.DB, userID string) []db.IntegrationDelivery {
+	t.Helper()
+	ctx := context.Background()
+	repo := d.ForUser(userID)
+	decs, err := repo.ListDecisions(ctx, db.DecisionQuery{Limit: 1000})
+	if err != nil {
+		t.Fatalf("ListDecisions: %v", err)
+	}
+	ids := make([]int64, 0, len(decs))
+	for _, dc := range decs {
+		ids = append(ids, dc.ID)
+	}
+	byDec, err := repo.ListDeliveriesForDecisions(ctx, ids)
+	if err != nil {
+		t.Fatalf("ListDeliveriesForDecisions: %v", err)
+	}
+	var all []db.IntegrationDelivery
+	for _, dc := range decs {
+		all = append(all, byDec[dc.ID]...)
+	}
+	return all
+}
+
+func decryptDeliveryPayload(t *testing.T, ks *integration.Keystore, dl db.IntegrationDelivery) integration.DeliveryPayload {
+	t.Helper()
+	pt, err := ks.Decrypt(dl.PayloadCiphertext, integration.DeliveryAAD(dl.UserID, dl.ID))
+	if err != nil {
+		t.Fatalf("Decrypt delivery %s: %v", dl.ID, err)
+	}
+	var payload integration.DeliveryPayload
+	if err := json.Unmarshal(pt, &payload); err != nil {
+		t.Fatalf("Unmarshal DeliveryPayload %s: %v", dl.ID, err)
+	}
+	return payload
+}
+
+func openReadOnlySQL(t *testing.T, dbPath string) *sql.DB {
+	t.Helper()
+	ro, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)&_pragma=query_only(ON)")
+	if err != nil {
+		t.Fatalf("sql.Open readonly: %v", err)
+	}
+	t.Cleanup(func() { _ = ro.Close() })
+	return ro
+}
+
+func countRawDeliveries(t *testing.T, ro *sql.DB, userID, msgID string) int {
+	t.Helper()
+	var n int
+	if err := ro.QueryRowContext(context.Background(),
+		`SELECT COUNT(*) FROM integration_deliveries WHERE user_id = ? AND immutable_msg_id = ?`,
+		userID, msgID,
+	).Scan(&n); err != nil {
+		t.Fatalf("countRawDeliveries: %v", err)
+	}
+	return n
+}
+
+func queryLeaseOwner(t *testing.T, ro *sql.DB, leaseKey string) (string, bool) {
+	t.Helper()
+	var owner string
+	err := ro.QueryRowContext(context.Background(),
+		`SELECT owner_id FROM runner_leases WHERE lease_key = ?`, leaseKey,
+	).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false
+	}
+	if err != nil {
+		t.Fatalf("queryLeaseOwner: %v", err)
+	}
+	return owner, true
+}
+
+func TestIntegrationMoveReusesWebLinkZeroBodyAndScrubsIntent(t *testing.T) {
+	t.Parallel()
+
+	d := openTestDB(t)
+	ks := newTestKeystore(t)
+	ctx := context.Background()
+
+	user, ver, conns := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+		{Provider: "webhook", Name: "Ops Hook", ConfigJSON: []byte(`{"origin":"https://hooks.example.com","auth_mode":"hmac"}`), SecretsCiphertext: []byte("enc")},
+	}, func(connIDs []string) *ir.Workflow {
+		return &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "n_and",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"n_and": {
+					ID: "n_and", Type: ir.TypeAnd, Title: "Move and notify",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b_move", Label: "File", NextID: "n_move"},
+						{ID: "b_int", Label: "Webhook", NextID: "n_int"},
+					}},
+				},
+				"n_move": {
+					ID: "n_move", Type: ir.TypeAction, Title: "Move to Receipts",
+					Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Receipts & Bills", Category: "Paid", MarkRead: true},
+				},
+				"n_int": {
+					ID: "n_int", Type: ir.TypeIntegration, Title: "Notify Ops",
+					Integration: &ir.Integration{
+						ConnectionID:    connIDs[0],
+						TitleTemplate:   "Receipt: {{subject}}",
+						MessageTemplate: "From {{from}} in {{folder}} ({{web_link}})",
+						IncludeBody:     false,
+						Params:          map[string]string{"project_key": "OPS", "issue_type": "Task"},
+					},
+				},
+			},
+		}
+	})
+
+	const canaryBody = "CANARY_SECRET_BODY_MUST_NEVER_HIT_INTENT_OR_TRACE_9911"
+	const moveWebLink = "https://outlook.office.com/mail/id/msg-int-move-1-moved"
+
+	fg := newFakeGraph()
+	fg.bodies["msg-int-move-1"] = canaryBody
+	fg.webLinks["msg-int-move-1"] = moveWebLink
+
+	var sawMovingIntent atomic.Bool
+	var movingPlannedRaw string
+	fg.onMove = func(_, msgID, _ string) {
+		in, err := d.ForUser(user.ID).Intent(ctx, msgID, ver.ID)
+		if err != nil {
+			t.Errorf("read IntentMoving inside onMove: %v", err)
+			return
+		}
+		if in.Status != db.IntentMoving {
+			t.Errorf("expected IntentMoving during MoveMessage, got %s", in.Status)
+		}
+		movingPlannedRaw = string(in.PlannedEffectsJSON)
+		sawMovingIntent.Store(true)
+	}
+
+	var enqueuedCallbacks atomic.Int32
+	exec, err := NewExecutor(ExecutorConfig{
+		DB:                   d,
+		Graph:                fg,
+		Keystore:             ks,
+		IntegrationAllowBody: true, // allowed globally, but node has IncludeBody=false
+		OnDeliveriesEnqueued: func() { enqueuedCallbacks.Add(1) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	msg := graph.MessageSummary{
+		ID:                "msg-int-move-1",
+		ParentFolderID:    "fld-inbox",
+		InternetMessageID: "<int-move-1@example.com>",
+		ConversationID:    "conv-int-move-1",
+		Subject:           "Invoice #404",
+		From:              &graph.Recipient{EmailAddress: graph.EmailAddress{Name: "Vendor Billing", Address: "billing@vendor.example"}},
+		BodyPreview:       "Preview summary line",
+		ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+	}
+	fg.messages[msg.ID] = msg
+
+	if err := exec.ProcessMessage(ctx, user, ver, msg, ProcessOptions{Source: "delta"}); err != nil {
+		t.Fatalf("ProcessMessage: %v", err)
+	}
+
+	// Verify MoveMessage ran, reused WebLink with ZERO GetWebLink and ZERO GetBodyPlainText calls.
+	if len(fg.moveCalls) != 1 {
+		t.Fatalf("expected 1 MoveMessage call, got %d", len(fg.moveCalls))
+	}
+	if len(fg.webLinkCalls) != 0 {
+		t.Fatalf("expected 0 GetWebLink calls when MoveResult.WebLink is populated, got %v", fg.webLinkCalls)
+	}
+	if len(fg.bodyCalls) != 0 {
+		t.Fatalf("expected 0 GetBodyPlainText calls for IncludeBody=false, got %v", fg.bodyCalls)
+	}
+	if enqueuedCallbacks.Load() != 1 {
+		t.Fatalf("expected OnDeliveriesEnqueued fired once, got %d", enqueuedCallbacks.Load())
+	}
+
+	// Verify IntentMoving planned_effects_json had PlannedIntegration metadata and zero canary body.
+	if !sawMovingIntent.Load() {
+		t.Fatal("onMove hook did not observe IntentMoving")
+	}
+	if strings.Contains(movingPlannedRaw, canaryBody) {
+		t.Fatal("execution_intents.planned_effects_json leaked email body during IntentMoving")
+	}
+	var movingPE PlannedEffects
+	if err := json.Unmarshal([]byte(movingPlannedRaw), &movingPE); err != nil {
+		t.Fatalf("unmarshal moving PlannedEffects: %v", err)
+	}
+	if len(movingPE.Integrations) != 1 || movingPE.Integrations[0].NodeID != "n_int" || movingPE.Integrations[0].ConnectionID != conns[0].ID {
+		t.Fatalf("unexpected PlannedEffects.Integrations at IntentMoving: %+v", movingPE.Integrations)
+	}
+
+	// Verify IntentDone scrubbed planned_effects_json to '{}' and recorded AppliedEffects.WebLink.
+	repo := d.ForUser(user.ID)
+	doneIntent, err := repo.Intent(ctx, msg.ID, ver.ID)
+	if err != nil || doneIntent.Status != db.IntentDone {
+		t.Fatalf("expected IntentDone, got %+v err=%v", doneIntent, err)
+	}
+	if string(doneIntent.PlannedEffectsJSON) != "{}" {
+		t.Fatalf("expected planned_effects_json scrubbed to '{}', got %q", string(doneIntent.PlannedEffectsJSON))
+	}
+	var ae AppliedEffects
+	if err := json.Unmarshal(doneIntent.AppliedEffectsJSON, &ae); err != nil {
+		t.Fatalf("unmarshal AppliedEffects: %v", err)
+	}
+	if !ae.Moved || ae.WebLink != moveWebLink {
+		t.Fatalf("unexpected AppliedEffects: %+v", ae)
+	}
+
+	// Verify atomic Decision + encrypted IntegrationDelivery.
+	decs, err := repo.ListDecisions(ctx, db.DecisionQuery{Limit: 10})
+	if err != nil || len(decs) != 1 {
+		t.Fatalf("expected 1 live decision, got %+v err=%v", decs, err)
+	}
+	if decs[0].DryRun || decs[0].DestinationFolder != "Receipts & Bills" {
+		t.Fatalf("unexpected decision: %+v", decs[0])
+	}
+	if strings.Contains(string(decs[0].TraceJSON), canaryBody) {
+		t.Fatal("decisions.trace_json leaked email body")
+	}
+
+	dels := listAllUserDeliveries(t, d, user.ID)
+	if len(dels) != 1 {
+		t.Fatalf("expected 1 integration delivery, got %d", len(dels))
+	}
+	dl := dels[0]
+	if dl.Status != db.DeliveryPending || dl.NodeID != "n_int" || dl.ConnectionID != conns[0].ID || dl.DecisionID != decs[0].ID {
+		t.Fatalf("unexpected delivery metadata: %+v", dl)
+	}
+	payload := decryptDeliveryPayload(t, ks, dl)
+	if payload.Email.WebLink != moveWebLink {
+		t.Fatalf("payload.Email.WebLink = %q, want %q", payload.Email.WebLink, moveWebLink)
+	}
+	if payload.Email.Body != "" {
+		t.Fatalf("expected empty payload.Email.Body when IncludeBody=false, got %q", payload.Email.Body)
+	}
+	if payload.Email.From != "billing@vendor.example" || payload.Email.FromName != "Vendor Billing" || payload.Email.Subject != "Invoice #404" || payload.Email.BodyPreview != "Preview summary line" {
+		t.Fatalf("unexpected payload.Email metadata: %+v", payload.Email)
+	}
+	if payload.Email.Folder != "Receipts & Bills" || payload.Email.DeliveryID != dl.ID || payload.Email.ImmutableMsgID != msg.ID || payload.Email.MatchedPath == "" {
+		t.Fatalf("unexpected payload.Email routing fields: %+v", payload.Email)
+	}
+	if payload.Node.NodeID != "n_int" || payload.Node.TitleTemplate != "Receipt: {{subject}}" || payload.Node.IncludeBody || payload.Node.Params["project_key"] != "OPS" {
+		t.Fatalf("unexpected payload.Node: %+v", payload.Node)
+	}
+}
+
+func TestIntegrationKeepInboxLazyGetWebLinkOnce(t *testing.T) {
+	t.Parallel()
+
+	t.Run("keep_inbox_with_two_integrations_calls_get_weblink_once", func(t *testing.T) {
+		d := openTestDB(t)
+		ks := newTestKeystore(t)
+		ctx := context.Background()
+
+		user, ver, _ := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+			{Provider: "slack", Name: "Slack 1", ConfigJSON: []byte(`{"origin":"https://hooks.slack.com"}`), SecretsCiphertext: []byte("enc1")},
+			{Provider: "teams", Name: "Teams 1", ConfigJSON: []byte(`{"origin":"https://org.environment.api.powerplatform.com"}`), SecretsCiphertext: []byte("enc2")},
+		}, func(connIDs []string) *ir.Workflow {
+			return &ir.Workflow{
+				IRVersion: ir.Version,
+				RootID:    "n_and",
+				Nodes: map[ir.NodeID]*ir.Node{
+					"n_and": {
+						ID: "n_and", Type: ir.TypeAnd, Title: "Keep and fan out",
+						And: &ir.And{Branches: []ir.AndBranch{
+							{ID: "b1", Label: "Keep", NextID: "n_keep"},
+							{ID: "b2", Label: "Slack", NextID: "n_int_1"},
+							{ID: "b3", Label: "Teams", NextID: "n_int_2"},
+						}},
+					},
+					"n_keep": {
+						ID: "n_keep", Type: ir.TypeAction, Title: "Keep Inbox",
+						Action: &ir.Action{Placement: ir.PlacementKeepInbox, Category: "Alert"},
+					},
+					"n_int_1": {
+						ID: "n_int_1", Type: ir.TypeIntegration, Title: "Slack Alert",
+						Integration: &ir.Integration{ConnectionID: connIDs[0], IncludeBody: false, MessageTemplate: "{{subject}}"},
+					},
+					"n_int_2": {
+						ID: "n_int_2", Type: ir.TypeIntegration, Title: "Teams Alert",
+						Integration: &ir.Integration{ConnectionID: connIDs[1], IncludeBody: false, MessageTemplate: "{{subject}}"},
+					},
+				},
+			}
+		})
+
+		const expectedLink = "https://outlook.office.com/mail/id/msg-keep-1"
+		fg := newFakeGraph()
+		fg.webLinks["msg-keep-1"] = expectedLink
+		fg.bodies["msg-keep-1"] = "DO_NOT_FETCH_BODY"
+
+		var enqueued atomic.Int32
+		exec, err := NewExecutor(ExecutorConfig{
+			DB:                   d,
+			Graph:                fg,
+			Keystore:             ks,
+			IntegrationAllowBody: true,
+			OnDeliveriesEnqueued: func() { enqueued.Add(1) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		msg := graph.MessageSummary{
+			ID:                "msg-keep-1",
+			ParentFolderID:    "fld-inbox",
+			InternetMessageID: "<keep-1@example.com>",
+			Subject:           "Urgent ping",
+			From:              &graph.Recipient{EmailAddress: graph.EmailAddress{Address: "boss@example.com"}},
+			ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+		}
+		fg.messages[msg.ID] = msg
+
+		if err := exec.ProcessMessage(ctx, user, ver, msg, ProcessOptions{Source: "delta"}); err != nil {
+			t.Fatalf("ProcessMessage: %v", err)
+		}
+		if len(fg.moveCalls) != 0 {
+			t.Fatalf("expected 0 MoveMessage calls, got %d", len(fg.moveCalls))
+		}
+		if len(fg.webLinkCalls) != 1 || fg.webLinkCalls[0] != "msg-keep-1" {
+			t.Fatalf("expected exactly 1 lazy GetWebLink call for msg-keep-1, got %v", fg.webLinkCalls)
+		}
+		if len(fg.bodyCalls) != 0 {
+			t.Fatalf("expected 0 GetBodyPlainText calls, got %v", fg.bodyCalls)
+		}
+		if enqueued.Load() != 1 {
+			t.Fatalf("expected OnDeliveriesEnqueued called once, got %d", enqueued.Load())
+		}
+
+		dels := listAllUserDeliveries(t, d, user.ID)
+		if len(dels) != 2 {
+			t.Fatalf("expected 2 deliveries, got %d", len(dels))
+		}
+		for _, dl := range dels {
+			p := decryptDeliveryPayload(t, ks, dl)
+			if p.Email.WebLink != expectedLink || p.Email.Body != "" {
+				t.Fatalf("delivery %s unexpected payload: weblink=%q body=%q", dl.NodeID, p.Email.WebLink, p.Email.Body)
+			}
+		}
+	})
+
+	t.Run("keep_inbox_without_integrations_skips_get_weblink", func(t *testing.T) {
+		d := openTestDB(t)
+		ks := newTestKeystore(t)
+		wf := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "n_keep",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"n_keep": {ID: "n_keep", Type: ir.TypeAction, Title: "Keep", Action: &ir.Action{Placement: ir.PlacementKeepInbox}},
+			},
+		}
+		user, ver := seedUserAndVersion(t, d, false, wf)
+		fg := newFakeGraph()
+		var enqueued atomic.Int32
+		exec, err := NewExecutor(ExecutorConfig{
+			DB:                   d,
+			Graph:                fg,
+			Keystore:             ks,
+			OnDeliveriesEnqueued: func() { enqueued.Add(1) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := graph.MessageSummary{
+			ID:                "msg-no-int",
+			ParentFolderID:    "fld-inbox",
+			InternetMessageID: "<no-int@example.com>",
+			Subject:           "Plain",
+			ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+		}
+		fg.messages[msg.ID] = msg
+		if err := exec.ProcessMessage(context.Background(), user, ver, msg, ProcessOptions{Source: "delta"}); err != nil {
+			t.Fatalf("ProcessMessage: %v", err)
+		}
+		if len(fg.webLinkCalls) != 0 || len(fg.bodyCalls) != 0 || enqueued.Load() != 0 {
+			t.Fatalf("expected 0 webLink/body calls and 0 enqueue callbacks, got wl=%v body=%v enq=%d", fg.webLinkCalls, fg.bodyCalls, enqueued.Load())
+		}
+	})
+}
+
+func TestIntegrationBodyFetchGateAndSingleFetch(t *testing.T) {
+	t.Parallel()
+
+	t.Run("allow_body_true_fetches_once_and_keeps_intent_and_trace_body_free", func(t *testing.T) {
+		d := openTestDB(t)
+		ks := newTestKeystore(t)
+		ctx := context.Background()
+
+		user, ver, _ := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+			{Provider: "webhook", Name: "Hook A", ConfigJSON: []byte(`{"origin":"https://a.example.com","auth_mode":"hmac"}`), SecretsCiphertext: []byte("a")},
+			{Provider: "webhook", Name: "Hook B", ConfigJSON: []byte(`{"origin":"https://b.example.com","auth_mode":"hmac"}`), SecretsCiphertext: []byte("b")},
+		}, func(connIDs []string) *ir.Workflow {
+			return &ir.Workflow{
+				IRVersion: ir.Version,
+				RootID:    "n_and",
+				Nodes: map[ir.NodeID]*ir.Node{
+					"n_and": {
+						ID: "n_and", Type: ir.TypeAnd, Title: "Move + 2 body integrations",
+						And: &ir.And{Branches: []ir.AndBranch{
+							{ID: "b1", Label: "Move", NextID: "n_move"},
+							{ID: "b2", Label: "Int 1", NextID: "n_int_1"},
+							{ID: "b3", Label: "Int 2", NextID: "n_int_2"},
+						}},
+					},
+					"n_move": {
+						ID: "n_move", Type: ir.TypeAction, Title: "Move",
+						Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Receipts & Bills"},
+					},
+					"n_int_1": {
+						ID: "n_int_1", Type: ir.TypeIntegration, Title: "Hook A",
+						Integration: &ir.Integration{ConnectionID: connIDs[0], IncludeBody: true, MessageTemplate: "{{body}}"},
+					},
+					"n_int_2": {
+						ID: "n_int_2", Type: ir.TypeIntegration, Title: "Hook B",
+						Integration: &ir.Integration{ConnectionID: connIDs[1], IncludeBody: true, MessageTemplate: "Copy: {{body}}"},
+					},
+				},
+			}
+		})
+
+		const canaryBody = "CANARY_FULL_EMAIL_BODY_SECRET_4242"
+		fg := newFakeGraph()
+		fg.bodies["msg-body-1"] = canaryBody
+		var movingPlanned string
+		fg.onMove = func(_, msgID, _ string) {
+			if in, err := d.ForUser(user.ID).Intent(ctx, msgID, ver.ID); err == nil {
+				movingPlanned = string(in.PlannedEffectsJSON)
+			}
+		}
+
+		exec, err := NewExecutor(ExecutorConfig{
+			DB:                   d,
+			Graph:                fg,
+			Keystore:             ks,
+			IntegrationAllowBody: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		msg := graph.MessageSummary{
+			ID:                "msg-body-1",
+			ParentFolderID:    "fld-inbox",
+			InternetMessageID: "<body-1@example.com>",
+			Subject:           "Detailed invoice",
+			ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+		}
+		fg.messages[msg.ID] = msg
+
+		if err := exec.ProcessMessage(ctx, user, ver, msg, ProcessOptions{Source: "delta"}); err != nil {
+			t.Fatalf("ProcessMessage: %v", err)
+		}
+		if len(fg.bodyCalls) != 1 {
+			t.Fatalf("expected GetBodyPlainText called exactly ONCE across 2 IncludeBody nodes, got %d (%v)", len(fg.bodyCalls), fg.bodyCalls)
+		}
+		if len(fg.webLinkCalls) != 0 {
+			t.Fatalf("expected 0 GetWebLink calls on moved message, got %v", fg.webLinkCalls)
+		}
+		if strings.Contains(movingPlanned, canaryBody) {
+			t.Fatal("execution_intents.planned_effects_json leaked email body at IntentMoving")
+		}
+
+		repo := d.ForUser(user.ID)
+		inDone, err := repo.Intent(ctx, msg.ID, ver.ID)
+		if err != nil || inDone.Status != db.IntentDone || string(inDone.PlannedEffectsJSON) != "{}" {
+			t.Fatalf("expected scrubbed IntentDone, got %+v err=%v", inDone, err)
+		}
+		decs, err := repo.ListDecisions(ctx, db.DecisionQuery{Limit: 10})
+		if err != nil || len(decs) != 1 {
+			t.Fatalf("expected 1 decision, got %+v err=%v", decs, err)
+		}
+		if strings.Contains(string(decs[0].TraceJSON), canaryBody) {
+			t.Fatal("decisions.trace_json leaked email body")
+		}
+
+		dels := listAllUserDeliveries(t, d, user.ID)
+		if len(dels) != 2 {
+			t.Fatalf("expected 2 deliveries, got %d", len(dels))
+		}
+		for _, dl := range dels {
+			if strings.Contains(string(dl.PayloadCiphertext), canaryBody) {
+				t.Fatalf("delivery %s stored plaintext body in payload_ciphertext", dl.NodeID)
+			}
+			p := decryptDeliveryPayload(t, ks, dl)
+			if !p.AllowBody || !p.Node.IncludeBody || p.Email.Body != canaryBody {
+				t.Fatalf("delivery %s decrypted unexpected body/flags: allow=%v inc=%v body=%q", dl.NodeID, p.AllowBody, p.Node.IncludeBody, p.Email.Body)
+			}
+		}
+	})
+
+	t.Run("allow_body_false_never_fetches_body_and_redacts_payload", func(t *testing.T) {
+		d := openTestDB(t)
+		ks := newTestKeystore(t)
+		ctx := context.Background()
+
+		user, ver, _ := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+			{Provider: "webhook", Name: "Hook NoBody", ConfigJSON: []byte(`{"origin":"https://nb.example.com","auth_mode":"hmac"}`), SecretsCiphertext: []byte("nb")},
+		}, func(connIDs []string) *ir.Workflow {
+			return &ir.Workflow{
+				IRVersion: ir.Version,
+				RootID:    "n_and",
+				Nodes: map[ir.NodeID]*ir.Node{
+					"n_and": {
+						ID: "n_and", Type: ir.TypeAnd, Title: "Move + gated body",
+						And: &ir.And{Branches: []ir.AndBranch{
+							{ID: "b1", Label: "Move", NextID: "n_move"},
+							{ID: "b2", Label: "Int", NextID: "n_int"},
+						}},
+					},
+					"n_move": {
+						ID: "n_move", Type: ir.TypeAction, Title: "Move",
+						Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Receipts & Bills"},
+					},
+					"n_int": {
+						ID: "n_int", Type: ir.TypeIntegration, Title: "Hook",
+						Integration: &ir.Integration{ConnectionID: connIDs[0], IncludeBody: true, MessageTemplate: "{{body}}"},
+					},
+				},
+			}
+		})
+
+		fg := newFakeGraph()
+		fg.bodies["msg-body-2"] = "CANARY_FORBIDDEN_BODY_8888"
+
+		exec, err := NewExecutor(ExecutorConfig{
+			DB:                   d,
+			Graph:                fg,
+			Keystore:             ks,
+			IntegrationAllowBody: false,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		msg := graph.MessageSummary{
+			ID:                "msg-body-2",
+			ParentFolderID:    "fld-inbox",
+			InternetMessageID: "<body-2@example.com>",
+			Subject:           "Gated",
+			ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+		}
+		fg.messages[msg.ID] = msg
+
+		if err := exec.ProcessMessage(ctx, user, ver, msg, ProcessOptions{Source: "delta"}); err != nil {
+			t.Fatalf("ProcessMessage: %v", err)
+		}
+		if len(fg.bodyCalls) != 0 {
+			t.Fatalf("expected 0 GetBodyPlainText calls when IntegrationAllowBody=false, got %v", fg.bodyCalls)
+		}
+		dels := listAllUserDeliveries(t, d, user.ID)
+		if len(dels) != 1 {
+			t.Fatalf("expected 1 delivery, got %d", len(dels))
+		}
+		p := decryptDeliveryPayload(t, ks, dels[0])
+		if p.AllowBody || p.Email.Body != "" {
+			t.Fatalf("expected AllowBody=false and empty Email.Body, got allow=%v body=%q", p.AllowBody, p.Email.Body)
+		}
+	})
+
+	t.Run("mixed_include_body_populates_only_opted_in_node", func(t *testing.T) {
+		d := openTestDB(t)
+		ks := newTestKeystore(t)
+		ctx := context.Background()
+
+		user, ver, _ := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+			{Provider: "webhook", Name: "WithBody", ConfigJSON: []byte(`{"origin":"https://wb.example.com","auth_mode":"hmac"}`), SecretsCiphertext: []byte("1")},
+			{Provider: "webhook", Name: "NoBody", ConfigJSON: []byte(`{"origin":"https://nb2.example.com","auth_mode":"hmac"}`), SecretsCiphertext: []byte("2")},
+		}, func(connIDs []string) *ir.Workflow {
+			return &ir.Workflow{
+				IRVersion: ir.Version,
+				RootID:    "n_and",
+				Nodes: map[ir.NodeID]*ir.Node{
+					"n_and": {
+						ID: "n_and", Type: ir.TypeAnd, Title: "Mixed body",
+						And: &ir.And{Branches: []ir.AndBranch{
+							{ID: "b1", Label: "Keep", NextID: "n_keep"},
+							{ID: "b2", Label: "WithBody", NextID: "n_wb"},
+							{ID: "b3", Label: "NoBody", NextID: "n_nb"},
+						}},
+					},
+					"n_keep": {ID: "n_keep", Type: ir.TypeAction, Title: "Keep", Action: &ir.Action{Placement: ir.PlacementKeepInbox}},
+					"n_wb":   {ID: "n_wb", Type: ir.TypeIntegration, Title: "WB", Integration: &ir.Integration{ConnectionID: connIDs[0], IncludeBody: true}},
+					"n_nb":   {ID: "n_nb", Type: ir.TypeIntegration, Title: "NB", Integration: &ir.Integration{ConnectionID: connIDs[1], IncludeBody: false}},
+				},
+			}
+		})
+
+		const canaryBody = "MIXED_NODE_CANARY_BODY"
+		fg := newFakeGraph()
+		fg.bodies["msg-mixed"] = canaryBody
+		exec, err := NewExecutor(ExecutorConfig{DB: d, Graph: fg, Keystore: ks, IntegrationAllowBody: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := graph.MessageSummary{
+			ID:                "msg-mixed",
+			ParentFolderID:    "fld-inbox",
+			InternetMessageID: "<mixed@example.com>",
+			Subject:           "Mixed",
+			ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+		}
+		fg.messages[msg.ID] = msg
+		if err := exec.ProcessMessage(ctx, user, ver, msg, ProcessOptions{Source: "delta"}); err != nil {
+			t.Fatalf("ProcessMessage: %v", err)
+		}
+		if len(fg.bodyCalls) != 1 {
+			t.Fatalf("expected 1 GetBodyPlainText call, got %d", len(fg.bodyCalls))
+		}
+		dels := listAllUserDeliveries(t, d, user.ID)
+		if len(dels) != 2 {
+			t.Fatalf("expected 2 deliveries, got %d", len(dels))
+		}
+		for _, dl := range dels {
+			p := decryptDeliveryPayload(t, ks, dl)
+			switch dl.NodeID {
+			case "n_wb":
+				if p.Email.Body != canaryBody {
+					t.Fatalf("n_wb expected body %q, got %q", canaryBody, p.Email.Body)
+				}
+			case "n_nb":
+				if p.Email.Body != "" {
+					t.Fatalf("n_nb expected empty body when IncludeBody=false, got %q", p.Email.Body)
+				}
+			default:
+				t.Fatalf("unexpected delivery node %q", dl.NodeID)
+			}
+		}
+	})
+}
+
+func TestIntegrationShadowModeZeroDeliveriesAndZeroGraphCalls(t *testing.T) {
+	t.Parallel()
+
+	d, dbPath := openTestDBWithPath(t)
+	ro := openReadOnlySQL(t, dbPath)
+	ks := newTestKeystore(t)
+	ctx := context.Background()
+
+	user, ver, _ := seedUserWithConnections(t, d, true, []db.CreateConnectionInput{
+		{Provider: "slack", Name: "Shadow Slack", ConfigJSON: []byte(`{"origin":"https://hooks.slack.com"}`), SecretsCiphertext: []byte("enc")},
+	}, func(connIDs []string) *ir.Workflow {
+		return &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "n_and",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"n_and": {
+					ID: "n_and", Type: ir.TypeAnd, Title: "Move + Slack",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b1", Label: "Move", NextID: "n_move"},
+						{ID: "b2", Label: "Slack", NextID: "n_int"},
+					}},
+				},
+				"n_move": {ID: "n_move", Type: ir.TypeAction, Title: "Move", Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Receipts & Bills"}},
+				"n_int":  {ID: "n_int", Type: ir.TypeIntegration, Title: "Slack", Integration: &ir.Integration{ConnectionID: connIDs[0], IncludeBody: true}},
+			},
+		}
+	})
+
+	fg := newFakeGraph()
+	fg.bodies["msg-shadow-int"] = "SHADOW_BODY_NO_FETCH"
+	var enqueued atomic.Int32
+	exec, err := NewExecutor(ExecutorConfig{
+		DB:                   d,
+		Graph:                fg,
+		Keystore:             ks,
+		IntegrationAllowBody: true,
+		OnDeliveriesEnqueued: func() { enqueued.Add(1) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	msg := graph.MessageSummary{
+		ID:                "msg-shadow-int",
+		ParentFolderID:    "fld-inbox",
+		InternetMessageID: "<shadow-int@example.com>",
+		Subject:           "Shadow test",
+		ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+	}
+	fg.messages[msg.ID] = msg
+
+	if err := exec.ProcessMessage(ctx, user, ver, msg, ProcessOptions{Source: "delta"}); err != nil {
+		t.Fatalf("ProcessMessage shadow: %v", err)
+	}
+
+	if len(fg.moveCalls) != 0 || len(fg.patchCalls) != 0 || len(fg.webLinkCalls) != 0 || len(fg.bodyCalls) != 0 {
+		t.Fatalf("shadow mode must not touch Graph: moves=%d patches=%d weblinks=%d bodies=%d",
+			len(fg.moveCalls), len(fg.patchCalls), len(fg.webLinkCalls), len(fg.bodyCalls))
+	}
+	if enqueued.Load() != 0 {
+		t.Fatalf("shadow mode must not fire OnDeliveriesEnqueued, got %d", enqueued.Load())
+	}
+	if rawCount := countRawDeliveries(t, ro, user.ID, msg.ID); rawCount != 0 {
+		t.Fatalf("shadow mode must enqueue 0 deliveries, got %d", rawCount)
+	}
+
+	decs, err := d.ForUser(user.ID).ListDecisions(ctx, db.DecisionQuery{Limit: 10})
+	if err != nil || len(decs) != 1 || !decs[0].DryRun {
+		t.Fatalf("expected 1 dry-run decision, got %+v err=%v", decs, err)
+	}
+	var trace engine.Result
+	if err := json.Unmarshal(decs[0].TraceJSON, &trace); err != nil {
+		t.Fatalf("unmarshal dry-run TraceJSON: %v", err)
+	}
+	if len(trace.Effects.Integrations) != 1 || trace.Effects.Integrations[0].NodeID != "n_int" {
+		t.Fatalf("expected dry-run trace to record planned integration step, got %+v", trace.Effects.Integrations)
+	}
+}
+
+func TestIntegrationCrashReconciliationExactlyOneDelivery(t *testing.T) {
+	t.Parallel()
+
+	t.Run("crash_after_intent_moving_post_remote_move", func(t *testing.T) {
+		d, dbPath := openTestDBWithPath(t)
+		ro := openReadOnlySQL(t, dbPath)
+		ks := newTestKeystore(t)
+		ctx := context.Background()
+
+		user, ver, conns := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+			{Provider: "webhook", Name: "Crash Hook", ConfigJSON: []byte(`{"origin":"https://crash.example.com","auth_mode":"hmac"}`), SecretsCiphertext: []byte("enc")},
+		}, func(connIDs []string) *ir.Workflow {
+			return &ir.Workflow{
+				IRVersion: ir.Version,
+				RootID:    "n_and",
+				Nodes: map[ir.NodeID]*ir.Node{
+					"n_and": {
+						ID: "n_and", Type: ir.TypeAnd, Title: "Archive + Hook",
+						And: &ir.And{Branches: []ir.AndBranch{
+							{ID: "b1", Label: "Archive", NextID: "n_arch"},
+							{ID: "b2", Label: "Hook", NextID: "n_int"},
+						}},
+					},
+					"n_arch": {ID: "n_arch", Type: ir.TypeAction, Title: "Archive", Action: &ir.Action{Placement: ir.PlacementArchive}},
+					"n_int":  {ID: "n_int", Type: ir.TypeIntegration, Title: "Hook", Integration: &ir.Integration{ConnectionID: connIDs[0], MessageTemplate: "{{subject}}"}},
+				},
+			}
+		})
+
+		const rotatedLink = "https://outlook.office.com/mail/id/rec-arch-1"
+		fg := newFakeGraph()
+		fg.messages["rec-arch-1"] = graph.MessageSummary{
+			ID:                "rec-arch-1",
+			ParentFolderID:    "fld-archive",
+			InternetMessageID: "<crash-int-mov@example.com>",
+			ConversationID:    "conv-crash-mov",
+			Subject:           "Crash after move",
+			From:              &graph.Recipient{EmailAddress: graph.EmailAddress{Name: "Sender", Address: "sender@example.com"}},
+			BodyPreview:       "Preview",
+		}
+		fg.webLinks["rec-arch-1"] = rotatedLink
+
+		plannedJSON, _ := json.Marshal(PlannedEffects{
+			Placement:           ir.PlacementArchive,
+			Folder:              ir.BinArchive,
+			DestinationFolderID: "archive",
+			Sender:              "sender@example.com",
+			Subject:             "Crash after move",
+			ConversationID:      "conv-crash-mov",
+			Source:              "delta",
+			Integrations: []engine.PlannedIntegration{
+				{
+					NodeID:          "n_int",
+					Title:           "Hook",
+					ConnectionID:    conns[0].ID,
+					MessageTemplate: "{{subject}}",
+					MatchedPath:     "n_and:b2 > n_int",
+				},
+			},
+		})
+		preJSON, _ := json.Marshal(PreActionState{ParentFolderID: "fld-inbox"})
+
+		repo := d.ForUser(user.ID)
+		if _, err := repo.CreateIntent(ctx, db.Intent{
+			ImmutableMsgID:     "orig-mov-1",
+			WorkflowVersionID:  ver.ID,
+			InternetMessageID:  "<crash-int-mov@example.com>",
+			ReceivedAt:         time.Now().UTC(),
+			PlannedEffectsJSON: plannedJSON,
+			AppliedEffectsJSON: []byte("{}"),
+			PreActionJSON:      preJSON,
+			Status:             db.IntentMoving,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var enqueued atomic.Int32
+		exec, err := NewExecutor(ExecutorConfig{
+			DB:                   d,
+			Graph:                fg,
+			Keystore:             ks,
+			OnDeliveriesEnqueued: func() { enqueued.Add(1) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := exec.ReconcileOpenIntents(ctx, user); err != nil {
+			t.Fatalf("ReconcileOpenIntents #1: %v", err)
+		}
+		if err := exec.ReconcileOpenIntents(ctx, user); err != nil {
+			t.Fatalf("ReconcileOpenIntents #2: %v", err)
+		}
+
+		in, err := repo.Intent(ctx, "orig-mov-1", ver.ID)
+		if err != nil || in.Status != db.IntentDone {
+			t.Fatalf("expected IntentDone, got %+v err=%v", in, err)
+		}
+		if !hasCategory(fg.messages["rec-arch-1"].Categories, ProcessedCategory) {
+			t.Fatalf("expected rotated message patched with Triage:Processed")
+		}
+		if rawCount := countRawDeliveries(t, ro, user.ID, "orig-mov-1"); rawCount != 1 {
+			t.Fatalf("expected exactly 1 delivery row after IntentMoving crash recovery, got %d", rawCount)
+		}
+		dels := listAllUserDeliveries(t, d, user.ID)
+		if len(dels) != 1 || dels[0].Status != db.DeliveryPending {
+			t.Fatalf("unexpected deliveries: %+v", dels)
+		}
+		p := decryptDeliveryPayload(t, ks, dels[0])
+		if p.Email.WebLink != rotatedLink {
+			t.Fatalf("expected recovered delivery WebLink %q, got %q", rotatedLink, p.Email.WebLink)
+		}
+		if enqueued.Load() != 1 {
+			t.Fatalf("expected OnDeliveriesEnqueued fired once, got %d", enqueued.Load())
+		}
+	})
+
+	t.Run("crash_after_intent_moving_pre_remote_move", func(t *testing.T) {
+		d, dbPath := openTestDBWithPath(t)
+		ro := openReadOnlySQL(t, dbPath)
+		ks := newTestKeystore(t)
+		ctx := context.Background()
+
+		user, ver, conns := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+			{Provider: "webhook", Name: "PreMove Hook", ConfigJSON: []byte(`{"origin":"https://pre.example.com","auth_mode":"hmac"}`), SecretsCiphertext: []byte("enc")},
+		}, func(connIDs []string) *ir.Workflow {
+			return &ir.Workflow{
+				IRVersion: ir.Version,
+				RootID:    "n_and",
+				Nodes: map[ir.NodeID]*ir.Node{
+					"n_and": {
+						ID: "n_and", Type: ir.TypeAnd, Title: "Move + Hook",
+						And: &ir.And{Branches: []ir.AndBranch{
+							{ID: "b1", Label: "Move", NextID: "n_move"},
+							{ID: "b2", Label: "Hook", NextID: "n_int"},
+						}},
+					},
+					"n_move": {ID: "n_move", Type: ir.TypeAction, Title: "Move", Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Receipts & Bills"}},
+					"n_int":  {ID: "n_int", Type: ir.TypeIntegration, Title: "Hook", Integration: &ir.Integration{ConnectionID: connIDs[0]}},
+				},
+			}
+		})
+
+		const moveLink = "https://outlook.office.com/mail/id/pre-mov-int-1-moved"
+		fg := newFakeGraph()
+		fg.messages["pre-mov-int-1"] = graph.MessageSummary{
+			ID:                "pre-mov-int-1",
+			ParentFolderID:    "fld-inbox",
+			InternetMessageID: "<pre-mov-int-1@example.com>",
+			Subject:           "Pre-move crash",
+		}
+		fg.webLinks["pre-mov-int-1"] = moveLink
+
+		plannedJSON, _ := json.Marshal(PlannedEffects{
+			Placement:           ir.PlacementMoveFolder,
+			Folder:              "Receipts & Bills",
+			DestinationFolderID: "fld-receipts",
+			Sender:              "sender@example.com",
+			Subject:             "Pre-move crash",
+			Integrations: []engine.PlannedIntegration{
+				{NodeID: "n_int", Title: "Hook", ConnectionID: conns[0].ID},
+			},
+		})
+		preJSON, _ := json.Marshal(PreActionState{ParentFolderID: "fld-inbox"})
+
+		repo := d.ForUser(user.ID)
+		if _, err := repo.CreateIntent(ctx, db.Intent{
+			ImmutableMsgID:     "pre-mov-int-1",
+			WorkflowVersionID:  ver.ID,
+			InternetMessageID:  "<pre-mov-int-1@example.com>",
+			ReceivedAt:         time.Now().UTC(),
+			PlannedEffectsJSON: plannedJSON,
+			AppliedEffectsJSON: []byte("{}"),
+			PreActionJSON:      preJSON,
+			Status:             db.IntentMoving,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		exec, err := NewExecutor(ExecutorConfig{DB: d, Graph: fg, Keystore: ks})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := exec.ReconcileOpenIntents(ctx, user); err != nil {
+			t.Fatalf("ReconcileOpenIntents: %v", err)
+		}
+		if len(fg.moveCalls) != 1 || len(fg.webLinkCalls) != 0 {
+			t.Fatalf("expected 1 move and 0 GetWebLink calls, got moves=%d weblinks=%d", len(fg.moveCalls), len(fg.webLinkCalls))
+		}
+		if rawCount := countRawDeliveries(t, ro, user.ID, "pre-mov-int-1"); rawCount != 1 {
+			t.Fatalf("expected exactly 1 delivery row, got %d", rawCount)
+		}
+		dels := listAllUserDeliveries(t, d, user.ID)
+		if p := decryptDeliveryPayload(t, ks, dels[0]); p.Email.WebLink != moveLink {
+			t.Fatalf("expected MoveResult WebLink %q, got %q", moveLink, p.Email.WebLink)
+		}
+	})
+
+	t.Run("crash_after_intent_patching", func(t *testing.T) {
+		d, dbPath := openTestDBWithPath(t)
+		ro := openReadOnlySQL(t, dbPath)
+		ks := newTestKeystore(t)
+		ctx := context.Background()
+
+		user, ver, conns := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+			{Provider: "slack", Name: "Patch Hook", ConfigJSON: []byte(`{"origin":"https://hooks.slack.com"}`), SecretsCiphertext: []byte("enc")},
+		}, func(connIDs []string) *ir.Workflow {
+			return &ir.Workflow{
+				IRVersion: ir.Version,
+				RootID:    "n_and",
+				Nodes: map[ir.NodeID]*ir.Node{
+					"n_and": {
+						ID: "n_and", Type: ir.TypeAnd, Title: "Move + Slack",
+						And: &ir.And{Branches: []ir.AndBranch{
+							{ID: "b1", Label: "Move", NextID: "n_move"},
+							{ID: "b2", Label: "Slack", NextID: "n_int"},
+						}},
+					},
+					"n_move": {ID: "n_move", Type: ir.TypeAction, Title: "Move", Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Receipts & Bills"}},
+					"n_int":  {ID: "n_int", Type: ir.TypeIntegration, Title: "Slack", Integration: &ir.Integration{ConnectionID: connIDs[0]}},
+				},
+			}
+		})
+
+		const savedLink = "https://outlook.office.com/mail/id/patch-crash-1"
+		fg := newFakeGraph()
+		fg.messages["patch-crash-1"] = graph.MessageSummary{
+			ID:                "patch-crash-1",
+			ParentFolderID:    "fld-receipts",
+			InternetMessageID: "<patch-crash-1@example.com>",
+			Subject:           "Crash during patching",
+		}
+
+		plannedJSON, _ := json.Marshal(PlannedEffects{
+			Placement:           ir.PlacementMoveFolder,
+			Folder:              "Receipts & Bills",
+			DestinationFolderID: "fld-receipts",
+			Sender:              "sender@example.com",
+			Subject:             "Crash during patching",
+			Integrations: []engine.PlannedIntegration{
+				{NodeID: "n_int", Title: "Slack", ConnectionID: conns[0].ID},
+			},
+		})
+		appliedJSON, _ := json.Marshal(AppliedEffects{
+			Moved:            true,
+			FinalImmutableID: "patch-crash-1",
+			WebLink:          savedLink,
+		})
+		preJSON, _ := json.Marshal(PreActionState{ParentFolderID: "fld-inbox"})
+
+		repo := d.ForUser(user.ID)
+		if _, err := repo.CreateIntent(ctx, db.Intent{
+			ImmutableMsgID:     "patch-crash-1",
+			WorkflowVersionID:  ver.ID,
+			InternetMessageID:  "<patch-crash-1@example.com>",
+			ReceivedAt:         time.Now().UTC(),
+			PlannedEffectsJSON: plannedJSON,
+			AppliedEffectsJSON: appliedJSON,
+			PreActionJSON:      preJSON,
+			Status:             db.IntentPatching,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		exec, err := NewExecutor(ExecutorConfig{DB: d, Graph: fg, Keystore: ks})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := exec.ReconcileOpenIntents(ctx, user); err != nil {
+			t.Fatalf("ReconcileOpenIntents #1: %v", err)
+		}
+		if err := exec.ReconcileOpenIntents(ctx, user); err != nil {
+			t.Fatalf("ReconcileOpenIntents #2: %v", err)
+		}
+
+		if len(fg.moveCalls) != 0 {
+			t.Fatalf("expected 0 MoveMessage calls during IntentPatching recovery, got %d", len(fg.moveCalls))
+		}
+		if len(fg.webLinkCalls) != 0 {
+			t.Fatalf("expected AppliedEffects.WebLink reused with 0 GetWebLink calls, got %v", fg.webLinkCalls)
+		}
+		if rawCount := countRawDeliveries(t, ro, user.ID, "patch-crash-1"); rawCount != 1 {
+			t.Fatalf("expected exactly 1 delivery row after IntentPatching recovery, got %d", rawCount)
+		}
+		dels := listAllUserDeliveries(t, d, user.ID)
+		if len(dels) != 1 || dels[0].Status != db.DeliveryPending {
+			t.Fatalf("unexpected deliveries: %+v", dels)
+		}
+		if p := decryptDeliveryPayload(t, ks, dels[0]); p.Email.WebLink != savedLink {
+			t.Fatalf("expected reused AppliedEffects.WebLink %q, got %q", savedLink, p.Email.WebLink)
+		}
+	})
+}
+
+func TestIntegrationDeletedConnectionCompletesMoveAndMarksDeliveryFailed(t *testing.T) {
+	t.Parallel()
+
+	t.Run("single_deleted_connection", func(t *testing.T) {
+		d := openTestDB(t)
+		ks := newTestKeystore(t)
+		ctx := context.Background()
+
+		user, ver, conns := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+			{Provider: "webhook", Name: "Doomed Hook", ConfigJSON: []byte(`{"origin":"https://doomed.example.com","auth_mode":"hmac"}`), SecretsCiphertext: []byte("enc")},
+		}, func(connIDs []string) *ir.Workflow {
+			return &ir.Workflow{
+				IRVersion: ir.Version,
+				RootID:    "n_and",
+				Nodes: map[ir.NodeID]*ir.Node{
+					"n_and": {
+						ID: "n_and", Type: ir.TypeAnd, Title: "Move + Deleted Hook",
+						And: &ir.And{Branches: []ir.AndBranch{
+							{ID: "b1", Label: "Move", NextID: "n_move"},
+							{ID: "b2", Label: "Hook", NextID: "n_int"},
+						}},
+					},
+					"n_move": {ID: "n_move", Type: ir.TypeAction, Title: "Move", Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Receipts & Bills"}},
+					"n_int":  {ID: "n_int", Type: ir.TypeIntegration, Title: "Hook", Integration: &ir.Integration{ConnectionID: connIDs[0]}},
+				},
+			}
+		})
+
+		repo := d.ForUser(user.ID)
+		if err := repo.SoftDeleteConnection(ctx, conns[0].ID); err != nil {
+			t.Fatalf("SoftDeleteConnection: %v", err)
+		}
+
+		fg := newFakeGraph()
+		exec, err := NewExecutor(ExecutorConfig{DB: d, Graph: fg, Keystore: ks})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		msg := graph.MessageSummary{
+			ID:                "msg-del-conn",
+			ParentFolderID:    "fld-inbox",
+			InternetMessageID: "<del-conn@example.com>",
+			Subject:           "Still move me",
+			ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+		}
+		fg.messages[msg.ID] = msg
+
+		if err := exec.ProcessMessage(ctx, user, ver, msg, ProcessOptions{Source: "delta"}); err != nil {
+			t.Fatalf("ProcessMessage must not error when connection was soft-deleted: %v", err)
+		}
+		if len(fg.moveCalls) != 1 || fg.messages[msg.ID].ParentFolderID != "fld-receipts" {
+			t.Fatalf("expected mailbox move to complete, got moves=%+v msg=%+v", fg.moveCalls, fg.messages[msg.ID])
+		}
+		if !hasCategory(fg.messages[msg.ID].Categories, ProcessedCategory) {
+			t.Fatalf("expected Triage:Processed stamped on moved message")
+		}
+		in, err := repo.Intent(ctx, msg.ID, ver.ID)
+		if err != nil || in.Status != db.IntentDone {
+			t.Fatalf("expected IntentDone, got %+v err=%v", in, err)
+		}
+		decs, err := repo.ListDecisions(ctx, db.DecisionQuery{Limit: 10})
+		if err != nil || len(decs) != 1 || decs[0].DestinationFolder != "Receipts & Bills" {
+			t.Fatalf("expected completed decision, got %+v err=%v", decs, err)
+		}
+		dels := listAllUserDeliveries(t, d, user.ID)
+		if len(dels) != 1 {
+			t.Fatalf("expected 1 failed delivery row, got %d", len(dels))
+		}
+		if dels[0].Status != db.DeliveryFailed || dels[0].LastError != "connection deleted" || len(dels[0].PayloadCiphertext) != 0 {
+			t.Fatalf("expected failed delivery with last_error='connection deleted' and empty payload, got %+v", dels[0])
+		}
+	})
+
+	t.Run("mixed_deleted_and_active_connections", func(t *testing.T) {
+		d := openTestDB(t)
+		ks := newTestKeystore(t)
+		ctx := context.Background()
+
+		user, ver, conns := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+			{Provider: "webhook", Name: "Deleted Hook", ConfigJSON: []byte(`{"origin":"https://d1.example.com","auth_mode":"hmac"}`), SecretsCiphertext: []byte("1")},
+			{Provider: "webhook", Name: "Active Hook", ConfigJSON: []byte(`{"origin":"https://a1.example.com","auth_mode":"hmac"}`), SecretsCiphertext: []byte("2")},
+		}, func(connIDs []string) *ir.Workflow {
+			return &ir.Workflow{
+				IRVersion: ir.Version,
+				RootID:    "n_and",
+				Nodes: map[ir.NodeID]*ir.Node{
+					"n_and": {
+						ID: "n_and", Type: ir.TypeAnd, Title: "Move + Mixed",
+						And: &ir.And{Branches: []ir.AndBranch{
+							{ID: "b1", Label: "Move", NextID: "n_move"},
+							{ID: "b2", Label: "Deleted", NextID: "n_del"},
+							{ID: "b3", Label: "Active", NextID: "n_act"},
+						}},
+					},
+					"n_move": {ID: "n_move", Type: ir.TypeAction, Title: "Move", Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Receipts & Bills"}},
+					"n_del":  {ID: "n_del", Type: ir.TypeIntegration, Title: "Deleted", Integration: &ir.Integration{ConnectionID: connIDs[0]}},
+					"n_act":  {ID: "n_act", Type: ir.TypeIntegration, Title: "Active", Integration: &ir.Integration{ConnectionID: connIDs[1]}},
+				},
+			}
+		})
+
+		if err := d.ForUser(user.ID).SoftDeleteConnection(ctx, conns[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		fg := newFakeGraph()
+		exec, err := NewExecutor(ExecutorConfig{DB: d, Graph: fg, Keystore: ks})
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := graph.MessageSummary{
+			ID:                "msg-mixed-del",
+			ParentFolderID:    "fld-inbox",
+			InternetMessageID: "<mixed-del@example.com>",
+			Subject:           "Mixed",
+			ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+		}
+		fg.messages[msg.ID] = msg
+		if err := exec.ProcessMessage(ctx, user, ver, msg, ProcessOptions{Source: "delta"}); err != nil {
+			t.Fatalf("ProcessMessage: %v", err)
+		}
+		dels := listAllUserDeliveries(t, d, user.ID)
+		if len(dels) != 2 {
+			t.Fatalf("expected 2 deliveries, got %d", len(dels))
+		}
+		for _, dl := range dels {
+			switch dl.NodeID {
+			case "n_del":
+				if dl.Status != db.DeliveryFailed || dl.LastError != "connection deleted" {
+					t.Fatalf("expected n_del failed with 'connection deleted', got %+v", dl)
+				}
+			case "n_act":
+				if dl.Status != db.DeliveryPending || len(dl.PayloadCiphertext) == 0 {
+					t.Fatalf("expected n_act pending with ciphertext, got %+v", dl)
+				}
+				_ = decryptDeliveryPayload(t, ks, dl)
+			default:
+				t.Fatalf("unexpected node %q", dl.NodeID)
+			}
+		}
+	})
+}
+
+func TestIntegrationRateCircuitBreakerAutoPausesUser(t *testing.T) {
+	t.Parallel()
+
+	runBreakerCase := func(t *testing.T, configuredLimit int, expectedLimit int) {
+		d := openTestDB(t)
+		ks := newTestKeystore(t)
+		ctx := context.Background()
+
+		user, ver, _ := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+			{Provider: "webhook", Name: "Burst Hook", ConfigJSON: []byte(`{"origin":"https://burst.example.com","auth_mode":"hmac"}`), SecretsCiphertext: []byte("enc")},
+		}, func(connIDs []string) *ir.Workflow {
+			return &ir.Workflow{
+				IRVersion: ir.Version,
+				RootID:    "n_and",
+				Nodes: map[ir.NodeID]*ir.Node{
+					"n_and": {
+						ID: "n_and", Type: ir.TypeAnd, Title: "Keep + Hook",
+						And: &ir.And{Branches: []ir.AndBranch{
+							{ID: "b1", Label: "Keep", NextID: "n_keep"},
+							{ID: "b2", Label: "Hook", NextID: "n_int"},
+						}},
+					},
+					"n_keep": {ID: "n_keep", Type: ir.TypeAction, Title: "Keep", Action: &ir.Action{Placement: ir.PlacementKeepInbox}},
+					"n_int":  {ID: "n_int", Type: ir.TypeIntegration, Title: "Hook", Integration: &ir.Integration{ConnectionID: connIDs[0]}},
+				},
+			}
+		})
+
+		fg := newFakeGraph()
+		exec, err := NewExecutor(ExecutorConfig{
+			DB:                    d,
+			Graph:                 fg,
+			Keystore:              ks,
+			IntegrationRateLimit:  configuredLimit,
+			IntegrationRateWindow: 10 * time.Minute,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		after := time.Now().UTC().Add(time.Minute)
+		for i := 0; i < expectedLimit; i++ {
+			id := fmt.Sprintf("irate-%03d", i)
+			m := graph.MessageSummary{
+				ID:                id,
+				ParentFolderID:    "fld-inbox",
+				InternetMessageID: "<" + id + "@ex>",
+				Subject:           "Burst " + id,
+				ReceivedDateTime:  after,
+			}
+			fg.messages[id] = m
+			if err := exec.ProcessMessage(ctx, user, ver, m, ProcessOptions{Source: "delta"}); err != nil {
+				t.Fatalf("message %d failed unexpectedly: %v", i, err)
+			}
+		}
+
+		// Zero moves happened; next message must trip ErrIntegrationRateExceeded (not ErrMoveRateExceeded).
+		if len(fg.moveCalls) != 0 {
+			t.Fatalf("expected 0 MoveMessage calls, got %d", len(fg.moveCalls))
+		}
+		overMsg := graph.MessageSummary{
+			ID:                "irate-over",
+			ParentFolderID:    "fld-inbox",
+			InternetMessageID: "<irate-over@ex>",
+			Subject:           "Over limit",
+			ReceivedDateTime:  after,
+		}
+		fg.messages[overMsg.ID] = overMsg
+		err = exec.ProcessMessage(ctx, user, ver, overMsg, ProcessOptions{Source: "delta"})
+		if !errors.Is(err, ErrIntegrationRateExceeded) {
+			t.Fatalf("expected ErrIntegrationRateExceeded on message %d, got %v", expectedLimit+1, err)
+		}
+
+		reloaded, err := d.UserByID(ctx, user.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reloaded.SortingEnabled {
+			t.Fatal("expected SortingEnabled=false after tripping integration-rate circuit breaker")
+		}
+		pending, err := d.ForUser(user.ID).CountPendingDeliveries(ctx)
+		if err != nil || pending != int64(expectedLimit) {
+			t.Fatalf("expected %d pending deliveries (overflow rejected), got %d err=%v", expectedLimit, pending, err)
+		}
+	}
+
+	t.Run("custom_rate_limit_5", func(t *testing.T) {
+		runBreakerCase(t, 5, 5)
+	})
+
+	t.Run("default_rate_limit_50", func(t *testing.T) {
+		runBreakerCase(t, 0, 50)
+	})
+}
+
+func TestIntegrationPendingDeliveriesCapRejectsExcess(t *testing.T) {
+	t.Parallel()
+
+	d := openTestDB(t)
+	ks := newTestKeystore(t)
+	ctx := context.Background()
+
+	user, ver, _ := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+		{Provider: "webhook", Name: "Cap Hook", ConfigJSON: []byte(`{"origin":"https://cap.example.com","auth_mode":"hmac"}`), SecretsCiphertext: []byte("enc")},
+	}, func(connIDs []string) *ir.Workflow {
+		return &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "n_and",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"n_and": {
+					ID: "n_and", Type: ir.TypeAnd, Title: "Keep + Cap Hook",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b1", Label: "Keep", NextID: "n_keep"},
+						{ID: "b2", Label: "Hook", NextID: "n_int"},
+					}},
+				},
+				"n_keep": {ID: "n_keep", Type: ir.TypeAction, Title: "Keep", Action: &ir.Action{Placement: ir.PlacementKeepInbox}},
+				"n_int":  {ID: "n_int", Type: ir.TypeIntegration, Title: "Hook", Integration: &ir.Integration{ConnectionID: connIDs[0]}},
+			},
+		}
+	})
+
+	fg := newFakeGraph()
+	exec, err := NewExecutor(ExecutorConfig{
+		DB:                   d,
+		Graph:                fg,
+		Keystore:             ks,
+		IntegrationRateLimit: 100, // keep rate breaker above pending cap
+		MaxPendingDeliveries: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	after := time.Now().UTC().Add(time.Minute)
+	for i := 0; i < 3; i++ {
+		id := fmt.Sprintf("cap-%d", i)
+		m := graph.MessageSummary{
+			ID:                id,
+			ParentFolderID:    "fld-inbox",
+			InternetMessageID: "<" + id + "@ex>",
+			Subject:           "Cap " + id,
+			ReceivedDateTime:  after,
+		}
+		fg.messages[id] = m
+		if err := exec.ProcessMessage(ctx, user, ver, m, ProcessOptions{Source: "delta"}); err != nil {
+			t.Fatalf("cap message %d: %v", i, err)
+		}
+	}
+
+	repo := d.ForUser(user.ID)
+	if n, err := repo.CountPendingDeliveries(ctx); err != nil || n != 3 {
+		t.Fatalf("expected 3 pending deliveries, got %d err=%v", n, err)
+	}
+
+	excess := graph.MessageSummary{
+		ID:                "cap-excess",
+		ParentFolderID:    "fld-inbox",
+		InternetMessageID: "<cap-excess@ex>",
+		Subject:           "Excess",
+		ReceivedDateTime:  after,
+	}
+	fg.messages[excess.ID] = excess
+	err = exec.ProcessMessage(ctx, user, ver, excess, ProcessOptions{Source: "delta"})
+	if !errors.Is(err, db.ErrPendingDeliveriesLimit) {
+		t.Fatalf("expected db.ErrPendingDeliveriesLimit, got %v", err)
+	}
+	if n, err := repo.CountPendingDeliveries(ctx); err != nil || n != 3 {
+		t.Fatalf("expected pending count unchanged at 3 after rejection, got %d err=%v", n, err)
+	}
+
+	// Completing one pending delivery opens capacity for another message.
+	dels := listAllUserDeliveries(t, d, user.ID)
+	if err := d.MarkDeliveryDelivered(ctx, dels[0].ID, ""); err != nil {
+		t.Fatalf("MarkDeliveryDelivered: %v", err)
+	}
+	recovered := graph.MessageSummary{
+		ID:                "cap-after-drain",
+		ParentFolderID:    "fld-inbox",
+		InternetMessageID: "<cap-after-drain@ex>",
+		Subject:           "After drain",
+		ReceivedDateTime:  after,
+	}
+	fg.messages[recovered.ID] = recovered
+	if err := exec.ProcessMessage(ctx, user, ver, recovered, ProcessOptions{Source: "delta"}); err != nil {
+		t.Fatalf("expected ProcessMessage to succeed once pending < MaxPendingDeliveries: %v", err)
+	}
+	if n, err := repo.CountPendingDeliveries(ctx); err != nil || n != 3 {
+		t.Fatalf("expected 3 pending deliveries after refill, got %d err=%v", n, err)
+	}
+}
+
+type blockingLeaseWorker struct {
+	started   chan struct{}
+	ctxDone   chan struct{}
+	allowExit chan struct{}
+	exited    chan struct{}
+	exitOnce  sync.Once
+	runCalls  atomic.Int32
+}
+
+func newBlockingLeaseWorker() *blockingLeaseWorker {
+	return &blockingLeaseWorker{
+		started:   make(chan struct{}),
+		ctxDone:   make(chan struct{}),
+		allowExit: make(chan struct{}),
+		exited:    make(chan struct{}),
+	}
+}
+
+func (w *blockingLeaseWorker) release() {
+	w.exitOnce.Do(func() { close(w.allowExit) })
+}
+
+func (w *blockingLeaseWorker) Run(ctx context.Context) {
+	w.runCalls.Add(1)
+	close(w.started)
+	<-ctx.Done()
+	close(w.ctxDone)
+	<-w.allowExit
+	close(w.exited)
+}
+
+func TestRunnerLeaseCoordinatedDispatcherShutdown(t *testing.T) {
+	t.Parallel()
+
+	d, dbPath := openTestDBWithPath(t)
+	ro := openReadOnlySQL(t, dbPath)
+	fg := newFakeGraph()
+	exec, err := NewExecutor(ExecutorConfig{DB: d, Graph: fg})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	worker := newBlockingLeaseWorker()
+	t.Cleanup(worker.release)
+
+	const ownerID = "runner-drain-owner"
+	runner, err := NewRunner(RunnerConfig{
+		DB:                    d,
+		Graph:                 fg,
+		Executor:              exec,
+		OwnerID:               ownerID,
+		LeaseKey:              DefaultLeaseKey,
+		LeaseTTL:              5 * time.Second,
+		LeaseRenewInterval:    200 * time.Millisecond,
+		SweepInterval:         100 * time.Millisecond,
+		AllowEmptyCanaries:    true,
+		IntegrationDispatcher: worker,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parentCtx, cancelParent := context.WithCancel(context.Background())
+	t.Cleanup(cancelParent)
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- runner.Run(parentCtx)
+	}()
+
+	// 1. Runner acquires mailrun:global and starts IntegrationDispatcher.Run(leaseCtx).
+	select {
+	case <-worker.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for IntegrationDispatcher.Run to start")
+	}
+
+	owner, exists := queryLeaseOwner(t, ro, DefaultLeaseKey)
+	if !exists || owner != ownerID {
+		t.Fatalf("expected runner_leases row for %s held by %s, got exists=%v owner=%q", DefaultLeaseKey, ownerID, exists, owner)
+	}
+
+	// 2. Cancel parentCtx -> leaseCtx cancels, notifying IntegrationDispatcher to drain.
+	cancelParent()
+	select {
+	case <-worker.ctxDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for leaseCtx cancellation inside IntegrationDispatcher.Run")
+	}
+
+	// 3. While IntegrationDispatcher is still draining, Runner MUST NOT release runner_leases.
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case err := <-runDone:
+		t.Fatalf("Runner.Run exited before IntegrationDispatcher finished draining (err=%v)", err)
+	default:
+	}
+
+	ownerMidDrain, existsMidDrain := queryLeaseOwner(t, ro, DefaultLeaseKey)
+	if !existsMidDrain || ownerMidDrain != ownerID {
+		t.Fatalf("runner_leases row was released while IntegrationDispatcher was still draining: exists=%v owner=%q", existsMidDrain, ownerMidDrain)
+	}
+	if stolen, err := d.AcquireLease(context.Background(), DefaultLeaseKey, "rival-runner", time.Minute); err != nil || stolen {
+		t.Fatalf("rival must not acquire lease during dispatcher drain: stolen=%v err=%v", stolen, err)
+	}
+
+	// 4. Allow IntegrationDispatcher to finish draining -> Runner releases runner_leases and exits cleanly.
+	worker.release()
+	select {
+	case <-worker.exited:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for IntegrationDispatcher to exit")
+	}
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Runner.Run returned unexpected error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Runner.Run to return after dispatcher drained")
+	}
+
+	if ownerAfter, existsAfter := queryLeaseOwner(t, ro, DefaultLeaseKey); existsAfter {
+		t.Fatalf("expected runner_leases row released after dispatcher exit, still held by %q", ownerAfter)
+	}
+	if acquired, err := d.AcquireLease(context.Background(), DefaultLeaseKey, "rival-runner", time.Minute); err != nil || !acquired {
+		t.Fatalf("expected rival to acquire released lease, got acquired=%v err=%v", acquired, err)
+	}
+	if worker.runCalls.Load() != 1 {
+		t.Fatalf("expected IntegrationDispatcher.Run called exactly once, got %d", worker.runCalls.Load())
+	}
+}
+
+func TestShadowModeMissingFolderZeroCreateFolderCalls(t *testing.T) {
+	d := openTestDB(t)
+	const missingFolder = "BrandNew/MissingFolder"
+	wf := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "a_move_missing",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"a_move_missing": {
+				ID:    "a_move_missing",
+				Type:  ir.TypeAction,
+				Title: "Move to missing folder",
+				Action: &ir.Action{
+					Placement: ir.PlacementMoveFolder,
+					Folder:    missingFolder,
+				},
+			},
+		},
+	}
+	user, ver := seedUserAndVersion(t, d, true, wf)
+	if !user.DryRunOnly {
+		t.Fatal("expected seeded user to have DryRunOnly=true")
+	}
+
+	fg := newFakeGraph()
+	exec, err := NewExecutor(ExecutorConfig{DB: d, Graph: fg})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	msg := graph.MessageSummary{
+		ID:                "msg-shadow-missing-folder",
+		ParentFolderID:    "fld-inbox",
+		InternetMessageID: "<shadow-missing@example>",
+		ConversationID:    "conv-shadow-missing",
+		Subject:           "Invoice for new project",
+		From:              &graph.Recipient{EmailAddress: graph.EmailAddress{Address: "vendor@example.com"}},
+		ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+	}
+	fg.messages[msg.ID] = msg
+
+	if err := exec.ProcessMessage(ctx, user, ver, msg, ProcessOptions{Source: "delta"}); err != nil {
+		t.Fatalf("ProcessMessage in shadow mode: %v", err)
+	}
+	if len(fg.createCalls) != 0 {
+		t.Fatalf("Shadow Mode must make ZERO CreateFolder calls for missing folder, got %v", fg.createCalls)
+	}
+	if len(fg.moveCalls) != 0 || len(fg.patchCalls) != 0 {
+		t.Fatalf("Shadow Mode mutated Graph: moves=%d patches=%d", len(fg.moveCalls), len(fg.patchCalls))
+	}
+
+	decs, err := d.ForUser(user.ID).ListDecisions(ctx, db.DecisionQuery{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decs) != 1 || !decs[0].DryRun || decs[0].DestinationFolder != missingFolder {
+		t.Fatalf("expected 1 dry-run decision targeting %q, got %+v", missingFolder, decs)
 	}
 }

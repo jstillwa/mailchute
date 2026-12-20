@@ -64,10 +64,10 @@ func (s *Server) handleBoardGet(w http.ResponseWriter, r *http.Request, user db.
 	}
 	s.renderBoardView(w, r, user, sess, boardRenderOpts{
 		Status: http.StatusOK,
-		OKMsg:  strings.TrimSpace(r.URL.Query().Get("ok")),
-		ErrMsg: strings.TrimSpace(r.URL.Query().Get("err")),
-		Warn:   strings.TrimSpace(r.URL.Query().Get("warn")),
-		Toast:  strings.TrimSpace(r.URL.Query().Get("toast")),
+		OKMsg:  s.verifiedBanner(r, sess, "ok"),
+		ErrMsg: s.verifiedBanner(r, sess, "err"),
+		Warn:   s.verifiedBanner(r, sess, "warn"),
+		Toast:  s.verifiedBanner(r, sess, "toast"),
 		Tpl:    strings.TrimSpace(r.URL.Query().Get("tpl")),
 		Email:  strings.TrimSpace(r.URL.Query().Get("email")),
 		Step:   parseIntQuery(r, "step", 0),
@@ -220,10 +220,11 @@ func (s *Server) buildBoardViewModel(
 			visible = deckState.LastDrop.Steps[:shownSteps]
 		}
 		lastDropVM = &dropTraceVM{
-			Email:        deckState.LastDrop.Email,
-			VisibleSteps: visible,
-			Folder:       deckState.LastDrop.Folder,
-			Summary:      deckState.LastDrop.Summary,
+			Email:               deckState.LastDrop.Email,
+			VisibleSteps:        visible,
+			Folder:              deckState.LastDrop.Folder,
+			Summary:             deckState.LastDrop.Summary,
+			IntegrationPreviews: deckState.LastDrop.IntegrationPreviews,
 		}
 	}
 
@@ -247,10 +248,14 @@ func (s *Server) buildBoardViewModel(
 	}
 
 	warnings := ir.PublishWarnings(wf)
+	draftIssues := extractAllProblemMessages(ir.Validate(wf))
+	connWarnings := s.activeWorkflowConnectionWarnings(ctx, repo, activeVer)
+	userConns, _ := repo.ListConnections(ctx)
 	galSummary, _ := s.db.ListGALSummary(ctx)
 	assistantOpen := r.URL.Query().Get("assistant") == "open"
 	chuteOpen := opts.ChuteOpen || opts.Drop || opts.Step > 0 || opts.ChuteErrMsg != "" ||
 		r.URL.Query().Get("chute") == "open" || r.URL.Query().Get("drop") == "1" || r.URL.Query().Get("step") != ""
+	rootVM := buildTreeVM(wf, editID, opts.FieldErrors, pending, galSummary, dr.Revision, csrfTok, s.integrationAllowBody, userConns...)
 	return boardVM{
 		pageChrome: pageChrome{
 			ShowTopbar:     true,
@@ -273,9 +278,11 @@ func (s *Server) buildBoardViewModel(
 		PreviousVersion:       prevVer,
 		CanUndo:               len(hist) > 0,
 		PublishWarnings:       warnings,
+		DraftIssues:           draftIssues,
+		ConnectionWarnings:    connWarnings,
 		Toast:                 opts.Toast,
 		Assistant:             buildAssistantVM(dr, wf, csrfTok, assistantOpen, ""),
-		Root:                  buildTreeVM(wf, editID, opts.FieldErrors, pending, galSummary, dr.Revision, csrfTok),
+		Root:                  rootVM,
 		Bins:                  binsVM,
 		Deck:                  deckItems,
 		DeckSummary:           deckSummary,
@@ -379,7 +386,7 @@ func (s *Server) handleTemplateLoad(w http.ResponseWriter, r *http.Request, user
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusBadRequest, "", "Unknown template selected.", "")
 		return
 	}
-	target := "/?tpl=" + url.QueryEscape(tplID) + "&toast=" + url.QueryEscape("Loaded template "+tplID)
+	target := s.signedRedirectURL(sess, "/", url.Values{"tpl": {tplID}}, "toast", "Loaded template "+tplID)
 	_ = s.db.ForUser(user.ID).SetPendingCoach(r.Context(), nil)
 	s.saveDraftOrConflict(w, r, user, sess, expectedRev, wf, "Load template "+tplID, boardRenderOpts{
 		Tpl:   tplID,
@@ -407,13 +414,23 @@ func (s *Server) handleNodeAdd(w http.ResponseWriter, r *http.Request, user db.U
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusBadRequest, "", err.Error(), "")
 		return
 	}
+	if node.Type == ir.TypeIntegration && node.Integration != nil {
+		if conns, cErr := s.db.ForUser(user.ID).ListConnections(r.Context()); cErr == nil {
+			for _, c := range conns {
+				if c.Status == db.ConnActive {
+					node.Integration.ConnectionID = c.ID
+					break
+				}
+			}
+		}
+	}
 	nextWF, err := ir.AddChild(wf, parentID, branchID, node)
 	if err != nil {
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", err.Error(), "")
 		return
 	}
 
-	target := "/?edit=" + url.QueryEscape(string(node.ID)) + "&toast=" + url.QueryEscape("Added "+node.Title) + "#node-" + string(node.ID)
+	target := s.signedRedirectURL(sess, "/", url.Values{"edit": {string(node.ID)}}, "toast", "Added "+node.Title) + "#node-" + string(node.ID)
 	s.saveDraftOrConflict(w, r, user, sess, expectedRev, nextWF, "Add "+node.Title, boardRenderOpts{
 		EditID: node.ID,
 		Toast:  "Added " + node.Title,
@@ -430,6 +447,11 @@ func (s *Server) handleNodeInsertBefore(w http.ResponseWriter, r *http.Request, 
 	expectedRev := parseDraftRevision(r)
 	kind := strings.TrimSpace(r.FormValue("kind"))
 
+	if kind == "integration" {
+		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", "Integration steps cannot be inserted above another step. Add them inside a branch instead.", "")
+		return
+	}
+
 	node, err := newNodeForKind(kind, true)
 	if err != nil {
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusBadRequest, "", err.Error(), "")
@@ -441,7 +463,7 @@ func (s *Server) handleNodeInsertBefore(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	target := "/?edit=" + url.QueryEscape(string(node.ID)) + "&toast=" + url.QueryEscape("Inserted "+node.Title) + "#node-" + string(node.ID)
+	target := s.signedRedirectURL(sess, "/", url.Values{"edit": {string(node.ID)}}, "toast", "Inserted "+node.Title) + "#node-" + string(node.ID)
 	s.saveDraftOrConflict(w, r, user, sess, expectedRev, nextWF, "Insert "+node.Title, boardRenderOpts{
 		EditID: node.ID,
 		Toast:  "Inserted " + node.Title,
@@ -549,12 +571,116 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 		patch.Flag = &fl
 		patch.TrackThread = &tr
 		patch.ContinueNext = &cn
+
+	case ir.TypeAnd:
+		if node.And != nil {
+			for _, bid := range r.Form["branch_id"] {
+				lbl := strings.TrimSpace(r.FormValue("branch_label_" + bid))
+				if lbl != "" {
+					patch.AndBranches = append(patch.AndBranches, ir.AndBranchPatch{
+						ID:    bid,
+						Label: &lbl,
+					})
+				}
+			}
+		}
+
+	case ir.TypeIntegration:
+		connID := strings.TrimSpace(r.FormValue("connection_id"))
+		titleTmpl := strings.TrimSpace(r.FormValue("title_template"))
+		msgTmpl := strings.TrimSpace(r.FormValue("message_template"))
+		incBody := r.FormValue("include_body") == "1" && s.integrationAllowBody
+		pk := strings.TrimSpace(r.FormValue("param_project_key"))
+		it := strings.TrimSpace(r.FormValue("param_issue_type"))
+
+		submittedParams := make(map[string]string)
+		if pk != "" {
+			submittedParams["project_key"] = pk
+		}
+		if it != "" {
+			submittedParams["issue_type"] = it
+		}
+
+		makeOverride := func() *ir.Workflow {
+			ov := wf.Clone()
+			if n := ov.Nodes[nodeID]; n != nil {
+				n.Title = title
+				if n.Integration == nil {
+					n.Integration = &ir.Integration{}
+				}
+				n.Integration.ConnectionID = connID
+				n.Integration.TitleTemplate = titleTmpl
+				n.Integration.MessageTemplate = msgTmpl
+				n.Integration.IncludeBody = incBody
+				n.Integration.Params = submittedParams
+			}
+			return ov
+		}
+
+		if connID == "" {
+			s.renderBoardView(w, r, user, sess, boardRenderOpts{
+				Status:      http.StatusUnprocessableEntity,
+				ErrMsg:      "Select an active integration connection.",
+				EditID:      nodeID,
+				OverrideWF:  makeOverride(),
+				FieldErrors: map[string]string{"connection_id": "Connection is required."},
+			})
+			return
+		}
+		conn, cErr := s.db.ForUser(user.ID).GetConnection(r.Context(), connID)
+		if cErr != nil || conn.Status == db.ConnDeleted {
+			s.renderBoardView(w, r, user, sess, boardRenderOpts{
+				Status:      http.StatusUnprocessableEntity,
+				ErrMsg:      "Selected connection was not found or has been deleted.",
+				EditID:      nodeID,
+				OverrideWF:  makeOverride(),
+				FieldErrors: map[string]string{"connection_id": "Connection not available."},
+			})
+			return
+		}
+
+		params := make(map[string]string)
+		if conn.Provider == "jira" {
+			if pk != "" {
+				params["project_key"] = pk
+			}
+			if it != "" {
+				params["issue_type"] = it
+			}
+		}
+		submittedParams = params
+
+		if s.integrationRegistry != nil {
+			if prov, ok := s.integrationRegistry.Get(conn.Provider); ok {
+				if pErr := prov.ValidateNodeParams(params); pErr != nil {
+					s.renderBoardView(w, r, user, sess, boardRenderOpts{
+						Status:      http.StatusUnprocessableEntity,
+						ErrMsg:      "Please check the integration parameters.",
+						EditID:      nodeID,
+						OverrideWF:  makeOverride(),
+						FieldErrors: map[string]string{"params": pErr.Error()},
+					})
+					return
+				}
+			}
+		}
+
+		patch.Integration = &ir.IntegrationPatch{
+			ConnectionID:    &connID,
+			TitleTemplate:   &titleTmpl,
+			MessageTemplate: &msgTmpl,
+			IncludeBody:     &incBody,
+			Params:          params,
+			ParamsSet:       true,
+		}
 	}
 
 	nextWF, updateErr := ir.UpdateNode(wf, nodeID, patch)
 	var valErr error
 	if updateErr == nil {
-		valErr = ir.Validate(nextWF)
+		// Validate only the edited node on draft save so cross-node issues (such as
+		// two placement lanes under an And node) remain editable with the checklist banner.
+		valErr = ir.ValidateNode(nextWF, nodeID)
 	}
 	if updateErr != nil || valErr != nil {
 		err := updateErr
@@ -589,6 +715,36 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 						n.Action.ContinueNext = *patch.ContinueNext || r.FormValue("continue_next") == "1"
 					}
 				}
+				if n.And != nil {
+					for _, bp := range patch.AndBranches {
+						if bp.Label == nil {
+							continue
+						}
+						for i := range n.And.Branches {
+							if n.And.Branches[i].ID == bp.ID {
+								n.And.Branches[i].Label = *bp.Label
+							}
+						}
+					}
+				}
+				if n.Integration != nil && patch.Integration != nil {
+					p := patch.Integration
+					if p.ConnectionID != nil {
+						n.Integration.ConnectionID = *p.ConnectionID
+					}
+					if p.TitleTemplate != nil {
+						n.Integration.TitleTemplate = *p.TitleTemplate
+					}
+					if p.MessageTemplate != nil {
+						n.Integration.MessageTemplate = *p.MessageTemplate
+					}
+					if p.IncludeBody != nil {
+						n.Integration.IncludeBody = *p.IncludeBody
+					}
+					if p.ParamsSet {
+						n.Integration.Params = p.Params
+					}
+				}
 			}
 		}
 		fieldErrs := extractNodeFieldErrors(err, nodeID)
@@ -602,7 +758,7 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 		return
 	}
 
-	target := "/?edit=" + url.QueryEscape(string(nodeID)) + "&toast=" + url.QueryEscape("Saved "+title) + "#node-" + string(nodeID)
+	target := s.signedRedirectURL(sess, "/", url.Values{"edit": {string(nodeID)}}, "toast", "Saved "+title) + "#node-" + string(nodeID)
 	s.saveDraftOrConflict(w, r, user, sess, expectedRev, nextWF, "Edit "+title, boardRenderOpts{
 		EditID: nodeID,
 		Toast:  "Saved " + title,
@@ -663,7 +819,54 @@ func (s *Server) handleNodeBuckets(w http.ResponseWriter, r *http.Request, user 
 		return
 	}
 
-	target := "/?edit=" + url.QueryEscape(string(nodeID)) + "&toast=" + url.QueryEscape(summary) + "#node-" + string(nodeID)
+	target := s.signedRedirectURL(sess, "/", url.Values{"edit": {string(nodeID)}}, "toast", summary) + "#node-" + string(nodeID)
+	s.saveDraftOrConflict(w, r, user, sess, expectedRev, nextWF, summary, boardRenderOpts{
+		EditID: nodeID,
+		Toast:  summary,
+	}, target)
+}
+
+func (s *Server) handleNodeAndBranches(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
+	_, wf, err := s.ensureDraft(r.Context(), user)
+	if err != nil {
+		http.Error(w, "load draft failed", http.StatusInternalServerError)
+		return
+	}
+	nodeID := ir.NodeID(strings.TrimSpace(r.PathValue("id")))
+	expectedRev := parseDraftRevision(r)
+	op := strings.TrimSpace(r.FormValue("op"))
+
+	var nextWF *ir.Workflow
+	var summary string
+	switch op {
+	case "add":
+		lbl := strings.TrimSpace(r.FormValue("label"))
+		if lbl == "" {
+			if n := wf.Nodes[nodeID]; n != nil && n.And != nil {
+				lbl = fmt.Sprintf("Lane %d", len(n.And.Branches)+1)
+			} else {
+				lbl = "New lane"
+			}
+		}
+		nextWF, err = ir.AddAndBranch(wf, nodeID, ir.AndBranch{
+			ID:    "b_" + randHex(3),
+			Label: lbl,
+		})
+		summary = "Add branch " + lbl
+	case "delete":
+		bid := strings.TrimSpace(r.FormValue("branch_id"))
+		nextWF, err = ir.DeleteAndBranch(wf, nodeID, bid)
+		summary = "Remove branch " + bid
+	default:
+		s.renderBoardWithStatus(w, r, user, sess, http.StatusBadRequest, "", "Unknown branch operation.", "")
+		return
+	}
+	if err != nil {
+		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", err.Error(), "")
+		return
+	}
+
+	target := s.signedRedirectURL(sess, "/", url.Values{"edit": {string(nodeID)}}, "toast", summary) + "#node-" + string(nodeID)
 	s.saveDraftOrConflict(w, r, user, sess, expectedRev, nextWF, summary, boardRenderOpts{
 		EditID: nodeID,
 		Toast:  summary,
@@ -705,7 +908,7 @@ func (s *Server) handleNodeImprove(w http.ResponseWriter, r *http.Request, user 
 	s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{
 		EditID: nodeID,
 		Toast:  "Coach suggestions ready",
-	}, "/?edit="+url.QueryEscape(string(nodeID))+"&toast="+url.QueryEscape("Coach suggestions ready")+"#node-"+string(nodeID))
+	}, s.signedRedirectURL(sess, "/", url.Values{"edit": {string(nodeID)}}, "toast", "Coach suggestions ready")+"#node-"+string(nodeID))
 }
 
 func pendingCoachDigest(raw []byte) string {
@@ -762,7 +965,7 @@ func (s *Server) handleNodeImproveApply(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	target := "/?edit=" + url.QueryEscape(string(nodeID)) + "&toast=" + url.QueryEscape("Applied coach suggestions") + "#node-" + string(nodeID)
+	target := s.signedRedirectURL(sess, "/", url.Values{"edit": {string(nodeID)}}, "toast", "Applied coach suggestions") + "#node-" + string(nodeID)
 	s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{
 		EditID: nodeID,
 		Toast:  "Applied coach suggestions",
@@ -785,7 +988,7 @@ func (s *Server) handleNodeDelete(w http.ResponseWriter, r *http.Request, user d
 	}
 	s.saveDraftOrConflict(w, r, user, sess, expectedRev, nextWF, "Delete step "+string(nodeID), boardRenderOpts{
 		Toast: "Removed step",
-	}, "/?toast="+url.QueryEscape("Removed step"))
+	}, s.signedRedirectURL(sess, "/", nil, "toast", "Removed step"))
 }
 
 func (s *Server) handleDraftUndo(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
@@ -797,26 +1000,34 @@ func (s *Server) handleDraftUndo(w http.ResponseWriter, r *http.Request, user db
 			return
 		}
 		if errors.Is(err, db.ErrNotFound) {
-			s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{Toast: "Nothing to undo"}, "/?toast="+url.QueryEscape("Nothing to undo"))
+			s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{Toast: "Nothing to undo"}, s.signedRedirectURL(sess, "/", nil, "toast", "Nothing to undo"))
 			return
 		}
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusInternalServerError, "", "Undo failed.", "")
 		return
 	}
 	_ = repo.SetPendingCoach(r.Context(), nil)
-	s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{Toast: "Undid last change"}, "/?toast="+url.QueryEscape("Undid last change"))
+	s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{Toast: "Undid last change"}, s.signedRedirectURL(sess, "/", nil, "toast", "Undid last change"))
 }
 
 func (s *Server) handleWorkflowPublish(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
-	_, wf, err := s.ensureDraft(r.Context(), user)
+	dr, wf, err := s.ensureDraft(r.Context(), user)
 	if err != nil {
 		http.Error(w, "load draft failed", http.StatusInternalServerError)
 		return
 	}
 	expectedRev := parseDraftRevision(r)
+	if expectedRev > 0 && dr.Revision != expectedRev {
+		s.renderBoardWithStatus(w, r, user, sess, http.StatusConflict, "", "Draft changed before publish — reloaded the latest version.", "")
+		return
+	}
 
 	if vErr := ir.Validate(wf); vErr != nil {
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", vErr.Error(), "")
+		return
+	}
+	if connErr := s.verifyWorkflowConnections(r.Context(), s.db.ForUser(user.ID), wf); connErr != nil {
+		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", connErr.Error(), "")
 		return
 	}
 
@@ -824,6 +1035,10 @@ func (s *Server) handleWorkflowPublish(w http.ResponseWriter, r *http.Request, u
 	if err != nil {
 		if errors.Is(err, db.ErrRevisionConflict) {
 			s.renderBoardWithStatus(w, r, user, sess, http.StatusConflict, "", "Draft changed before publish — reloaded the latest version.", "")
+			return
+		}
+		if errors.Is(err, db.ErrInvalidConnectionRef) {
+			s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", "Workflow references a missing or deleted integration connection.", "")
 			return
 		}
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusInternalServerError, "", "Publish failed.", "")
@@ -836,10 +1051,13 @@ func (s *Server) handleWorkflowPublish(w http.ResponseWriter, r *http.Request, u
 	toastMsg := fmt.Sprintf("Published v%d", ver.VersionNum)
 	warnMsg := ""
 	q.Set("ok", okMsg)
+	q.Set("bmac_ok", s.signBanner(sess, "ok", okMsg))
 	q.Set("toast", toastMsg)
+	q.Set("bmac_toast", s.signBanner(sess, "toast", toastMsg))
 	if len(warnings) > 0 {
 		warnMsg = warnings[0].Message
 		q.Set("warn", warnMsg)
+		q.Set("bmac_warn", s.signBanner(sess, "warn", warnMsg))
 	}
 	s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{
 		OKMsg: okMsg,
@@ -855,13 +1073,23 @@ func (s *Server) handleWorkflowRevert(w http.ResponseWriter, r *http.Request, us
 		return
 	}
 	if err := s.db.ForUser(user.ID).ActivateVersion(r.Context(), verID); err != nil {
+		if errors.Is(err, db.ErrInvalidConnectionRef) {
+			s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", "That version references a deleted or unavailable integration connection.", "")
+			return
+		}
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusNotFound, "", "Workflow version not found.", "")
 		return
+	}
+	rq := url.Values{
+		"ok":         {"Reverted live workflow version."},
+		"bmac_ok":    {s.signBanner(sess, "ok", "Reverted live workflow version.")},
+		"toast":      {"Reverted active version"},
+		"bmac_toast": {s.signBanner(sess, "toast", "Reverted active version")},
 	}
 	s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{
 		OKMsg: "Reverted live workflow version.",
 		Toast: "Reverted active version",
-	}, "/?ok="+url.QueryEscape("Reverted live workflow version.")+"&toast="+url.QueryEscape("Reverted active version"))
+	}, "/?"+rq.Encode())
 }
 
 func (s *Server) handleWorkflowToggle(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
@@ -902,7 +1130,7 @@ func (s *Server) handleWorkflowToggle(w http.ResponseWriter, r *http.Request, us
 	if uErr == nil {
 		user = updatedUser
 	}
-	s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{Toast: toastMsg}, "/?toast="+url.QueryEscape(toastMsg))
+	s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{Toast: toastMsg}, s.signedRedirectURL(sess, "/", nil, "toast", toastMsg))
 }
 
 func newNodeForKind(kind string, forInsertBefore bool) (*ir.Node, error) {
@@ -964,9 +1192,134 @@ func newNodeForKind(kind string, forInsertBefore bool) (*ir.Node, error) {
 			ID: id, Type: ir.TypeAction, Title: "Keep in Inbox",
 			Action: &ir.Action{Placement: ir.PlacementKeepInbox},
 		}, nil
+	case "and":
+		return &ir.Node{
+			ID: id, Type: ir.TypeAnd, Title: "Do All (AND)",
+			And: &ir.And{
+				Branches: []ir.AndBranch{
+					{ID: "b1", Label: "Lane 1"},
+					{ID: "b2", Label: "Lane 2"},
+				},
+			},
+		}, nil
+	case "integration":
+		return &ir.Node{
+			ID: id, Type: ir.TypeIntegration, Title: "Send Integration",
+			Integration: &ir.Integration{
+				TitleTemplate:   "{{subject}}",
+				MessageTemplate: "{{body_preview}}",
+			},
+		}, nil
 	default:
 		return nil, fmt.Errorf("unknown step kind %q", kind)
 	}
+}
+
+func extractAllProblemMessages(err error) []string {
+	if err == nil {
+		return nil
+	}
+	var ve *ir.ValidationError
+	if errors.As(err, &ve) {
+		out := make([]string, 0, len(ve.Problems))
+		for _, p := range ve.Problems {
+			out = append(out, p.Message)
+		}
+		return out
+	}
+	return []string{err.Error()}
+}
+
+func collectWorkflowConnectionIDs(wf *ir.Workflow) []string {
+	if wf == nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var ids []string
+	for _, n := range wf.Nodes {
+		if n != nil && n.Type == ir.TypeIntegration && n.Integration != nil && n.Integration.ConnectionID != "" {
+			if !seen[n.Integration.ConnectionID] {
+				seen[n.Integration.ConnectionID] = true
+				ids = append(ids, n.Integration.ConnectionID)
+			}
+		}
+	}
+	return ids
+}
+
+func (s *Server) verifyWorkflowConnections(ctx context.Context, repo *db.UserRepo, wf *ir.Workflow) error {
+	if s.integrationRegistry == nil {
+		return nil
+	}
+	ids := collectWorkflowConnectionIDs(wf)
+	if len(ids) == 0 {
+		return nil
+	}
+	conns, err := repo.ListConnectionsByIDs(ctx, ids)
+	if err != nil {
+		return errors.New("could not verify integration connections")
+	}
+	byID := make(map[string]db.IntegrationConnection, len(conns))
+	for _, c := range conns {
+		byID[c.ID] = c
+	}
+	for _, id := range ids {
+		c, ok := byID[id]
+		if !ok || c.Status == db.ConnDeleted {
+			continue
+		}
+		if prov, ok := s.integrationRegistry.Get(c.Provider); ok {
+			for _, n := range wf.Nodes {
+				if n != nil && n.Type == ir.TypeIntegration && n.Integration != nil && n.Integration.ConnectionID == id {
+					if pErr := prov.ValidateNodeParams(n.Integration.Params); pErr != nil {
+						return fmt.Errorf("step %q: %w", n.Title, pErr)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Server) activeWorkflowConnectionWarnings(ctx context.Context, repo *db.UserRepo, activeVer *db.WorkflowVersion) []connectionWarningVM {
+	if activeVer == nil || len(activeVer.IRJSON) == 0 {
+		return nil
+	}
+	wf, err := ir.Parse(activeVer.IRJSON)
+	if err != nil {
+		return nil
+	}
+	ids := collectWorkflowConnectionIDs(wf)
+	if len(ids) == 0 {
+		return nil
+	}
+	conns, err := repo.ListConnectionsByIDs(ctx, ids)
+	if err != nil {
+		return nil
+	}
+	byID := make(map[string]db.IntegrationConnection, len(conns))
+	for _, c := range conns {
+		byID[c.ID] = c
+	}
+	var out []connectionWarningVM
+	for _, id := range ids {
+		c, ok := byID[id]
+		if !ok {
+			out = append(out, connectionWarningVM{
+				Name:   id,
+				Status: "deleted",
+			})
+			continue
+		}
+		if c.Status == db.ConnPaused || c.Status == db.ConnDeleted {
+			out = append(out, connectionWarningVM{
+				Name:      c.Name,
+				Status:    string(c.Status),
+				LastError: c.LastError,
+			})
+		}
+	}
+	return out
 }
 
 func randHex(nBytes int) string {

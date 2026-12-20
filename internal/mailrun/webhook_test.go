@@ -69,7 +69,10 @@ func (f *subGraphFake) GetBodyPlainText(context.Context, string, string) (string
 func (f *subGraphFake) FindByInternetMessageID(context.Context, string, string) ([]graph.MessageSummary, error) {
 	return nil, nil
 }
-func (f *subGraphFake) MoveMessage(context.Context, string, string, string) (string, error) {
+func (f *subGraphFake) MoveMessage(context.Context, string, string, string) (graph.MoveResult, error) {
+	return graph.MoveResult{}, nil
+}
+func (f *subGraphFake) GetWebLink(context.Context, string, string) (string, error) {
 	return "", nil
 }
 func (f *subGraphFake) PatchMessage(context.Context, string, string, graph.MessagePatch) error {

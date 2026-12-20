@@ -2,7 +2,6 @@ package web
 
 import (
 	"net/http"
-	"net/url"
 
 	"github.com/jstillwa/mailchute/internal/db"
 )
@@ -33,7 +32,7 @@ func (s *Server) handleTutorialDismiss(w http.ResponseWriter, r *http.Request, u
 	}
 	s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{
 		Toast: "Welcome tour completed",
-	}, "/?toast="+url.QueryEscape("Welcome tour completed"))
+	}, s.signedRedirectURL(sess, "/", nil, "toast", "Welcome tour completed"))
 }
 
 func (s *Server) handleTutorialReset(w http.ResponseWriter, r *http.Request, user db.User, _ db.Session) {

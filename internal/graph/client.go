@@ -51,8 +51,9 @@ type MailClient interface {
 	DeltaInbox(ctx context.Context, mailboxID, deltaLink string) (DeltaResult, error)
 	GetMessage(ctx context.Context, mailboxID, messageID string) (MessageSummary, error)
 	GetBodyPlainText(ctx context.Context, mailboxID, messageID string) (string, error)
+	GetWebLink(ctx context.Context, mailboxID, messageID string) (string, error)
 	FindByInternetMessageID(ctx context.Context, mailboxID, internetMessageID string) ([]MessageSummary, error)
-	MoveMessage(ctx context.Context, mailboxID, messageID, destinationFolderID string) (string, error)
+	MoveMessage(ctx context.Context, mailboxID, messageID, destinationFolderID string) (MoveResult, error)
 	PatchMessage(ctx context.Context, mailboxID, messageID string, patch MessagePatch) error
 	CreateSubscription(ctx context.Context, req CreateSubscriptionRequest) (Subscription, error)
 	RenewSubscription(ctx context.Context, subscriptionID string, expiresAt time.Time) (Subscription, error)

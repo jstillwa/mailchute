@@ -184,9 +184,13 @@ func (r *UserRepo) SetSortingEnabled(ctx context.Context, enabled bool) error {
 	return r.updateUser(ctx, `sorting_enabled = 0`)
 }
 
-// SetDryRunOnly toggles shadow mode.
+// SetDryRunOnly toggles shadow mode. Leaving shadow mode (1 -> 0) advances
+// enabled_at atomically so pre-existing mail is not replayed live.
 func (r *UserRepo) SetDryRunOnly(ctx context.Context, dryRun bool) error {
-	return r.updateUser(ctx, `dry_run_only = ?`, boolInt(dryRun))
+	if !dryRun {
+		return r.updateUser(ctx, `dry_run_only = 0, enabled_at = CASE WHEN dry_run_only = 1 THEN ? ELSE enabled_at END`, r.d.now().UnixMilli())
+	}
+	return r.updateUser(ctx, `dry_run_only = 1`)
 }
 
 // SetInRBACGroup records the latest group check. Losing membership also
@@ -206,6 +210,63 @@ func (r *UserRepo) SetIsAdmin(ctx context.Context, isAdmin bool) error {
 // MarkTutorialSeen records when the user dismissed the first-load welcome tour.
 func (r *UserRepo) MarkTutorialSeen(ctx context.Context) error {
 	return r.updateUser(ctx, `tutorial_seen_at = ?`, r.d.now().UTC().Format(time.RFC3339))
+}
+
+// PauseUserAndConnections atomically disables sorting for the user and pauses
+// all of their active connections.
+func (r *UserRepo) PauseUserAndConnections(ctx context.Context) (int64, error) {
+	if err := r.check(); err != nil {
+		return 0, err
+	}
+	var connsPaused int64
+	err := r.d.withTx(ctx, func(tx *sql.Tx) error {
+		now := r.d.now().UnixMilli()
+		res, err := tx.ExecContext(ctx, `UPDATE users SET sorting_enabled = 0, updated_at = ? WHERE id = ?`, now, r.userID)
+		if err != nil {
+			return err
+		}
+		if err := requireRow(res); err != nil {
+			return err
+		}
+		cres, err := tx.ExecContext(ctx, `UPDATE integration_connections
+			SET status = 'paused', updated_at = ?
+			WHERE user_id = ? AND status = 'active'`, now, r.userID)
+		if err != nil {
+			return err
+		}
+		connsPaused, err = rowsAffected(cres)
+		return err
+	})
+	if err != nil {
+		return 0, wrap("pause user and connections", err)
+	}
+	return connsPaused, nil
+}
+
+// ExecuteGlobalKillSwitch atomically disables sorting for all enabled users
+// and pauses all active integration connections.
+func (d *DB) ExecuteGlobalKillSwitch(ctx context.Context) (usersPaused int64, connsPaused int64, err error) {
+	err = d.withTx(ctx, func(tx *sql.Tx) error {
+		now := d.now().UnixMilli()
+		ures, err := tx.ExecContext(ctx, `UPDATE users SET sorting_enabled = 0, updated_at = ? WHERE sorting_enabled = 1`, now)
+		if err != nil {
+			return err
+		}
+		usersPaused, err = rowsAffected(ures)
+		if err != nil {
+			return err
+		}
+		cres, err := tx.ExecContext(ctx, `UPDATE integration_connections SET status = 'paused', updated_at = ? WHERE status = 'active'`, now)
+		if err != nil {
+			return err
+		}
+		connsPaused, err = rowsAffected(cres)
+		return err
+	})
+	if err != nil {
+		return 0, 0, wrap("execute global kill switch", err)
+	}
+	return usersPaused, connsPaused, nil
 }
 
 // ResetTutorial clears tutorial_seen_at so the welcome tour opens on next board load.
@@ -353,14 +414,18 @@ type UserMetrics struct {
 	PoisonFailures   int64
 	DeferredFailures int64
 	OpenIntents      int64
+	DeliveriesSent   int64
+	DeliveriesFailed int64
 }
 
 // AdminMetrics aggregates per-user activity since the given time with
-// GROUP BY queries over decisions, failures, and intents.
+// GROUP BY queries over decisions, failures, intents, and integration deliveries.
 func (d *DB) AdminMetrics(ctx context.Context, since time.Time) ([]UserMetrics, error) {
+	sinceMs := since.UnixMilli()
 	rows, err := d.sql.QueryContext(ctx, `SELECT u.id, u.email, u.display_name, u.sorting_enabled, u.dry_run_only, u.in_rbac_group,
 		COALESCE(dc.total, 0), COALESCE(dc.dry, 0), COALESCE(dc.ai, 0), COALESCE(dc.input_tokens, 0), COALESCE(dc.output_tokens, 0), dc.last_at,
-		COALESCE(f.poison, 0), COALESCE(f.deferred, 0), COALESCE(i.open, 0)
+		COALESCE(f.poison, 0), COALESCE(f.deferred, 0), COALESCE(i.open, 0),
+		COALESCE(dl.sent, 0), COALESCE(dl.failed, 0)
 	FROM users u
 	LEFT JOIN (
 		SELECT user_id, COUNT(*) AS total, SUM(dry_run) AS dry, SUM(decider_provider <> '') AS ai,
@@ -375,7 +440,11 @@ func (d *DB) AdminMetrics(ctx context.Context, since time.Time) ([]UserMetrics, 
 		SELECT user_id, COUNT(*) AS open FROM execution_intents
 		WHERE status IN ('planned', 'moving', 'patching') GROUP BY user_id
 	) i ON i.user_id = u.id
-	ORDER BY u.email, u.id`, since.UnixMilli())
+	LEFT JOIN (
+		SELECT user_id, SUM(status = 'delivered') AS sent, SUM(status = 'failed') AS failed
+		FROM integration_deliveries WHERE updated_at >= ? GROUP BY user_id
+	) dl ON dl.user_id = u.id
+	ORDER BY u.email, u.id`, sinceMs, sinceMs)
 	if err != nil {
 		return nil, fmt.Errorf("db: admin metrics: %w", err)
 	}
@@ -386,7 +455,8 @@ func (d *DB) AdminMetrics(ctx context.Context, since time.Time) ([]UserMetrics, 
 		var last sql.NullInt64
 		if err := rows.Scan(&m.UserID, &m.Email, &m.DisplayName, &m.SortingEnabled, &m.DryRunOnly, &m.InRBACGroup,
 			&m.Decisions, &m.DryRunDecisions, &m.DeciderDecisions, &m.InputTokens, &m.OutputTokens, &last,
-			&m.PoisonFailures, &m.DeferredFailures, &m.OpenIntents); err != nil {
+			&m.PoisonFailures, &m.DeferredFailures, &m.OpenIntents,
+			&m.DeliveriesSent, &m.DeliveriesFailed); err != nil {
 			return nil, fmt.Errorf("db: admin metrics: %w", err)
 		}
 		m.LastDecidedAt = fromMillis(last)

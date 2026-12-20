@@ -178,8 +178,9 @@ type StormLimiter struct {
 	limit int
 	now   func() time.Time
 
-	mu    sync.Mutex
-	calls map[string][]time.Time
+	mu        sync.Mutex
+	calls     map[string][]time.Time
+	lastSweep time.Time
 }
 
 // NewStormLimiter creates an hourly per-user limiter. If limitPerHour <= 0,
@@ -215,19 +216,14 @@ func (s *StormLimiter) Allow(userID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	timestamps := s.calls[uid]
-	kept := timestamps[:0]
-	for _, ts := range timestamps {
-		if ts.After(cutoff) {
-			kept = append(kept, ts)
-		}
-	}
+	s.sweepLocked(now, cutoff)
+
+	kept := pruneTimestamps(s.calls[uid], cutoff)
 	if len(kept) >= s.limit {
 		s.calls[uid] = kept
 		return false
 	}
-	kept = append(kept, now)
-	s.calls[uid] = kept
+	s.calls[uid] = append(kept, now)
 	return true
 }
 
@@ -240,18 +236,15 @@ func (s *StormLimiter) Remaining(userID string) int {
 	if uid == "" {
 		return 0
 	}
-	cutoff := s.now().Add(-time.Hour)
+	now := s.now()
+	cutoff := now.Add(-time.Hour)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	timestamps := s.calls[uid]
-	kept := timestamps[:0]
-	for _, ts := range timestamps {
-		if ts.After(cutoff) {
-			kept = append(kept, ts)
-		}
-	}
+	s.sweepLocked(now, cutoff)
+
+	kept := pruneTimestamps(s.calls[uid], cutoff)
 	if len(kept) == 0 {
 		delete(s.calls, uid)
 		return s.limit
@@ -261,6 +254,31 @@ func (s *StormLimiter) Remaining(userID string) int {
 		return 0
 	}
 	return s.limit - len(kept)
+}
+
+func (s *StormLimiter) sweepLocked(now, cutoff time.Time) {
+	if !s.lastSweep.IsZero() && now.Sub(s.lastSweep) < time.Hour {
+		return
+	}
+	s.lastSweep = now
+	for uid, ts := range s.calls {
+		kept := pruneTimestamps(ts, cutoff)
+		if len(kept) == 0 {
+			delete(s.calls, uid)
+		} else {
+			s.calls[uid] = kept
+		}
+	}
+}
+
+func pruneTimestamps(timestamps []time.Time, cutoff time.Time) []time.Time {
+	kept := timestamps[:0]
+	for _, ts := range timestamps {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	return kept
 }
 
 // ValidateQuestion checks that the request's question matches the cross-provider

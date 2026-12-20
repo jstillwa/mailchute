@@ -546,6 +546,29 @@ func (m *MockMailClient) GetBodyPlainText(ctx context.Context, mailboxID, messag
 	return ExtractPlainTextFromHTML(limited, MaxBodyRunes), nil
 }
 
+func (m *MockMailClient) GetWebLink(ctx context.Context, mailboxID, messageID string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	_, mb, err := m.checkMailboxAccessLocked(mailboxID)
+	if err != nil {
+		return "", err
+	}
+	id := strings.TrimSpace(messageID)
+	if _, ok := mb.messages[id]; !ok {
+		return "", &GraphError{
+			Method: http.MethodGet,
+			Path:   "/v1.0/users/" + sanitizeIdentifier(mailboxID) + "/messages/" + sanitizeIdentifier(id),
+			Status: http.StatusNotFound,
+			Code:   "ErrorItemNotFound",
+		}
+	}
+	return "https://outlook.office.com/mail/id/" + id, nil
+}
+
 func (m *MockMailClient) FindByInternetMessageID(ctx context.Context, mailboxID, internetMessageID string) ([]MessageSummary, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -572,22 +595,22 @@ func (m *MockMailClient) FindByInternetMessageID(ctx context.Context, mailboxID,
 	return out, nil
 }
 
-func (m *MockMailClient) MoveMessage(ctx context.Context, mailboxID, messageID, destinationFolderID string) (string, error) {
+func (m *MockMailClient) MoveMessage(ctx context.Context, mailboxID, messageID, destinationFolderID string) (MoveResult, error) {
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return MoveResult{}, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	_, mb, err := m.checkMailboxAccessLocked(mailboxID)
 	if err != nil {
-		return "", err
+		return MoveResult{}, err
 	}
 
 	origID := strings.TrimSpace(messageID)
 	msg, ok := mb.messages[origID]
 	if !ok {
-		return "", &GraphError{
+		return MoveResult{}, &GraphError{
 			Method: http.MethodPost,
 			Path:   "/v1.0/users/" + sanitizeIdentifier(mailboxID) + "/messages/" + sanitizeIdentifier(origID) + "/move",
 			Status: http.StatusNotFound,
@@ -601,7 +624,7 @@ func (m *MockMailClient) MoveMessage(ctx context.Context, mailboxID, messageID, 
 		resolvedDestID = wkID
 	}
 	if _, folderExists := mb.folders[resolvedDestID]; !folderExists {
-		return "", &GraphError{
+		return MoveResult{}, &GraphError{
 			Method: http.MethodPost,
 			Path:   "/v1.0/users/" + sanitizeIdentifier(mailboxID) + "/messages/" + sanitizeIdentifier(origID) + "/move",
 			Status: http.StatusNotFound,
@@ -639,7 +662,10 @@ func (m *MockMailClient) MoveMessage(ctx context.Context, mailboxID, messageID, 
 		}
 	}
 
-	return newID, nil
+	return MoveResult{
+		ID:      newID,
+		WebLink: "https://outlook.office.com/mail/id/" + newID,
+	}, nil
 }
 
 func (m *MockMailClient) PatchMessage(ctx context.Context, mailboxID, messageID string, patch MessagePatch) error {

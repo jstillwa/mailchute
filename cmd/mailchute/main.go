@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -21,6 +22,7 @@ import (
 )
 
 type appWiring struct {
+	devWiring
 	server   *web.Server
 	runner   *mailrun.Runner
 	subs     *mailrun.SubscriptionManager
@@ -60,6 +62,7 @@ func run(logger *slog.Logger) error {
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           wired.server.Handler(),
+		BaseContext:       func(net.Listener) context.Context { return rootCtx },
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -94,18 +97,16 @@ func run(logger *slog.Logger) error {
 		}()
 	}
 
+	var runErr error
 	select {
 	case <-rootCtx.Done():
 		logger.Info("mailchute: shutdown signal received; draining")
 	case err := <-errCh:
-		if err != nil {
-			stop()
-			return err
-		}
+		runErr = err
 	}
 
 	stop()
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer shutdownCancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		logger.Warn("mailchute: http shutdown error", "error", err.Error())
@@ -114,7 +115,7 @@ func run(logger *slog.Logger) error {
 		wired.webhooks.Wait()
 	}
 	wg.Wait()
-	return nil
+	return runErr
 }
 
 func runSubscriptionRenewer(ctx context.Context, runner *mailrun.Runner, subs *mailrun.SubscriptionManager, logger *slog.Logger) {

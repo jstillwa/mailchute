@@ -398,9 +398,12 @@ func TestImmutableIDHeaderOnAllMailAndSubscriptionCalls(t *testing.T) {
 		case r.URL.Path == "/v1.0/users/u1/mailFolders/Inbox/messages/delta" && r.URL.Query().Get("page") == "2":
 			_, _ = fmt.Fprintf(w, `{"value":[{"id":"m2","subject":"S2"}],"@odata.deltaLink":%q}`, srvURL+"/v1.0/users/u1/mailFolders/Inbox/messages/delta?token=done")
 		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/users/u1/messages/m1":
-			if strings.Contains(r.URL.RawQuery, "body") {
+			switch {
+			case strings.Contains(r.URL.RawQuery, "body"):
 				_, _ = w.Write([]byte(`{"id":"m1","body":{"contentType":"html","content":"<p>Hello</p>"}}`))
-			} else {
+			case strings.Contains(r.URL.RawQuery, "webLink"):
+				_, _ = w.Write([]byte(`{"id":"m1","webLink":"https://outlook.office.com/mail/id/m1"}`))
+			default:
 				_, _ = w.Write([]byte(`{"id":"m1","subject":"S1","categories":["Existing"]}`))
 			}
 		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/users/u1/messages":
@@ -446,6 +449,9 @@ func TestImmutableIDHeaderOnAllMailAndSubscriptionCalls(t *testing.T) {
 	if _, err := c.GetBodyPlainText(ctx, "u1", "m1"); err != nil {
 		t.Fatalf("GetBodyPlainText: %v", err)
 	}
+	if _, err := c.GetWebLink(ctx, "u1", "m1"); err != nil {
+		t.Fatalf("GetWebLink: %v", err)
+	}
 	if _, err := c.FindByInternetMessageID(ctx, "u1", "<id@ex.com>"); err != nil {
 		t.Fatalf("FindByInternetMessageID: %v", err)
 	}
@@ -479,8 +485,8 @@ func TestImmutableIDHeaderOnAllMailAndSubscriptionCalls(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(recordedPaths) < 15 {
-		t.Fatalf("expected >=15 requests verified for ImmutableId header, got %d", len(recordedPaths))
+	if len(recordedPaths) < 16 {
+		t.Fatalf("expected >=16 requests verified for ImmutableId header, got %d", len(recordedPaths))
 	}
 }
 
@@ -994,14 +1000,15 @@ func TestMovePatchAndFindByInternetMessageID(t *testing.T) {
 	c := newTestClient(t, srv, nil)
 	ctx := context.Background()
 
-	// MoveMessage returns the new ID from Graph move response.
-	newID, err := c.MoveMessage(ctx, "u1", "orig-imm-id", "archive")
+	// MoveMessage returns the new ID and WebLink from Graph move response.
+	moved, err := c.MoveMessage(ctx, "u1", "orig-imm-id", "archive")
 	if err != nil {
 		t.Fatalf("MoveMessage: %v", err)
 	}
-	if newID != "new-archive-imm-id" {
-		t.Fatalf("expected new-archive-imm-id, got %q", newID)
+	if moved.ID != "new-archive-imm-id" {
+		t.Fatalf("expected new-archive-imm-id, got %q", moved.ID)
 	}
+	newID := moved.ID
 
 	// MoveMessage to deleted destination folder classifies as IsStaleDestination (and NOT IsNotFound!).
 	_, err = c.MoveMessage(ctx, "u1", "orig-imm-id", "stale-folder")
@@ -1407,9 +1414,9 @@ func TestMoveMessageNoAmbiguousRetry(t *testing.T) {
 		defer srv.Close()
 
 		c := newTestClient(t, srv, nil)
-		id, err := c.MoveMessage(context.Background(), "u1", "msg-1", "archive")
-		if err != nil || id != "moved-after-429" {
-			t.Fatalf("expected 429 retry to succeed, got id=%q err=%v", id, err)
+		moved, err := c.MoveMessage(context.Background(), "u1", "msg-1", "archive")
+		if err != nil || moved.ID != "moved-after-429" {
+			t.Fatalf("expected 429 retry to succeed, got moved=%+v err=%v", moved, err)
 		}
 		if moveHits.Load() != 2 {
 			t.Fatalf("expected 2 attempts for 429 recovery, got %d", moveHits.Load())
@@ -1491,4 +1498,151 @@ func TestListGALUsersAndGroupsPagination(t *testing.T) {
 	if len(groups) != 1 || len(members["grp-1"]) != 2 {
 		t.Fatalf("unexpected GAL groups/members: groups=%+v members=%+v", groups, members)
 	}
+}
+
+func TestDeltaSelectFingerprintUnchanged(t *testing.T) {
+	t.Parallel()
+
+	const wantFields = "id,parentFolderId,internetMessageId,conversationId,subject,from,sender,toRecipients,ccRecipients,receivedDateTime,isRead,isDraft,hasAttachments,flag,categories,bodyPreview,internetMessageHeaders"
+	const wantFingerprint = "928b88fb6f3e6eef"
+
+	if DeltaSelectFields != wantFields {
+		t.Fatalf("DeltaSelectFields changed (causes delta resync storm):\n got: %q\nwant: %q", DeltaSelectFields, wantFields)
+	}
+	if strings.Contains(strings.ToLower(DeltaSelectFields), "weblink") {
+		t.Fatalf("DeltaSelectFields must not include webLink: %q", DeltaSelectFields)
+	}
+	if got := DeltaSelectFingerprint(); got != wantFingerprint {
+		t.Fatalf("DeltaSelectFingerprint() = %q, want %q", got, wantFingerprint)
+	}
+}
+
+func TestMoveMessageParsesIDAndWebLink(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Prefer") != ImmutableIDPreferHeader {
+			t.Errorf("missing Prefer header: got %q", r.Header.Get("Prefer"))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1.0/users/u1/messages/m-with-link/move":
+			_, _ = w.Write([]byte(`{"id":" moved-1 ","webLink":" https://outlook.office.com/mail/id/moved-1 "}`))
+		case "/v1.0/users/u1/messages/m-no-link/move":
+			_, _ = w.Write([]byte(`{"id":"moved-2"}`))
+		case "/v1.0/users/u1/messages/m-no-id/move":
+			_, _ = w.Write([]byte(`{"id":"   ","webLink":"https://outlook.office.com/mail/id/x"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, nil)
+	ctx := context.Background()
+
+	t.Run("parses_and_trims_id_and_web_link", func(t *testing.T) {
+		res, err := c.MoveMessage(ctx, "u1", "m-with-link", "fld-dest")
+		if err != nil {
+			t.Fatalf("MoveMessage: %v", err)
+		}
+		want := MoveResult{ID: "moved-1", WebLink: "https://outlook.office.com/mail/id/moved-1"}
+		if res != want {
+			t.Fatalf("MoveMessage = %+v, want %+v", res, want)
+		}
+	})
+
+	t.Run("allows_empty_web_link", func(t *testing.T) {
+		res, err := c.MoveMessage(ctx, "u1", "m-no-link", "fld-dest")
+		if err != nil {
+			t.Fatalf("MoveMessage: %v", err)
+		}
+		want := MoveResult{ID: "moved-2", WebLink: ""}
+		if res != want {
+			t.Fatalf("MoveMessage = %+v, want %+v", res, want)
+		}
+	})
+
+	t.Run("errors_when_id_missing", func(t *testing.T) {
+		if _, err := c.MoveMessage(ctx, "u1", "m-no-id", "fld-dest"); err == nil {
+			t.Fatal("expected error when MoveMessage response has empty id")
+		}
+	})
+}
+
+func TestGetWebLink(t *testing.T) {
+	t.Parallel()
+
+	var httpHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits.Add(1)
+		if r.Method != http.MethodGet {
+			t.Errorf("expected GET, got %s", r.Method)
+		}
+		if r.Header.Get("Prefer") != ImmutableIDPreferHeader {
+			t.Errorf("expected Prefer=%q, got %q", ImmutableIDPreferHeader, r.Header.Get("Prefer"))
+		}
+		if gotSelect := r.URL.Query().Get("$select"); gotSelect != "id,webLink" {
+			t.Errorf("expected $select=id,webLink, got %q (raw=%q)", gotSelect, r.URL.RawQuery)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1.0/users/u1/messages/m-ok":
+			_, _ = w.Write([]byte(`{"id":"m-ok","webLink":"  https://outlook.office.com/mail/id/m-ok  "}`))
+		case "/v1.0/users/u1/messages/m-empty":
+			_, _ = w.Write([]byte(`{"id":"m-empty"}`))
+		case "/v1.0/users/u1/messages/m-missing":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":"ErrorItemNotFound","message":"Not found"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, nil)
+	ctx := context.Background()
+
+	t.Run("fetches_and_trims_web_link", func(t *testing.T) {
+		got, err := c.GetWebLink(ctx, "u1", "m-ok")
+		if err != nil {
+			t.Fatalf("GetWebLink: %v", err)
+		}
+		if want := "https://outlook.office.com/mail/id/m-ok"; got != want {
+			t.Fatalf("GetWebLink = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("allows_empty_web_link", func(t *testing.T) {
+		got, err := c.GetWebLink(ctx, "u1", "m-empty")
+		if err != nil {
+			t.Fatalf("GetWebLink empty: %v", err)
+		}
+		if got != "" {
+			t.Fatalf("GetWebLink = %q, want empty", got)
+		}
+	})
+
+	t.Run("not_found_returns_graph_not_found", func(t *testing.T) {
+		_, err := c.GetWebLink(ctx, "u1", "m-missing")
+		if !IsNotFound(err) {
+			t.Fatalf("expected IsNotFound(err)=true, got %v", err)
+		}
+	})
+
+	t.Run("rejects_invalid_identifiers_without_http", func(t *testing.T) {
+		before := httpHits.Load()
+		if _, err := c.GetWebLink(ctx, "", "m-ok"); err == nil {
+			t.Fatal("expected error for empty mailboxID")
+		}
+		if _, err := c.GetWebLink(ctx, "u1", ""); err == nil {
+			t.Fatal("expected error for empty messageID")
+		}
+		if _, err := c.GetWebLink(ctx, "u1/evil", "m-ok"); err == nil {
+			t.Fatal("expected error for path-traversal mailboxID")
+		}
+		if httpHits.Load() != before {
+			t.Fatalf("expected 0 HTTP calls for invalid identifiers, got %d", httpHits.Load()-before)
+		}
+	})
 }

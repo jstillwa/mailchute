@@ -27,6 +27,8 @@
                 <button class="add-kind add-kind--ai" type="submit" name="kind" value="yesno"><span class="add-kind-name">AI Yes / No</span><span class="add-kind-desc">AI answers one plain Yes/No question.</span></button>
                 <button class="add-kind add-kind--ai" type="submit" name="kind" value="scale"><span class="add-kind-name">AI Urgency Scale</span><span class="add-kind-desc">AI rates urgency and splits urgent vs. normal.</span></button>
                 <button class="add-kind add-kind--action" type="submit" name="kind" value="action"><span class="add-kind-name">Action</span><span class="add-kind-desc">Move to a folder, keep in Inbox, archive, or tag.</span></button>
+                <button class="add-kind add-kind--and" type="submit" name="kind" value="and"><span class="add-kind-name">Do All (AND)</span><span class="add-kind-desc">Run multiple parallel branches for the same email.</span></button>
+                <button class="add-kind add-kind--int" type="submit" name="kind" value="integration"><span class="add-kind-name">Integration</span><span class="add-kind-desc">Send to Slack, Teams, Webhook, or Jira Cloud.</span></button>
               </form>
             </div>
           </details>
@@ -53,6 +55,7 @@
           <button class="add-kind add-kind--ai" type="submit" name="kind" value="yesno"><span class="add-kind-name">AI Yes / No</span><span class="add-kind-desc">Existing step goes on No lane.</span></button>
           <button class="add-kind add-kind--ai" type="submit" name="kind" value="scale"><span class="add-kind-name">AI Urgency Scale</span><span class="add-kind-desc">Existing step goes on Low lane.</span></button>
           <button class="add-kind add-kind--action" type="submit" name="kind" value="action"><span class="add-kind-name">Modify &amp; continue</span><span class="add-kind-desc">Tag/flag/mark read, then continue here.</span></button>
+          <button class="add-kind add-kind--and" type="submit" name="kind" value="and"><span class="add-kind-name">Do All (AND)</span><span class="add-kind-desc">Existing step goes on Lane 1; add parallel work on Lane 2.</span></button>
         </form>
       </div>
     </details>
@@ -380,6 +383,101 @@
       </form>
       {{end}}
 
+      {{if .IsAnd}}
+      <form class="editor-form" method="post" action="/draft/nodes/{{.Node.ID}}" hx-post="/draft/nodes/{{.Node.ID}}" hx-target="#board-fragment" hx-swap="outerHTML">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
+        <div class="field">
+          <label for="title-{{.Node.ID}}">Step title</label>
+          <input id="title-{{.Node.ID}}" name="title" type="text" value="{{.Node.Title}}"{{if index .FieldErrors "title"}} aria-invalid="true" aria-errormessage="err-title-{{.Node.ID}}"{{end}} required>
+          {{if index .FieldErrors "title"}}<p class="field-error" id="err-title-{{.Node.ID}}">{{index .FieldErrors "title"}}</p>{{end}}
+        </div>
+        {{range .Node.And.Branches}}
+        <div class="field">
+          <input type="hidden" name="branch_id" value="{{.ID}}">
+          <label for="blbl-{{$.Node.ID}}-{{.ID}}">Branch label ({{.ID}})</label>
+          <input id="blbl-{{$.Node.ID}}-{{.ID}}" name="branch_label_{{.ID}}" type="text" value="{{.Label}}" required>
+        </div>
+        {{end}}
+        <div class="editor-actions">
+          <button class="button-primary button-sm" type="submit">Save branches</button>
+        </div>
+      </form>
+      <div class="bucket-list">
+        {{if gt (len .Node.And.Branches) 2}}
+        {{range .Node.And.Branches}}
+        <form class="inline-form" method="post" action="/draft/nodes/{{$.Node.ID}}/branches" hx-post="/draft/nodes/{{$.Node.ID}}/branches" hx-target="#board-fragment" hx-swap="outerHTML">
+          <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+          <input type="hidden" name="draft_revision" value="{{$.DraftRevision}}">
+          <input type="hidden" name="op" value="delete">
+          <input type="hidden" name="branch_id" value="{{.ID}}">
+          <button class="button-danger button-sm" type="submit">Remove branch {{.Label}}</button>
+        </form>
+        {{end}}
+        {{end}}
+        {{if lt (len .Node.And.Branches) 4}}
+        <form class="add-bucket" method="post" action="/draft/nodes/{{.Node.ID}}/branches" hx-post="/draft/nodes/{{.Node.ID}}/branches" hx-target="#board-fragment" hx-swap="outerHTML">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
+          <input type="hidden" name="op" value="add">
+          <div class="field">
+            <label for="newbr-{{.Node.ID}}">New branch label</label>
+            <input id="newbr-{{.Node.ID}}" name="label" type="text" placeholder="e.g., Notify team">
+          </div>
+          <button class="button-quiet button-sm" type="submit">+ Add branch</button>
+        </form>
+        {{end}}
+      </div>
+      {{end}}
+
+      {{if .IsIntegration}}
+      <form class="editor-form" method="post" action="/draft/nodes/{{.Node.ID}}" hx-post="/draft/nodes/{{.Node.ID}}" hx-target="#board-fragment" hx-swap="outerHTML">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
+        <div class="field">
+          <label for="title-{{.Node.ID}}">Step title</label>
+          <input id="title-{{.Node.ID}}" name="title" type="text" value="{{.Node.Title}}"{{if index .FieldErrors "title"}} aria-invalid="true" aria-errormessage="err-title-{{.Node.ID}}"{{end}} required>
+          {{if index .FieldErrors "title"}}<p class="field-error" id="err-title-{{.Node.ID}}">{{index .FieldErrors "title"}}</p>{{end}}
+        </div>
+        <div class="field">
+          <label for="conn-{{.Node.ID}}">Connection</label>
+          <select id="conn-{{.Node.ID}}" name="connection_id"{{if index .FieldErrors "connection_id"}} aria-invalid="true" aria-errormessage="err-conn-{{.Node.ID}}"{{end}}>
+            <option value="">Select a connection…</option>
+            {{range .IntegrationConnOptions}}
+            <option value="{{.ID}}"{{if eq $.Node.Integration.ConnectionID .ID}} selected{{end}}>{{.Label}}</option>
+            {{end}}
+          </select>
+          {{if index .FieldErrors "connection_id"}}<p class="field-error" id="err-conn-{{.Node.ID}}">{{index .FieldErrors "connection_id"}}</p>{{end}}
+        </div>
+        <div class="field">
+          <label for="ttmpl-{{.Node.ID}}">Title template</label>
+          <input id="ttmpl-{{.Node.ID}}" name="title_template" type="text" value="{{.Node.Integration.TitleTemplate}}" placeholder="{{`{{subject}}`}}"{{if index .FieldErrors "title_template"}} aria-invalid="true" aria-errormessage="err-ttmpl-{{.Node.ID}}"{{end}}>
+          {{if index .FieldErrors "title_template"}}<p class="field-error" id="err-ttmpl-{{.Node.ID}}">{{index .FieldErrors "title_template"}}</p>{{end}}
+        </div>
+        <div class="field">
+          <label for="mtmpl-{{.Node.ID}}">Message template</label>
+          <textarea id="mtmpl-{{.Node.ID}}" name="message_template" rows="3" placeholder="{{`{{body_preview}}`}}"{{if index .FieldErrors "message_template"}} aria-invalid="true" aria-errormessage="err-mtmpl-{{.Node.ID}}"{{end}}>{{.Node.Integration.MessageTemplate}}</textarea>
+          {{if index .FieldErrors "message_template"}}<p class="field-error" id="err-mtmpl-{{.Node.ID}}">{{index .FieldErrors "message_template"}}</p>{{end}}
+          <span class="field-hint">Available tokens: from, from_name, subject, body_preview, folder, matched_path, web_link, received_at.</span>
+        </div>
+        <div class="field">
+          <label for="pk-{{.Node.ID}}">Jira project key (Jira only)</label>
+          <input id="pk-{{.Node.ID}}" name="param_project_key" type="text" value="{{.IntegrationProjectKey}}" placeholder="e.g., OPS"{{if or (index .FieldErrors "params") (index .FieldErrors "params.project_key")}} aria-invalid="true" aria-errormessage="err-params-{{.Node.ID}}"{{end}}>
+        </div>
+        <div class="field">
+          <label for="it-{{.Node.ID}}">Jira issue type (Jira only)</label>
+          <input id="it-{{.Node.ID}}" name="param_issue_type" type="text" value="{{.IntegrationIssueType}}" placeholder="e.g., Task"{{if or (index .FieldErrors "params") (index .FieldErrors "params.issue_type")}} aria-invalid="true" aria-errormessage="err-params-{{.Node.ID}}"{{end}}>
+        </div>
+        {{if or (index .FieldErrors "params") (index .FieldErrors "params.project_key") (index .FieldErrors "params.issue_type")}}<p class="field-error" id="err-params-{{.Node.ID}}">{{if index .FieldErrors "params"}}{{index .FieldErrors "params"}}{{else if index .FieldErrors "params.project_key"}}{{index .FieldErrors "params.project_key"}}{{else}}{{index .FieldErrors "params.issue_type"}}{{end}}</p>{{end}}
+        {{if .IntegrationAllowBody}}
+        <label class="check-row"><input type="checkbox" name="include_body" value="1"{{if .Node.Integration.IncludeBody}} checked{{end}}> Include full email body</label>
+        {{end}}
+        <div class="editor-actions">
+          <button class="button-primary button-sm" type="submit">Save integration</button>
+        </div>
+      </form>
+      {{end}}
+
       <form class="inline-form" method="post" action="/draft/nodes/{{.Node.ID}}/delete" hx-post="/draft/nodes/{{.Node.ID}}/delete" hx-target="#board-fragment" hx-swap="outerHTML">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <input type="hidden" name="draft_revision" value="{{.DraftRevision}}">
@@ -414,6 +512,8 @@
               <button class="add-kind add-kind--ai" type="submit" name="kind" value="yesno"><span class="add-kind-name">AI Yes / No</span><span class="add-kind-desc">AI answers one plain Yes/No question.</span></button>
               <button class="add-kind add-kind--ai" type="submit" name="kind" value="scale"><span class="add-kind-name">AI Urgency Scale</span><span class="add-kind-desc">AI rates urgency and splits urgent vs. normal.</span></button>
               <button class="add-kind add-kind--action" type="submit" name="kind" value="action"><span class="add-kind-name">Action</span><span class="add-kind-desc">Move to a folder, keep in Inbox, archive, or tag.</span></button>
+              <button class="add-kind add-kind--and" type="submit" name="kind" value="and"><span class="add-kind-name">Do All (AND)</span><span class="add-kind-desc">Run multiple parallel branches for the same email.</span></button>
+              <button class="add-kind add-kind--int" type="submit" name="kind" value="integration"><span class="add-kind-name">Integration</span><span class="add-kind-desc">Send to Slack, Teams, Webhook, or Jira Cloud.</span></button>
             </form>
           </div>
         </details>

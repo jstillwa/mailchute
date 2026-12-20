@@ -22,6 +22,7 @@
       <a class="brand" href="/" title="Go to your Mailchute board.">Mailchute <span class="brand-sub">{{.SectionLabel}}</span></a>
       <nav class="topbar-nav" aria-label="Main navigation">
         <a class="nav-link" href="/" title="Design and test your email sorting tree."{{if eq .ActiveNav "board"}} aria-current="page"{{end}}>Board</a>
+        <a class="nav-link" href="/integrations" title="Manage outbound webhook, Slack, Teams, and Jira connections."{{if eq .ActiveNav "integrations"}} aria-current="page"{{end}}>Integrations</a>
         <a class="nav-link" href="/activity" title="Review sorted emails, export a log, or undo moves."{{if eq .ActiveNav "activity"}} aria-current="page"{{end}}>Activity</a>
         <a class="nav-link" href="/help" title="Read the plain-English guide and replay the welcome tour."{{if eq .ActiveNav "help"}} aria-current="page"{{end}}>Help</a>
         {{if .User.IsAdmin}}

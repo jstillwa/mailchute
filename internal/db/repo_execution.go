@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 )
@@ -186,9 +187,16 @@ func (r *UserRepo) UpdateIntent(ctx context.Context, immutableMsgID string, work
 		if !allowedIntentTransitions[curStatus][status] {
 			return fmt.Errorf("%w: %s -> %s", ErrInvalidTransition, curStatus, status)
 		}
-		res, err := tx.ExecContext(ctx, `UPDATE execution_intents SET status = ?, applied_effects_json = ?, updated_at = ?
-			WHERE user_id = ? AND immutable_msg_id = ? AND workflow_version_id = ? AND status = ?`,
-			string(status), jsonOr(appliedEffectsJSON, "{}"), r.d.now().UnixMilli(), r.userID, immutableMsgID, workflowVersionID, cur)
+		var res sql.Result
+		if status == IntentOutcomeUnknown {
+			res, err = tx.ExecContext(ctx, `UPDATE execution_intents SET status = ?, applied_effects_json = ?, planned_effects_json = '{}', updated_at = ?
+				WHERE user_id = ? AND immutable_msg_id = ? AND workflow_version_id = ? AND status = ?`,
+				string(status), jsonOr(appliedEffectsJSON, "{}"), r.d.now().UnixMilli(), r.userID, immutableMsgID, workflowVersionID, cur)
+		} else {
+			res, err = tx.ExecContext(ctx, `UPDATE execution_intents SET status = ?, applied_effects_json = ?, updated_at = ?
+				WHERE user_id = ? AND immutable_msg_id = ? AND workflow_version_id = ? AND status = ?`,
+				string(status), jsonOr(appliedEffectsJSON, "{}"), r.d.now().UnixMilli(), r.userID, immutableMsgID, workflowVersionID, cur)
+		}
 		if err != nil {
 			return err
 		}
@@ -206,11 +214,13 @@ type CompleteIntentInput struct {
 	Decision           Decision
 	Route              *ConversationRoute
 	ClearFailureScope  string
+	Deliveries         []NewIntegrationDelivery
 }
 
 // CompleteIntentWithDecision atomically transitions an open intent to
-// IntentDone, inserts its live Decision idempotently for
-// (user_id, immutable_msg_id, workflow_version_id), optionally upserts the
+// IntentDone (scrubbing planned_effects_json), inserts its live Decision
+// idempotently for (user_id, immutable_msg_id, workflow_version_id), queues
+// integration outbox deliveries for that decision, optionally upserts the
 // ConversationRoute, and optionally clears the failure record.
 // If any write fails, the entire transaction rolls back so the intent stays open.
 func (r *UserRepo) CompleteIntentWithDecision(ctx context.Context, in CompleteIntentInput) error {
@@ -233,7 +243,7 @@ func (r *UserRepo) CompleteIntentWithDecision(ctx context.Context, in CompleteIn
 			return fmt.Errorf("%w: %s -> %s", ErrInvalidTransition, curStatus, IntentDone)
 		}
 		nowMs := r.d.now().UnixMilli()
-		res, err := tx.ExecContext(ctx, `UPDATE execution_intents SET status = ?, applied_effects_json = ?, updated_at = ?
+		res, err := tx.ExecContext(ctx, `UPDATE execution_intents SET status = ?, applied_effects_json = ?, planned_effects_json = '{}', updated_at = ?
 			WHERE user_id = ? AND immutable_msg_id = ? AND workflow_version_id = ? AND status = ?`,
 			string(IntentDone), jsonOr(in.AppliedEffectsJSON, "{}"), nowMs,
 			r.userID, in.ImmutableMsgID, in.WorkflowVersionID, cur)
@@ -245,13 +255,12 @@ func (r *UserRepo) CompleteIntentWithDecision(ctx context.Context, in CompleteIn
 		}
 
 		// Exact idempotent lookup inside the IMMEDIATE write transaction.
-		var existingDecisions int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM decisions
-			WHERE user_id = ? AND immutable_msg_id = ? AND workflow_version_id = ? AND dry_run = 0`,
-			r.userID, in.ImmutableMsgID, in.WorkflowVersionID).Scan(&existingDecisions); err != nil {
-			return err
-		}
-		if existingDecisions == 0 {
+		var decisionID int64
+		err = tx.QueryRowContext(ctx, `SELECT id FROM decisions
+			WHERE user_id = ? AND immutable_msg_id = ? AND workflow_version_id = ? AND dry_run = 0
+			ORDER BY id LIMIT 1`,
+			r.userID, in.ImmutableMsgID, in.WorkflowVersionID).Scan(&decisionID)
+		if errors.Is(err, sql.ErrNoRows) {
 			dc := in.Decision
 			decided := dc.DecidedAt
 			if decided.IsZero() {
@@ -261,14 +270,54 @@ func (r *UserRepo) CompleteIntentWithDecision(ctx context.Context, in CompleteIn
 			if wfVerID == 0 {
 				wfVerID = in.WorkflowVersionID
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO decisions (user_id, immutable_msg_id, final_immutable_msg_id, internet_message_id,
+			if err := tx.QueryRowContext(ctx, `INSERT INTO decisions (user_id, immutable_msg_id, final_immutable_msg_id, internet_message_id,
 				conversation_id, workflow_version_id, sender, subject, received_at, trace_json, destination_folder, pre_action_json,
 				decider_provider, decider_model, input_tokens, output_tokens, dry_run, source, decided_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
 				r.userID, in.ImmutableMsgID, dc.FinalImmutableMsgID, dc.InternetMessageID, dc.ConversationID,
 				nullInt(wfVerID), dc.Sender, dc.Subject, millis(dc.ReceivedAt), jsonOr(dc.TraceJSON, "{}"),
 				dc.DestinationFolder, jsonOr(dc.PreActionJSON, "{}"), dc.DeciderProvider, dc.DeciderModel,
-				dc.InputTokens, dc.OutputTokens, 0, dc.Source, decided.UnixMilli()); err != nil {
+				dc.InputTokens, dc.OutputTokens, 0, dc.Source, decided.UnixMilli()).Scan(&decisionID); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+
+		for _, dl := range in.Deliveries {
+			var connStatus string
+			err := tx.QueryRowContext(ctx, `SELECT status FROM integration_connections WHERE user_id = ? AND id = ?`,
+				r.userID, dl.ConnectionID).Scan(&connStatus)
+			if errors.Is(err, sql.ErrNoRows) {
+				slog.Default().Error("db: skip integration delivery for missing connection",
+					"user_id", r.userID, "connection_id", dl.ConnectionID, "node_id", dl.NodeID)
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			delID := dl.ID
+			if delID == "" {
+				delID, err = NewPrefixedID("del")
+				if err != nil {
+					return err
+				}
+			}
+			status := DeliveryPending
+			payload := nonNilBytes(dl.PayloadCiphertext)
+			lastErr := ""
+			if connStatus == string(ConnDeleted) {
+				status = DeliveryFailed
+				payload = []byte{}
+				lastErr = "connection deleted"
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO integration_deliveries
+				(id, user_id, decision_id, immutable_msg_id, workflow_version_id, node_id, connection_id,
+				payload_ciphertext, status, attempts, next_attempt_at, last_error, external_url, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '', ?, ?)
+				ON CONFLICT (user_id, immutable_msg_id, workflow_version_id, node_id) DO NOTHING`,
+				delID, r.userID, decisionID, in.ImmutableMsgID, in.WorkflowVersionID, dl.NodeID, dl.ConnectionID,
+				payload, string(status), nowMs, lastErr, nowMs, nowMs); err != nil {
 				return err
 			}
 		}

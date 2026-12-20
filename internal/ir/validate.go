@@ -14,24 +14,29 @@ import (
 // Publish-time caps. Each is the intersection of every Decider provider's
 // limits, so switching DECIDER_PROVIDER never invalidates a published workflow.
 const (
-	MaxNodes           = 200
-	MaxBytes           = 256 * 1024
-	MaxDepth           = 12 // nodes on any root-to-leaf path (AI deciders remain capped at MaxDecidersPerPath)
-	MaxDecidersPerPath = 3
-	MinBuckets         = 2
-	MaxBuckets         = 20
-	MinScaleLevels     = 2
-	MaxScaleLevels     = 10
-	MinThreshold       = 30
-	MaxThreshold       = 90
-	MaxRegexRunes      = 256
-	MaxAgeDays         = 3650
-	MaxIDLen           = 64
-	MaxTitleRunes      = 200
-	MaxTextRunes       = 1000
-	MaxFromGroupRunes  = 160
-	MaxFolderRunes     = 255
-	MaxFolderDepth     = 32
+	MaxNodes               = 200
+	MaxBytes               = 256 * 1024
+	MaxDepth               = 12 // nodes on any root-to-leaf path (AI deciders remain capped at MaxDecidersPerPath)
+	MaxDecidersPerPath     = 3
+	MaxIntegrationsPerPath = 4
+	MinAndBranches         = 2
+	MaxAndBranches         = 4
+	MaxIntegrationParams   = 6
+	MaxParamValueRunes     = 256
+	MinBuckets             = 2
+	MaxBuckets             = 20
+	MinScaleLevels         = 2
+	MaxScaleLevels         = 10
+	MinThreshold           = 30
+	MaxThreshold           = 90
+	MaxRegexRunes          = 256
+	MaxAgeDays             = 3650
+	MaxIDLen               = 64
+	MaxTitleRunes          = 200
+	MaxTextRunes           = 1000
+	MaxFromGroupRunes      = 160
+	MaxFolderRunes         = 255
+	MaxFolderDepth         = 32
 )
 
 // ValidRuleField reports whether f is one of the supported deterministic rule fields.
@@ -43,7 +48,10 @@ func ValidRuleField(f RuleField) bool {
 // (for example "Triage:Processed"); workflows may not set them.
 const ReservedCategoryPrefix = "Triage:"
 
-var idPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+var (
+	idPattern       = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	paramKeyPattern = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
+)
 
 // Problem is one validation failure. NodeID is empty for document-level
 // problems.
@@ -103,7 +111,20 @@ func Validate(w *Workflow) error {
 		validateNode(&ps, w.Nodes[id])
 	}
 	if w.RootID != "" {
-		validatePaths(&ps, w, w.RootID, 0, 0)
+		validatePaths(&ps, w, w.RootID, 0, 0, false)
+	}
+	return ps.err()
+}
+
+// ValidateNode checks structural integrity across w and validates only node id
+// without running cross-node path checks.
+func ValidateNode(w *Workflow, id NodeID) error {
+	ps := structureProblems(w)
+	if len(ps) > 0 {
+		return ps.err()
+	}
+	if n := w.Nodes[id]; n != nil {
+		validateNode(&ps, n)
 	}
 	return ps.err()
 }
@@ -226,6 +247,12 @@ func payloadProblems(ps *problems, n *Node) {
 	if n.Action != nil {
 		count++
 	}
+	if n.And != nil {
+		count++
+	}
+	if n.Integration != nil {
+		count++
+	}
 	ok := count == 1
 	switch n.Type {
 	case TypeRule:
@@ -241,6 +268,10 @@ func payloadProblems(ps *problems, n *Node) {
 		}
 	case TypeAction:
 		ok = ok && n.Action != nil
+	case TypeAnd:
+		ok = ok && n.And != nil
+	case TypeIntegration:
+		ok = ok && n.Integration != nil
 	default:
 		ps.add(n.ID, "type", "unknown node type %q", n.Type)
 		return
@@ -258,6 +289,18 @@ func payloadProblems(ps *problems, n *Node) {
 				ps.add(n.ID, "buckets", "bucket id %q is reserved", b.ID)
 			case seen[b.ID]:
 				ps.add(n.ID, "buckets", "duplicate bucket id %q", b.ID)
+			}
+			seen[b.ID] = true
+		}
+	}
+	if n.And != nil {
+		seen := map[string]bool{}
+		for _, b := range n.And.Branches {
+			switch {
+			case !validID(b.ID):
+				ps.add(n.ID, "branches", "branch id %q must be 1–%d characters of A-Z a-z 0-9 _ -", b.ID, MaxIDLen)
+			case seen[b.ID]:
+				ps.add(n.ID, "branches", "duplicate branch id %q", b.ID)
 			}
 			seen[b.ID] = true
 		}
@@ -310,6 +353,48 @@ func validateNode(ps *problems, n *Node) {
 		validateDecider(ps, n.ID, n.Decider)
 	case TypeAction:
 		validateAction(ps, n.ID, n.Action)
+	case TypeAnd:
+		validateAnd(ps, n.ID, n.And)
+	case TypeIntegration:
+		validateIntegration(ps, n.ID, n.Integration)
+	}
+}
+
+func validateAnd(ps *problems, id NodeID, a *And) {
+	if len(a.Branches) < MinAndBranches || len(a.Branches) > MaxAndBranches {
+		ps.add(id, "branches", "needs %d–%d branches, has %d", MinAndBranches, MaxAndBranches, len(a.Branches))
+	}
+	for _, b := range a.Branches {
+		checkLine(ps, id, "branches."+b.ID+".label", b.Label, MaxTitleRunes, false)
+	}
+}
+
+func validateIntegration(ps *problems, id NodeID, in *Integration) {
+	if !validID(in.ConnectionID) {
+		ps.add(id, "connection_id", "must be 1–%d characters of A-Z a-z 0-9 _ -", MaxIDLen)
+	}
+	checkLine(ps, id, "title_template", in.TitleTemplate, MaxTitleRunes, false)
+	checkText(ps, id, "message_template", in.MessageTemplate, false)
+	if len(in.Params) > MaxIntegrationParams {
+		ps.add(id, "params", "has %d params, limit is %d", len(in.Params), MaxIntegrationParams)
+		return
+	}
+	keys := make([]string, 0, len(in.Params))
+	for k := range in.Params {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if !paramKeyPattern.MatchString(k) {
+			ps.add(id, "params", "param key %q must match ^[a-z0-9_]{1,32}$", k)
+			continue
+		}
+		v := in.Params[k]
+		if utf8.RuneCountInString(v) > MaxParamValueRunes {
+			ps.add(id, "params."+k, "is longer than %d characters", MaxParamValueRunes)
+		} else if hasControl(v, false) {
+			ps.add(id, "params."+k, "contains control characters")
+		}
 	}
 }
 
@@ -507,24 +592,85 @@ func folderProblem(folder string) string {
 	return ""
 }
 
-func validatePaths(ps *problems, w *Workflow, id NodeID, depth, deciders int) {
+type pathStats struct {
+	deciders     int
+	integrations int
+	hasPlacement bool
+}
+
+func validatePaths(ps *problems, w *Workflow, id NodeID, depth, deciders int, insideAnd bool) pathStats {
 	n := w.Nodes[id]
-	depth++
-	if n.Type == TypeDecider {
-		deciders++
+	if n == nil {
+		return pathStats{}
 	}
+	depth++
 	if depth == MaxDepth+1 {
 		ps.add(id, "", "path is deeper than %d steps", MaxDepth)
-		return
 	}
-	if deciders == MaxDecidersPerPath+1 && n.Type == TypeDecider {
-		ps.add(id, "", "path has more than %d AI steps", MaxDecidersPerPath)
-		return
-	}
-	for _, b := range n.Branches() {
-		if b.Next != "" {
-			validatePaths(ps, w, b.Next, depth, deciders)
+	if n.Type == TypeAnd {
+		if insideAnd {
+			ps.add(id, "", "nested And node is not allowed inside another And node")
 		}
+		var sumDeciders, sumIntegrations, placementLanes int
+		for _, b := range n.Branches() {
+			if b.Next == "" {
+				continue
+			}
+			st := validatePaths(ps, w, b.Next, depth, 0, true)
+			sumDeciders += st.deciders
+			sumIntegrations += st.integrations
+			if st.hasPlacement {
+				placementLanes++
+			}
+		}
+		if placementLanes > 1 {
+			ps.add(id, "branches", "at most one lane of an And node may reach a placement")
+		}
+		if !insideAnd && deciders+sumDeciders > MaxDecidersPerPath {
+			ps.add(id, "", "path has more than %d AI steps", MaxDecidersPerPath)
+		}
+		if !insideAnd && sumIntegrations > MaxIntegrationsPerPath {
+			ps.add(id, "", "path has more than %d integration steps", MaxIntegrationsPerPath)
+		}
+		return pathStats{
+			deciders:     sumDeciders,
+			integrations: sumIntegrations,
+			hasPlacement: placementLanes > 0,
+		}
+	}
+
+	selfDecider := 0
+	if n.Type == TypeDecider {
+		selfDecider = 1
+		deciders++
+		if !insideAnd && deciders == MaxDecidersPerPath+1 {
+			ps.add(id, "", "path has more than %d AI steps", MaxDecidersPerPath)
+		}
+	}
+	selfIntegration := 0
+	if n.Type == TypeIntegration {
+		selfIntegration = 1
+	}
+	selfPlacement := (n.Type == TypeAction && n.Action != nil && n.Action.Placement != PlacementNone) ||
+		(n.Type == TypeRule && n.Rule != nil && n.Rule.Field == FieldKnownThread && n.Rule.YesNextID == "")
+
+	var maxDeciders, maxIntegrations int
+	anyPlacement := false
+	for _, b := range n.Branches() {
+		if b.Next == "" {
+			continue
+		}
+		st := validatePaths(ps, w, b.Next, depth, deciders, insideAnd)
+		maxDeciders = max(maxDeciders, st.deciders)
+		maxIntegrations = max(maxIntegrations, st.integrations)
+		if st.hasPlacement {
+			anyPlacement = true
+		}
+	}
+	return pathStats{
+		deciders:     selfDecider + maxDeciders,
+		integrations: selfIntegration + maxIntegrations,
+		hasPlacement: selfPlacement || anyPlacement,
 	}
 }
 
@@ -576,8 +722,9 @@ type Warning struct {
 }
 
 // PublishWarnings lists risky-but-valid shapes the publish screen asks the
-// user to confirm: today, any delete action reachable through an AI step.
-// Call it on a workflow that passed Validate.
+// user to confirm: delete actions or integrations reachable through an AI step,
+// and reachable integrations that set include_body. Call it on a workflow that
+// passed Validate.
 func PublishWarnings(w *Workflow) []Warning {
 	var out []Warning
 	if w == nil || w.RootID == "" || w.Nodes[w.RootID] == nil {
@@ -597,6 +744,20 @@ func PublishWarnings(w *Workflow) []Warning {
 				NodeID:  id,
 				Message: fmt.Sprintf("AI step %q can send mail to Deleted Items through %q", viaDecider, id),
 			})
+		}
+		if n.Type == TypeIntegration && n.Integration != nil {
+			if viaDecider != "" {
+				out = append(out, Warning{
+					NodeID:  id,
+					Message: fmt.Sprintf("AI step %q can trigger integration %q", viaDecider, id),
+				})
+			}
+			if n.Integration.IncludeBody {
+				out = append(out, Warning{
+					NodeID:  id,
+					Message: fmt.Sprintf("integration %q sets include_body and sends the email body externally", id),
+				})
+			}
 		}
 		for _, b := range n.Branches() {
 			if b.Next != "" {

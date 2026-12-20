@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jstillwa/mailchute/internal/db"
@@ -166,7 +167,7 @@ func (e *Executor) ProcessMessage(
 	}
 
 	// Move-rate safety circuit breaker before executing live moves.
-	if isMovePlacement(res.Effects.Placement) && e.wouldExceedMoveRate(user.ID) {
+	if isMovePlacement(res.Effects.Placement) && e.moveRates.wouldExceed(user.ID, 1) {
 		if sErr := repo.SetSortingEnabled(ctx, false); sErr != nil {
 			e.logger.Error("mailrun: failed to auto-pause sorting on move-rate breach", "user_id", user.ID, "error", sErr.Error())
 		}
@@ -175,6 +176,27 @@ func (e *Executor) ProcessMessage(
 			"msg_id", msg.ID,
 		)
 		return ErrMoveRateExceeded
+	}
+
+	// Integration-rate circuit breaker and per-user pending-delivery cap.
+	if len(res.Effects.Integrations) > 0 {
+		if e.intRates.wouldExceed(user.ID, len(res.Effects.Integrations)) {
+			if sErr := repo.SetSortingEnabled(ctx, false); sErr != nil {
+				e.logger.Error("mailrun: failed to auto-pause sorting on integration-rate breach", "user_id", user.ID, "error", sErr.Error())
+			}
+			e.logger.Error("mailrun: integration-rate circuit breaker tripped; paused user sorting",
+				"user_id", user.ID,
+				"msg_id", msg.ID,
+			)
+			return ErrIntegrationRateExceeded
+		}
+		pending, pErr := repo.CountPendingDeliveries(ctx)
+		if pErr != nil {
+			return pErr
+		}
+		if pending+int64(len(res.Effects.Integrations)) > int64(e.maxPendingDeliveries) {
+			return db.ErrPendingDeliveriesLimit
+		}
 	}
 
 	planned := PlannedEffects{
@@ -195,6 +217,7 @@ func (e *Executor) ProcessMessage(
 		InputTokens:         int64(res.Usage.InputTokens),
 		OutputTokens:        int64(res.Usage.OutputTokens),
 		Source:              src,
+		Integrations:        res.Effects.Integrations,
 	}
 	plannedJSON, err := encodeJSON(planned)
 	if err != nil {
@@ -227,7 +250,7 @@ func (e *Executor) ProcessMessage(
 		return e.reconcileOneIntent(ctx, user, repo, mailboxID, existing)
 	}
 
-	if err := e.executeLiveIntent(ctx, user, repo, mailboxID, intent, planned, pre, msg.Categories); err != nil {
+	if err := e.executeLiveIntent(ctx, user, repo, mailboxID, intent, planned, pre, msg, bodyFetched, cachedBody); err != nil {
 		return e.handleMessageError(ctx, repo, msg.ID, err)
 	}
 	return nil
@@ -235,17 +258,18 @@ func (e *Executor) ProcessMessage(
 
 func (e *Executor) resolveDestinationFolder(
 	ctx context.Context,
-	_ db.User,
+	user db.User,
 	repo *db.UserRepo,
 	mailboxID string,
 	folderPath string,
 ) (folderID string, safe bool, err error) {
+	allowCreate := !user.DryRunOnly
 	folders, err := repo.FolderCache(ctx)
 	if err != nil {
 		return "", false, err
 	}
 	if folderCacheStale(folders, e.now()) {
-		return e.refreshAndResolveFolder(ctx, repo, mailboxID, folderPath)
+		return e.refreshAndResolveFolder(ctx, repo, mailboxID, folderPath, allowCreate)
 	}
 	if f, ok := findCachedFolder(folders, folderPath); ok {
 		if f.IsUnderDeletedItems {
@@ -253,7 +277,7 @@ func (e *Executor) resolveDestinationFolder(
 		}
 		return f.FolderID, true, nil
 	}
-	return e.refreshAndResolveFolder(ctx, repo, mailboxID, folderPath)
+	return e.refreshAndResolveFolder(ctx, repo, mailboxID, folderPath, allowCreate)
 }
 
 func (e *Executor) refreshAndResolveFolder(
@@ -261,6 +285,7 @@ func (e *Executor) refreshAndResolveFolder(
 	repo *db.UserRepo,
 	mailboxID string,
 	folderPath string,
+	allowCreate bool,
 ) (string, bool, error) {
 	walked, err := e.graph.WalkFolders(ctx, mailboxID)
 	if err != nil {
@@ -279,6 +304,9 @@ func (e *Executor) refreshAndResolveFolder(
 
 	if isDeletedItemsName(folderPath) {
 		return "", false, nil
+	}
+	if !allowCreate {
+		return "", true, nil
 	}
 	created, err := e.graph.CreateFolder(ctx, mailboxID, folderPath)
 	if err != nil {
@@ -369,40 +397,84 @@ func graphMessageToEngineEmail(msg graph.MessageSummary) engine.Email {
 	}
 }
 
-func (e *Executor) wouldExceedMoveRate(userID string) bool {
-	now := e.now()
-	cutoff := now.Add(-MoveRateWindow)
-
-	e.moveMu.Lock()
-	defer e.moveMu.Unlock()
-
-	ts := e.moveTimes[userID]
-	kept := ts[:0]
-	for _, t := range ts {
-		if t.After(cutoff) {
-			kept = append(kept, t)
-		}
-	}
-	e.moveTimes[userID] = kept
-	return len(kept) >= MoveRateLimit
+type rateWindow struct {
+	limit     int
+	window    time.Duration
+	now       func() time.Time
+	mu        sync.Mutex
+	hits      map[string][]time.Time
+	lastSweep time.Time
 }
 
-func (e *Executor) recordMove(userID string) {
-	now := e.now()
-	cutoff := now.Add(-MoveRateWindow)
+func newRateWindow(limit int, window time.Duration, now func() time.Time) *rateWindow {
+	return &rateWindow{
+		limit:  limit,
+		window: window,
+		now:    now,
+		hits:   make(map[string][]time.Time),
+	}
+}
 
-	e.moveMu.Lock()
-	defer e.moveMu.Unlock()
+func (w *rateWindow) pruneLocked(now time.Time) time.Time {
+	cutoff := now.Add(-w.window)
+	if w.lastSweep.IsZero() || now.Sub(w.lastSweep) >= w.window {
+		w.lastSweep = now
+		for uid, ts := range w.hits {
+			kept := ts[:0]
+			for _, t := range ts {
+				if t.After(cutoff) {
+					kept = append(kept, t)
+				}
+			}
+			if len(kept) == 0 {
+				delete(w.hits, uid)
+			} else {
+				w.hits[uid] = kept
+			}
+		}
+	}
+	return cutoff
+}
 
-	ts := e.moveTimes[userID]
+func (w *rateWindow) wouldExceed(userID string, count int) bool {
+	now := w.now()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	cutoff := w.pruneLocked(now)
+	ts := w.hits[userID]
 	kept := ts[:0]
 	for _, t := range ts {
 		if t.After(cutoff) {
 			kept = append(kept, t)
 		}
 	}
-	kept = append(kept, now)
-	e.moveTimes[userID] = kept
+	if len(kept) == 0 {
+		delete(w.hits, userID)
+		return count > w.limit
+	}
+	w.hits[userID] = kept
+	return len(kept)+count > w.limit
+}
+
+func (w *rateWindow) record(userID string, count int) {
+	if count <= 0 {
+		return
+	}
+	now := w.now()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	cutoff := w.pruneLocked(now)
+	ts := w.hits[userID]
+	kept := ts[:0]
+	for _, t := range ts {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	for i := 0; i < count; i++ {
+		kept = append(kept, now)
+	}
+	w.hits[userID] = kept
 }
 
 func isOutageError(err error) bool {

@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -520,4 +522,279 @@ func TestBifrostBuildRuleTurnClarificationReadyAndGALValidation(t *testing.T) {
 			t.Fatalf("expected ErrBadProposal for unknown GAL ref, got %v", err)
 		}
 	})
+}
+
+func TestBifrostScrubsIntegrationTemplatesAndParamsINV1(t *testing.T) {
+	t.Parallel()
+
+	const (
+		canaryTitle    = "CANARY_TITLE_TEMPLATE_8812"
+		canaryMessage  = "CANARY_MESSAGE_TEMPLATE_9934"
+		canaryParamKey = "canary_param_key_4421"
+		canaryParamVal = "CANARY_PARAM_VALUE_7756"
+		canaryChanVal  = "CANARY_CHANNEL_SECRET_6610"
+	)
+	canaries := []string{canaryTitle, canaryMessage, canaryParamKey, canaryParamVal, canaryChanVal}
+
+	newWorkflowWithIntegration := func() *ir.Workflow {
+		wf := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "n_rule",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"n_rule": {
+					ID: "n_rule", Type: ir.TypeRule, Title: "Pager alerts",
+					Rule: &ir.Rule{Field: ir.FieldFrom, Value: "pager@example.com", YesNextID: "n_and", NoNextID: "n_keep"},
+				},
+				"n_and": {
+					ID: "n_and", Type: ir.TypeAnd, Title: "Notify and File",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b_notify", Label: "Notify", NextID: "n_int"},
+						{ID: "b_file", Label: "File", NextID: "n_move"},
+					}},
+				},
+				"n_int": {
+					ID: "n_int", Type: ir.TypeIntegration, Title: "Slack Ops",
+					Integration: &ir.Integration{
+						ConnectionID:    "conn_slack_ops",
+						TitleTemplate:   canaryTitle + " {{subject}}",
+						MessageTemplate: canaryMessage + " escalation details",
+						IncludeBody:     true,
+						Params: map[string]string{
+							"channel_id":   canaryChanVal,
+							canaryParamKey: canaryParamVal,
+						},
+					},
+				},
+				"n_move": {
+					ID: "n_move", Type: ir.TypeAction, Title: "Move to Alerts",
+					Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Alerts"},
+				},
+				"n_keep": {
+					ID: "n_keep", Type: ir.TypeAction, Title: "Keep in Inbox",
+					Action: &ir.Action{Placement: ir.PlacementKeepInbox},
+				},
+			},
+		}
+		if err := ir.Validate(wf); err != nil {
+			t.Fatalf("fixture workflow invalid: %v", err)
+		}
+		return wf
+	}
+
+	assertUnmutated := func(t *testing.T, wf *ir.Workflow) {
+		t.Helper()
+		in := wf.Nodes["n_int"].Integration
+		if in.TitleTemplate != canaryTitle+" {{subject}}" {
+			t.Fatalf("caller workflow TitleTemplate mutated: got %q", in.TitleTemplate)
+		}
+		if in.MessageTemplate != canaryMessage+" escalation details" {
+			t.Fatalf("caller workflow MessageTemplate mutated: got %q", in.MessageTemplate)
+		}
+		wantParams := map[string]string{"channel_id": canaryChanVal, canaryParamKey: canaryParamVal}
+		if !reflect.DeepEqual(in.Params, wantParams) {
+			t.Fatalf("caller workflow Params mutated: got %+v, want %+v", in.Params, wantParams)
+		}
+	}
+
+	t.Run("GenerateSampleDeck scrubs integration templates and params without mutating workflow", func(t *testing.T) {
+		wf := newWorkflowWithIntegration()
+		var capturedBody string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatalf("read request body: %v", err)
+			}
+			capturedBody = string(raw)
+
+			var req chatCompletionRequest
+			if err := json.Unmarshal(raw, &req); err != nil {
+				t.Fatalf("decode chat request: %v", err)
+			}
+			if _, err := ir.Parse([]byte(req.Messages[1].Content)); err != nil {
+				t.Fatalf("scrubbed Draft IR must still parse: %v", err)
+			}
+
+			content, _ := json.Marshal(map[string]any{
+				"emails": []SampleEmail{
+					{ID: "s1", FromName: "Pager", FromEmail: "pager@example.com", Subject: "Alert", Body: "Down", PathLabel: "Pager -> File", ExpectedBin: "Alerts"},
+				},
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": string(content)}}},
+			})
+		}))
+		defer srv.Close()
+
+		b, err := NewBifrost(BifrostConfig{BaseURL: srv.URL, APIKey: "k"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.GenerateSampleDeck(context.Background(), "u1", wf); err != nil {
+			t.Fatalf("GenerateSampleDeck: %v", err)
+		}
+		for _, c := range canaries {
+			if strings.Contains(capturedBody, c) {
+				t.Errorf("INV-1 violation: canary %q leaked into GenerateSampleDeck outbound request body", c)
+			}
+		}
+		assertUnmutated(t, wf)
+	})
+
+	t.Run("BuildRuleTurn scrubs integration templates and params without mutating workflow", func(t *testing.T) {
+		wf := newWorkflowWithIntegration()
+		var capturedBody string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatalf("read request body: %v", err)
+			}
+			capturedBody = string(raw)
+
+			content, _ := json.Marshal(AssistantResponse{
+				Status: AssistantStatusClarification,
+				Reply:  "Where should the new rule go?",
+				Questions: []AssistantQuestion{
+					{ID: "q1", Prompt: "Where?", QuickReplies: []string{"At top of tree"}},
+				},
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": string(content)}}},
+			})
+		}))
+		defer srv.Close()
+
+		b, err := NewBifrost(BifrostConfig{BaseURL: srv.URL, APIKey: "k"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = b.BuildRuleTurn(context.Background(), "u1", AssistantRequest{
+			Workflow:   wf,
+			GALSummary: db.GALSummary{Departments: []db.GALDepartment{{Name: "Finance", MemberCount: 4}}},
+			Message:    "Sort emails from Finance",
+		})
+		if err != nil {
+			t.Fatalf("BuildRuleTurn: %v", err)
+		}
+		for _, c := range canaries {
+			if strings.Contains(capturedBody, c) {
+				t.Errorf("INV-1 violation: canary %q leaked into BuildRuleTurn outbound request body", c)
+			}
+		}
+		assertUnmutated(t, wf)
+	})
+}
+
+func TestBifrostBuildRuleTurnRejectsIntegrationProposalsINV1(t *testing.T) {
+	t.Parallel()
+
+	baseWF, err := ir.Template("boss_jev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gal := db.GALSummary{
+		Departments: []db.GALDepartment{{Name: "Software Engineering", MemberCount: 5}},
+	}
+
+	cases := []struct {
+		name     string
+		proposal *AssistantSubtree
+	}{
+		{
+			name: "direct integration node in top proposal",
+			proposal: &AssistantSubtree{
+				Mode:      "top",
+				SubRootID: "ast_r",
+				Nodes: map[ir.NodeID]*ir.Node{
+					"ast_r": {
+						ID: "ast_r", Type: ir.TypeRule, Title: "Pager",
+						Rule: &ir.Rule{Field: ir.FieldFrom, Value: "pager@example.com", YesNextID: "ast_int"},
+					},
+					"ast_int": {
+						ID: "ast_int", Type: ir.TypeIntegration, Title: "Notify Slack",
+						Integration: &ir.Integration{ConnectionID: "conn_slack"},
+					},
+				},
+				Summary: "Pager -> Slack",
+			},
+		},
+		{
+			name: "integration node inside And subtree proposal",
+			proposal: &AssistantSubtree{
+				Mode:      "top",
+				SubRootID: "ast_r",
+				Nodes: map[ir.NodeID]*ir.Node{
+					"ast_r": {
+						ID: "ast_r", Type: ir.TypeRule, Title: "Pager",
+						Rule: &ir.Rule{Field: ir.FieldFrom, Value: "pager@example.com", YesNextID: "ast_and"},
+					},
+					"ast_and": {
+						ID: "ast_and", Type: ir.TypeAnd, Title: "Notify and Keep",
+						And: &ir.And{Branches: []ir.AndBranch{
+							{ID: "b1", Label: "Notify", NextID: "ast_int"},
+							{ID: "b2", Label: "Keep", NextID: "ast_act"},
+						}},
+					},
+					"ast_int": {
+						ID: "ast_int", Type: ir.TypeIntegration, Title: "Create Jira",
+						Integration: &ir.Integration{ConnectionID: "conn_jira"},
+					},
+					"ast_act": {
+						ID: "ast_act", Type: ir.TypeAction, Title: "Keep",
+						Action: &ir.Action{Placement: ir.PlacementKeepInbox},
+					},
+				},
+				Summary: "Pager -> Jira + Keep",
+			},
+		},
+		{
+			name: "single integration node in replace proposal",
+			proposal: &AssistantSubtree{
+				Mode:      "replace",
+				SubRootID: "ast_int",
+				Nodes: map[ir.NodeID]*ir.Node{
+					"ast_int": {
+						ID: "ast_int", Type: ir.TypeIntegration, Title: "Webhook",
+						Integration: &ir.Integration{ConnectionID: "conn_webhook"},
+					},
+				},
+				Summary: "Webhook",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Sanity-check that the proposal itself would otherwise splice cleanly into baseWF,
+			// ensuring rejection comes specifically from forbidding TypeIntegration in assistant proposals.
+			if _, err := ir.SpliceSubtree(baseWF, tc.proposal.Mode, tc.proposal.TargetNodeID, tc.proposal.TargetBranchID, tc.proposal.SubRootID, tc.proposal.Nodes); err != nil {
+				t.Fatalf("fixture proposal failed SpliceSubtree unexpectedly: %v", err)
+			}
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				content, _ := json.Marshal(AssistantResponse{
+					Status:   AssistantStatusReady,
+					Reply:    "Created integration rule.",
+					Proposal: tc.proposal,
+				})
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{"message": map[string]any{"content": string(content)}}},
+				})
+			}))
+			defer srv.Close()
+
+			b, err := NewBifrost(BifrostConfig{BaseURL: srv.URL, APIKey: "k"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.BuildRuleTurn(context.Background(), "u1", AssistantRequest{
+				Workflow:   baseWF,
+				GALSummary: gal,
+				Message:    "Send pager emails to Slack",
+			}); !errors.Is(err, ErrBadProposal) {
+				t.Fatalf("expected ErrBadProposal when proposal contains TypeIntegration, got %v", err)
+			}
+		})
+	}
 }

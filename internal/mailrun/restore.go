@@ -211,7 +211,7 @@ func (e *Executor) restoreSingleDecision(
 
 	currentID := msg.ID
 	if isMovePlacement(effects.Placement) && pre.ParentFolderID != "" && msg.ParentFolderID != pre.ParentFolderID {
-		movedID, moveErr := e.graph.MoveMessage(ctx, mailboxID, currentID, pre.ParentFolderID)
+		moved, moveErr := e.graph.MoveMessage(ctx, mailboxID, currentID, pre.ParentFolderID)
 		if moveErr != nil {
 			if graph.IsNotFound(moveErr) {
 				return RestoreItemResult{
@@ -226,7 +226,7 @@ func (e *Executor) restoreSingleDecision(
 				Reason:     scrubErrorForDB(moveErr),
 			}
 		}
-		currentID = movedID
+		currentID = moved.ID
 	}
 
 	patch := buildReversePatch(msg.Categories, pre, effects)

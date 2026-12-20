@@ -157,3 +157,135 @@ func TestDevCoachBuildRuleTurnMultiTurn(t *testing.T) {
 		t.Fatal("expected spliced root at top of tree")
 	}
 }
+
+func TestDevCoachGenerateSampleDeckWithAndAndIntegration(t *testing.T) {
+	t.Parallel()
+
+	dc := NewDevCoach()
+	ctx := context.Background()
+
+	t.Run("branching workflow with And and Integration covers branches cleanly", func(t *testing.T) {
+		wf := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "r_pager",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"r_pager": {
+					ID: "r_pager", Type: ir.TypeRule, Title: "Pager alerts",
+					Rule: &ir.Rule{Field: ir.FieldFrom, Value: "alerts@pager.example", YesNextID: "n_and", NoNextID: "n_other"},
+				},
+				"n_and": {
+					ID: "n_and", Type: ir.TypeAnd, Title: "Notify & File",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b_notify", Label: "Notify Slack", NextID: "n_int"},
+						{ID: "b_file", Label: "File in Alerts", NextID: "n_alerts"},
+					}},
+				},
+				"n_int": {
+					ID: "n_int", Type: ir.TypeIntegration, Title: "Post to #ops",
+					Integration: &ir.Integration{
+						ConnectionID:    "conn_slack",
+						TitleTemplate:   "Alert: {{subject}}",
+						MessageTemplate: "Escalated from pager",
+						Params:          map[string]string{"channel": "ops"},
+					},
+				},
+				"n_alerts": {
+					ID: "n_alerts", Type: ir.TypeAction, Title: "Move to Alerts",
+					Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Alerts", Category: "Ops", Flag: true},
+				},
+				"n_other": {
+					ID: "n_other", Type: ir.TypeAction, Title: "Keep in Inbox",
+					Action: &ir.Action{Placement: ir.PlacementKeepInbox},
+				},
+			},
+		}
+		if err := ir.Validate(wf); err != nil {
+			t.Fatalf("fixture workflow invalid: %v", err)
+		}
+
+		deck, err := dc.GenerateSampleDeck(ctx, "dev-user", wf)
+		if err != nil {
+			t.Fatalf("DevCoach.GenerateSampleDeck: %v", err)
+		}
+		if len(deck) < 2 || len(deck) > MaxSampleEmails {
+			t.Fatalf("deck len = %d, want 2..%d", len(deck), MaxSampleEmails)
+		}
+
+		bins := make(map[string]bool)
+		for i, em := range deck {
+			if em.ID == "" || em.FromName == "" || em.FromEmail == "" || em.Subject == "" || em.Body == "" || em.ExpectedBin == "" {
+				t.Fatalf("email %d has empty required fields: %+v", i, em)
+			}
+			bins[em.ExpectedBin] = true
+		}
+		if !bins["Alerts"] || !bins[ir.BinInbox] {
+			t.Fatalf("expected deck to cover Alerts and Inbox bins, got bins=%v deck=%+v", bins, deck)
+		}
+	})
+
+	t.Run("side-effect-only And with Integration produces valid Inbox samples", func(t *testing.T) {
+		wf := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "n_and",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"n_and": {
+					ID: "n_and", Type: ir.TypeAnd, Title: "Notify & Tag",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b1", Label: "Create Ticket", NextID: "n_int"},
+						{ID: "b2", Label: "Tag", NextID: "n_tag"},
+					}},
+				},
+				"n_int": {
+					ID: "n_int", Type: ir.TypeIntegration, Title: "Jira",
+					Integration: &ir.Integration{ConnectionID: "conn_jira"},
+				},
+				"n_tag": {
+					ID: "n_tag", Type: ir.TypeAction, Title: "Tag",
+					Action: &ir.Action{Placement: ir.PlacementNone, Category: "Logged"},
+				},
+			},
+		}
+		if err := ir.Validate(wf); err != nil {
+			t.Fatalf("fixture workflow invalid: %v", err)
+		}
+
+		deck, err := dc.GenerateSampleDeck(ctx, "dev-user", wf)
+		if err != nil {
+			t.Fatalf("DevCoach.GenerateSampleDeck(side-effect-only): %v", err)
+		}
+		if len(deck) == 0 || len(deck) > MaxSampleEmails {
+			t.Fatalf("deck len = %d, want 1..%d", len(deck), MaxSampleEmails)
+		}
+		for i, em := range deck {
+			if em.ExpectedBin != ir.BinInbox {
+				t.Fatalf("email %d ExpectedBin = %q, want %q", i, em.ExpectedBin, ir.BinInbox)
+			}
+		}
+	})
+
+	t.Run("ImproveNode rejects And and Integration with ErrNotDecider", func(t *testing.T) {
+		wf := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "n_and",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"n_and": {
+					ID: "n_and", Type: ir.TypeAnd, Title: "Both",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b1", Label: "L1", NextID: "n_int"},
+						{ID: "b2", Label: "L2"},
+					}},
+				},
+				"n_int": {
+					ID: "n_int", Type: ir.TypeIntegration, Title: "Slack",
+					Integration: &ir.Integration{ConnectionID: "conn_slack"},
+				},
+			},
+		}
+		if _, err := dc.ImproveNode(ctx, "dev-user", wf, "n_and"); !errors.Is(err, ErrNotDecider) {
+			t.Fatalf("ImproveNode(And) err = %v, want ErrNotDecider", err)
+		}
+		if _, err := dc.ImproveNode(ctx, "dev-user", wf, "n_int"); !errors.Is(err, ErrNotDecider) {
+			t.Fatalf("ImproveNode(Integration) err = %v, want ErrNotDecider", err)
+		}
+	})
+}

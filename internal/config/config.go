@@ -3,6 +3,8 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -95,6 +97,11 @@ type Config struct {
 	CoachModel     string
 
 	SlackWebhookURL Secret
+
+	IntegrationEncryptionKey       Secret
+	IntegrationWebhookAllowedHosts []string
+	IntegrationBlockedCIDRs        []netip.Prefix
+	IntegrationAllowBody           bool
 }
 
 // LookupFunc matches os.LookupEnv.
@@ -170,7 +177,7 @@ func Load(lookup LookupFunc) (*Config, error) {
 	c.GraphCertPath = r.required("GRAPH_CERT_PATH", need)
 	c.GraphNextCertPath = r.str("GRAPH_NEXT_CERT_PATH")
 	c.EntraRBACGroupID = r.required("ENTRA_RBAC_GROUP_ID", need)
-	c.RBACCanaryUPNs = r.list("RBAC_CANARY_UPNS")
+	c.RBACCanaryUPNs = r.list("RBAC_CANARY_UPNS", false)
 	if need && len(c.RBACCanaryUPNs) < minRBACCanaryMailboxes {
 		r.fail("RBAC_CANARY_UPNS", fmt.Sprintf("needs at least %d comma-separated out-of-scope mailboxes", minRBACCanaryMailboxes))
 	}
@@ -221,10 +228,72 @@ func Load(lookup LookupFunc) (*Config, error) {
 		}
 	}
 
+	if rawKey := r.str("INTEGRATION_ENCRYPTION_KEY"); rawKey != "" {
+		c.IntegrationEncryptionKey = Secret(rawKey)
+		if _, err := c.IntegrationEncryptionKeyBytes(); err != nil {
+			r.fail("INTEGRATION_ENCRYPTION_KEY", "must be a standard base64-encoded 32-byte key")
+		}
+	} else if c.DevMode {
+		var buf [32]byte
+		if _, err := rand.Read(buf[:]); err != nil {
+			r.fail("INTEGRATION_ENCRYPTION_KEY", "failed to generate ephemeral dev key")
+		} else {
+			c.IntegrationEncryptionKey = Secret(base64.StdEncoding.EncodeToString(buf[:]))
+		}
+	} else {
+		r.fail("INTEGRATION_ENCRYPTION_KEY", "is required")
+	}
+
+	c.IntegrationWebhookAllowedHosts = r.list("INTEGRATION_WEBHOOK_ALLOWED_HOSTS", true)
+	for _, h := range c.IntegrationWebhookAllowedHosts {
+		if strings.HasPrefix(h, "*.") {
+			rest := strings.TrimRight(strings.TrimPrefix(h, "*."), ".")
+			if rest == "" || strings.Contains(rest, "*") || strings.Contains(rest, "..") {
+				r.fail("INTEGRATION_WEBHOOK_ALLOWED_HOSTS", "contains invalid wildcard host")
+				break
+			}
+		} else if h != "*" && strings.Contains(h, "*") {
+			r.fail("INTEGRATION_WEBHOOK_ALLOWED_HOSTS", "contains invalid wildcard host")
+			break
+		}
+	}
+	if len(c.IntegrationWebhookAllowedHosts) == 0 && c.DevMode {
+		c.IntegrationWebhookAllowedHosts = []string{"*"}
+	}
+
+	c.IntegrationBlockedCIDRs = r.cidrs("INTEGRATION_BLOCKED_CIDRS")
+
+	rawAllowBody, allowBodySet := lookup("INTEGRATION_ALLOW_BODY")
+	switch strings.ToLower(strings.TrimSpace(rawAllowBody)) {
+	case "":
+		if c.DevMode && !allowBodySet {
+			c.IntegrationAllowBody = true
+		}
+	case "0", "false":
+		c.IntegrationAllowBody = false
+	case "1", "true":
+		c.IntegrationAllowBody = true
+	default:
+		r.fail("INTEGRATION_ALLOW_BODY", "must be true, false, 1, or 0")
+	}
+
 	if err := r.err(); err != nil {
 		return nil, err
 	}
 	return c, nil
+}
+
+// IntegrationEncryptionKeyBytes decodes the configured standard base64 key into 32 raw bytes.
+func (c *Config) IntegrationEncryptionKeyBytes() ([]byte, error) {
+	raw := c.IntegrationEncryptionKey.Reveal()
+	if raw == "" {
+		return nil, errors.New("config: INTEGRATION_ENCRYPTION_KEY is empty")
+	}
+	decoded, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil || len(decoded) != 32 {
+		return nil, errors.New("config: INTEGRATION_ENCRYPTION_KEY must be a standard base64-encoded 32-byte key")
+	}
+	return decoded, nil
 }
 
 // OktaOrigin is scheme://host[:port] of the Okta issuer, for the CSP
@@ -284,12 +353,37 @@ func (r *reader) urlWithAlias(primary, fallback string, need, httpsOnly bool) *u
 	return nil
 }
 
-func (r *reader) list(key string) []string {
+func (r *reader) list(key string, lower bool) []string {
 	var out []string
 	for _, part := range strings.Split(r.str(key), ",") {
-		if p := strings.TrimSpace(part); p != "" && !slices.Contains(out, p) {
+		p := strings.TrimSpace(part)
+		if lower {
+			p = strings.ToLower(p)
+		}
+		if p != "" && !slices.Contains(out, p) {
 			out = append(out, p)
 		}
+	}
+	return out
+}
+
+func (r *reader) cidrs(key string) []netip.Prefix {
+	raw := r.str(key)
+	if raw == "" {
+		return nil
+	}
+	var out []netip.Prefix
+	for _, part := range strings.Split(raw, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		prefix, err := netip.ParsePrefix(p)
+		if err != nil {
+			r.fail(key, "must contain valid comma-separated CIDR prefixes")
+			return nil
+		}
+		out = append(out, prefix)
 	}
 	return out
 }

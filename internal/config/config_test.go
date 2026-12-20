@@ -2,38 +2,49 @@ package config
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 )
 
-const testSecret = "s3cr3t-session-value-0123456789abcdef"
+const (
+	testSecret = "s3cr3t-session-value-0123456789abcdef"
+)
+
+var (
+	testIntegrationKeyRaw = bytes.Repeat([]byte{0x42}, 32)
+	testIntegrationKey    = base64.StdEncoding.EncodeToString(testIntegrationKeyRaw)
+)
 
 func prodEnv() map[string]string {
 	return map[string]string{
-		"ENV":                      "production",
-		"BASE_URL":                 "https://mailchute.example.com/",
-		"HOOKS_BASE_URL":           "https://mailchute-hooks.example.com",
-		"DB_PATH":                  "/data/mailsorter.db",
-		"SESSION_SECRET":           testSecret,
-		"OKTA_ISSUER":              "https://idp.example.com/oauth2/default",
-		"OKTA_CLIENT_ID":           "client-id",
-		"OKTA_CLIENT_SECRET":       "okta-client-secret-value",
-		"OKTA_ADMIN_GROUP":         "Permission - mailsorter - Admin",
-		"GRAPH_TENANT_ID":          "tenant",
-		"GRAPH_CLIENT_ID":          "graph-client",
-		"GRAPH_CERT_PATH":          "/secrets/graph.pem",
-		"ENTRA_RBAC_GROUP_ID":      "group",
-		"RBAC_CANARY_UPNS":         "mailsorter-canary-1@example.com, mailsorter-canary-2@example.com",
-		"DECIDER_PROVIDER":         "typesafe_jev",
-		"DECIDER_MODEL":            "jev-1.14.0",
-		"TYPESAFE_API_KEY":         "typesafe-api-key-value",
-		"BIFROST_BASE_URL":         "https://llm.example.com",
-		"BIFROST_API_KEY":          "bifrost-api-key-value",
-		"SLACK_WEBHOOK_URL":        "https://hooks.slack.com/services/T/B/slack-token-value",
-		"GOOGLE_DECISIONS_API_KEY": "",
+		"ENV":                        "production",
+		"BASE_URL":                   "https://mailchute.example.com/",
+		"HOOKS_BASE_URL":             "https://mailchute-hooks.example.com",
+		"DB_PATH":                    "/data/mailsorter.db",
+		"SESSION_SECRET":             testSecret,
+		"INTEGRATION_ENCRYPTION_KEY": testIntegrationKey,
+		"OKTA_ISSUER":                "https://idp.example.com/oauth2/default",
+		"OKTA_CLIENT_ID":             "client-id",
+		"OKTA_CLIENT_SECRET":         "okta-client-secret-value",
+		"OKTA_ADMIN_GROUP":           "Permission - mailsorter - Admin",
+		"GRAPH_TENANT_ID":            "tenant",
+		"GRAPH_CLIENT_ID":            "graph-client",
+		"GRAPH_CERT_PATH":            "/secrets/graph.pem",
+		"ENTRA_RBAC_GROUP_ID":        "group",
+		"RBAC_CANARY_UPNS":           "mailsorter-canary-1@example.com, mailsorter-canary-2@example.com",
+		"DECIDER_PROVIDER":           "typesafe_jev",
+		"DECIDER_MODEL":              "jev-1.14.0",
+		"TYPESAFE_API_KEY":           "typesafe-api-key-value",
+		"BIFROST_BASE_URL":           "https://llm.example.com",
+		"BIFROST_API_KEY":            "bifrost-api-key-value",
+		"SLACK_WEBHOOK_URL":          "https://hooks.slack.com/services/T/B/slack-token-value",
+		"GOOGLE_DECISIONS_API_KEY":   "",
 	}
 }
 
@@ -77,6 +88,25 @@ func TestLoadProduction(t *testing.T) {
 	}
 	if c.GraphCertPath != "/secrets/graph.pem" || c.GraphNextCertPath != "" {
 		t.Fatalf("expected startup config valid with only GRAPH_CERT_PATH set, got cur=%q next=%q", c.GraphCertPath, c.GraphNextCertPath)
+	}
+	if c.IntegrationEncryptionKey.Reveal() != testIntegrationKey {
+		t.Fatal("IntegrationEncryptionKey.Reveal must return raw configured key")
+	}
+	keyBytes, err := c.IntegrationEncryptionKeyBytes()
+	if err != nil {
+		t.Fatalf("IntegrationEncryptionKeyBytes: %v", err)
+	}
+	if !bytes.Equal(keyBytes, testIntegrationKeyRaw) {
+		t.Fatalf("IntegrationEncryptionKeyBytes = %x, want %x", keyBytes, testIntegrationKeyRaw)
+	}
+	if len(c.IntegrationWebhookAllowedHosts) != 0 {
+		t.Fatalf("prod IntegrationWebhookAllowedHosts default = %v, want empty", c.IntegrationWebhookAllowedHosts)
+	}
+	if len(c.IntegrationBlockedCIDRs) != 0 {
+		t.Fatalf("prod IntegrationBlockedCIDRs default = %v, want empty", c.IntegrationBlockedCIDRs)
+	}
+	if c.IntegrationAllowBody {
+		t.Fatal("prod IntegrationAllowBody default must be false")
 	}
 }
 
@@ -161,6 +191,23 @@ func TestLoadValidationErrors(t *testing.T) {
 		{"missing model", func(e map[string]string) { delete(e, "DECIDER_MODEL") }, "DECIDER_MODEL is required"},
 		{"http slack", func(e map[string]string) { e["SLACK_WEBHOOK_URL"] = "http://hooks.slack.com/x" }, "SLACK_WEBHOOK_URL must be an https URL"},
 		{"missing bifrost", func(e map[string]string) { delete(e, "BIFROST_API_KEY") }, "LLM_API_KEY (or BIFROST_API_KEY) is required"},
+		{"missing integration key", func(e map[string]string) { delete(e, "INTEGRATION_ENCRYPTION_KEY") }, "INTEGRATION_ENCRYPTION_KEY"},
+		{"invalid base64 integration key", func(e map[string]string) { e["INTEGRATION_ENCRYPTION_KEY"] = "not!valid!base64!!!" }, "INTEGRATION_ENCRYPTION_KEY"},
+		{"16 byte integration key", func(e map[string]string) {
+			e["INTEGRATION_ENCRYPTION_KEY"] = base64.StdEncoding.EncodeToString(make([]byte, 16))
+		}, "INTEGRATION_ENCRYPTION_KEY"},
+		{"31 byte integration key", func(e map[string]string) {
+			e["INTEGRATION_ENCRYPTION_KEY"] = base64.StdEncoding.EncodeToString(make([]byte, 31))
+		}, "INTEGRATION_ENCRYPTION_KEY"},
+		{"33 byte integration key", func(e map[string]string) {
+			e["INTEGRATION_ENCRYPTION_KEY"] = base64.StdEncoding.EncodeToString(make([]byte, 33))
+		}, "INTEGRATION_ENCRYPTION_KEY"},
+		{"unpadded integration key", func(e map[string]string) {
+			e["INTEGRATION_ENCRYPTION_KEY"] = base64.RawStdEncoding.EncodeToString(testIntegrationKeyRaw)
+		}, "INTEGRATION_ENCRYPTION_KEY"},
+		{"invalid blocked cidr", func(e map[string]string) { e["INTEGRATION_BLOCKED_CIDRS"] = "10.0.0.1/33" }, "INTEGRATION_BLOCKED_CIDRS"},
+		{"blocked cidr missing mask", func(e map[string]string) { e["INTEGRATION_BLOCKED_CIDRS"] = "65.21.225.205" }, "INTEGRATION_BLOCKED_CIDRS"},
+		{"invalid allow body", func(e map[string]string) { e["INTEGRATION_ALLOW_BODY"] = "yes" }, "INTEGRATION_ALLOW_BODY"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -175,18 +222,30 @@ func TestLoadValidationErrors(t *testing.T) {
 }
 
 func TestErrorsNeverEchoSecrets(t *testing.T) {
+	badShortKey := base64.StdEncoding.EncodeToString([]byte("leaky-16b-key!!!"))
 	env := prodEnv()
 	env["SESSION_SECRET"] = "tooshort-but-secret"
 	env["SLACK_WEBHOOK_URL"] = "http://hooks.slack.com/services/leaky-token"
 	env["BASE_URL"] = "https://user:leaky-password@x.y"
+	env["INTEGRATION_ENCRYPTION_KEY"] = badShortKey
 	_, err := load(t, env)
 	if err == nil {
 		t.Fatal("want error")
 	}
-	for _, leak := range []string{"tooshort-but-secret", "leaky-token", "leaky-password"} {
+	for _, leak := range []string{"tooshort-but-secret", "leaky-token", "leaky-password", badShortKey, "leaky-16b-key!!!"} {
 		if strings.Contains(err.Error(), leak) {
 			t.Fatalf("error leaks %q: %v", leak, err)
 		}
+	}
+
+	envBadB64 := prodEnv()
+	envBadB64["INTEGRATION_ENCRYPTION_KEY"] = "leaky-invalid-b64-value!!!"
+	_, err2 := load(t, envBadB64)
+	if err2 == nil {
+		t.Fatal("want error for invalid base64 integration key")
+	}
+	if strings.Contains(err2.Error(), "leaky-invalid-b64-value") {
+		t.Fatalf("error leaks invalid base64 key: %v", err2)
 	}
 }
 
@@ -199,20 +258,27 @@ func TestSecretsRedactedEverywhere(t *testing.T) {
 		t.Fatal(err)
 	}
 	var logBuf bytes.Buffer
-	slog.New(slog.NewJSONHandler(&logBuf, nil)).Info("config", "cfg", c, "secret", c.OktaClientSecret)
+	slog.New(slog.NewJSONHandler(&logBuf, nil)).Info("config", "cfg", c, "secret", c.OktaClientSecret, "int_key", c.IntegrationEncryptionKey)
 	js, err := json.Marshal(c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	outputs := map[string]string{
-		"%v":   fmt.Sprintf("%v", c),
-		"%+v":  fmt.Sprintf("%+v", c),
-		"%#v":  fmt.Sprintf("%#v", c.BifrostAPIKey),
-		"%s":   fmt.Sprintf("%s", c.TypeSafeAPIKey),
-		"json": string(js),
-		"slog": logBuf.String(),
+	textKey, err := c.IntegrationEncryptionKey.MarshalText()
+	if err != nil {
+		t.Fatal(err)
 	}
-	secrets := []string{testSecret, "okta-client-secret-value", "typesafe-api-key-value", "bifrost-api-key-value", "slack-token-value"}
+	outputs := map[string]string{
+		"%v":             fmt.Sprintf("%v", c),
+		"%+v":            fmt.Sprintf("%+v", c),
+		"%#v":            fmt.Sprintf("%#v", c.BifrostAPIKey),
+		"%#v_int_key":    fmt.Sprintf("%#v", c.IntegrationEncryptionKey),
+		"%s":             fmt.Sprintf("%s", c.TypeSafeAPIKey),
+		"%s_int_key":     fmt.Sprintf("%s", c.IntegrationEncryptionKey),
+		"marshal_intkey": string(textKey),
+		"json":           string(js),
+		"slog":           logBuf.String(),
+	}
+	secrets := []string{testSecret, testIntegrationKey, "okta-client-secret-value", "typesafe-api-key-value", "bifrost-api-key-value", "slack-token-value"}
 	for name, out := range outputs {
 		for _, s := range secrets {
 			if strings.Contains(out, s) {
@@ -260,5 +326,170 @@ func TestLLMAliasAndOrgName(t *testing.T) {
 	}
 	if c2.BifrostBaseURL.String() != "https://llm.example.com/v1" || c2.BifrostAPIKey.Reveal() != "generic-llm-key" {
 		t.Fatalf("expected LLM_* precedence over BIFROST_*, got %v", c2.BifrostBaseURL)
+	}
+}
+
+func TestIntegrationConfigParsingProduction(t *testing.T) {
+	if IsDevBuild {
+		t.Skip("uses production config")
+	}
+	env := prodEnv()
+	env["INTEGRATION_WEBHOOK_ALLOWED_HOSTS"] = "  Hooks.Example.COM , *.Internal.Example.org, hooks.example.com , ,  API.TEST  "
+	env["INTEGRATION_BLOCKED_CIDRS"] = " 65.21.225.205/32 , 198.51.100.0/24 , 2001:db8:1::/48 "
+	env["INTEGRATION_ALLOW_BODY"] = "true"
+
+	c, err := load(t, env)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	wantHosts := []string{"hooks.example.com", "*.internal.example.org", "api.test"}
+	if !slices.Equal(c.IntegrationWebhookAllowedHosts, wantHosts) {
+		t.Fatalf("IntegrationWebhookAllowedHosts = %v, want %v", c.IntegrationWebhookAllowedHosts, wantHosts)
+	}
+
+	wantCIDRs := []netip.Prefix{
+		netip.MustParsePrefix("65.21.225.205/32"),
+		netip.MustParsePrefix("198.51.100.0/24"),
+		netip.MustParsePrefix("2001:db8:1::/48"),
+	}
+	if !slices.Equal(c.IntegrationBlockedCIDRs, wantCIDRs) {
+		t.Fatalf("IntegrationBlockedCIDRs = %v, want %v", c.IntegrationBlockedCIDRs, wantCIDRs)
+	}
+
+	if !c.IntegrationAllowBody {
+		t.Fatal("IntegrationAllowBody = false, want true")
+	}
+
+	// Verify explicit boolean forms: "1" -> true, "0"/"false"/"" -> false.
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"", false},
+		{"0", false},
+		{"false", false},
+		{"1", true},
+		{"true", true},
+	} {
+		t.Run("allow_body_"+tc.raw, func(t *testing.T) {
+			e := prodEnv()
+			e["INTEGRATION_ALLOW_BODY"] = tc.raw
+			got, err := load(t, e)
+			if err != nil {
+				t.Fatalf("Load(%q): %v", tc.raw, err)
+			}
+			if got.IntegrationAllowBody != tc.want {
+				t.Fatalf("IntegrationAllowBody(%q) = %v, want %v", tc.raw, got.IntegrationAllowBody, tc.want)
+			}
+		})
+	}
+}
+
+func TestIntegrationEncryptionKeyBytesErrors(t *testing.T) {
+	// URL-safe base64 (uses - / _ instead of + / /) must be rejected by StdEncoding.
+	urlSafeBytes := bytes.Repeat([]byte{0xfb, 0xff}, 16)
+	urlSafeOnly := base64.URLEncoding.EncodeToString(urlSafeBytes)
+	if !strings.ContainsAny(urlSafeOnly, "-_") {
+		t.Fatal("test fixture must contain URL-safe base64 characters")
+	}
+
+	cases := []struct {
+		name string
+		key  Secret
+	}{
+		{"empty", Secret("")},
+		{"invalid_base64", Secret("not-valid-base64!!!")},
+		{"url_safe_base64", Secret(urlSafeOnly)},
+		{"too_short_16", Secret(base64.StdEncoding.EncodeToString(make([]byte, 16)))},
+		{"too_long_33", Secret(base64.StdEncoding.EncodeToString(make([]byte, 33)))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{IntegrationEncryptionKey: tc.key}
+			if _, err := cfg.IntegrationEncryptionKeyBytes(); err == nil {
+				t.Fatalf("IntegrationEncryptionKeyBytes(%s) succeeded, want error", tc.name)
+			}
+		})
+	}
+}
+
+func TestIntegrationConfigDevModeDefaultsAndOverrides(t *testing.T) {
+	if !IsDevBuild {
+		t.Skip("devmode-build behavior; run with -tags devmode")
+	}
+	minimal := func() map[string]string {
+		return map[string]string{
+			"ENV":            "development",
+			"DEV_MODE":       "1",
+			"BASE_URL":       "http://localhost:8080",
+			"DB_PATH":        "dev.db",
+			"SESSION_SECRET": testSecret,
+		}
+	}
+
+	// Unset in DevMode: ephemeral random 32-byte key, webhook allowed hosts ["*"], allow body true.
+	c1, err := load(t, minimal())
+	if err != nil {
+		t.Fatalf("minimal DevMode Load: %v", err)
+	}
+	k1, err := c1.IntegrationEncryptionKeyBytes()
+	if err != nil {
+		t.Fatalf("c1.IntegrationEncryptionKeyBytes: %v", err)
+	}
+	if len(k1) != 32 {
+		t.Fatalf("ephemeral key len = %d, want 32", len(k1))
+	}
+	if bytes.Equal(k1, make([]byte, 32)) {
+		t.Fatal("ephemeral key must not be all zeros")
+	}
+	if !slices.Equal(c1.IntegrationWebhookAllowedHosts, []string{"*"}) {
+		t.Fatalf("DevMode IntegrationWebhookAllowedHosts = %v, want [*]", c1.IntegrationWebhookAllowedHosts)
+	}
+	if !c1.IntegrationAllowBody {
+		t.Fatal("DevMode IntegrationAllowBody default must be true")
+	}
+
+	// Two DevMode loads without an explicit key generate distinct ephemeral keys.
+	c2, err := load(t, minimal())
+	if err != nil {
+		t.Fatalf("second DevMode Load: %v", err)
+	}
+	k2, err := c2.IntegrationEncryptionKeyBytes()
+	if err != nil {
+		t.Fatalf("c2.IntegrationEncryptionKeyBytes: %v", err)
+	}
+	if bytes.Equal(k1, k2) {
+		t.Fatal("ephemeral DevMode integration keys must be random per load")
+	}
+
+	// Explicit valid key and overrides in DevMode are respected.
+	envOverride := minimal()
+	envOverride["INTEGRATION_ENCRYPTION_KEY"] = testIntegrationKey
+	envOverride["INTEGRATION_WEBHOOK_ALLOWED_HOSTS"] = "hooks.dev.local"
+	envOverride["INTEGRATION_ALLOW_BODY"] = "0"
+	c3, err := load(t, envOverride)
+	if err != nil {
+		t.Fatalf("DevMode explicit override Load: %v", err)
+	}
+	k3, err := c3.IntegrationEncryptionKeyBytes()
+	if err != nil || !bytes.Equal(k3, testIntegrationKeyRaw) {
+		t.Fatalf("explicit DevMode key = %x err=%v, want %x", k3, err, testIntegrationKeyRaw)
+	}
+	if !slices.Equal(c3.IntegrationWebhookAllowedHosts, []string{"hooks.dev.local"}) {
+		t.Fatalf("explicit DevMode hosts = %v, want [hooks.dev.local]", c3.IntegrationWebhookAllowedHosts)
+	}
+	if c3.IntegrationAllowBody {
+		t.Fatal("explicit INTEGRATION_ALLOW_BODY=0 in DevMode must be false")
+	}
+
+	// Explicit invalid key in DevMode must still fail Load without echoing key.
+	envBad := minimal()
+	badSecret := base64.StdEncoding.EncodeToString([]byte("dev-bad-16-bytes"))
+	envBad["INTEGRATION_ENCRYPTION_KEY"] = badSecret
+	if _, err := load(t, envBad); err == nil {
+		t.Fatal("invalid explicit INTEGRATION_ENCRYPTION_KEY in DevMode must fail")
+	} else if strings.Contains(err.Error(), badSecret) {
+		t.Fatalf("error echoed key: %v", err)
 	}
 }

@@ -42,7 +42,7 @@ func (s *Server) handleAssistantMessage(w http.ResponseWriter, r *http.Request, 
 			s.renderAssistantOnly(w, r, user, sess, "Please describe the rule you want to build.")
 			return
 		}
-		http.Redirect(w, r, "/?assistant=open&err="+url.QueryEscape("Please describe the rule you want to build.")+"#assistant-panel", http.StatusSeeOther)
+		http.Redirect(w, r, s.signedRedirectURL(sess, "/", url.Values{"assistant": {"open"}}, "err", "Please describe the rule you want to build.")+"#assistant-panel", http.StatusSeeOther)
 		return
 	}
 
@@ -69,7 +69,7 @@ func (s *Server) handleAssistantMessage(w http.ResponseWriter, r *http.Request, 
 			s.renderAssistantOnly(w, r, user, sess, "Assistant could not process that request: "+err.Error())
 			return
 		}
-		http.Redirect(w, r, "/?assistant=open&err="+url.QueryEscape("Assistant error: "+err.Error())+"#assistant-panel", http.StatusSeeOther)
+		http.Redirect(w, r, s.signedRedirectURL(sess, "/", url.Values{"assistant": {"open"}}, "err", "Assistant error: "+err.Error())+"#assistant-panel", http.StatusSeeOther)
 		return
 	}
 
@@ -159,7 +159,7 @@ func (s *Server) handleAssistantApply(w http.ResponseWriter, r *http.Request, us
 
 	s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{
 		Toast: "Applied assistant rule to draft",
-	}, "/?toast="+url.QueryEscape("Applied assistant rule to draft"))
+	}, s.signedRedirectURL(sess, "/", nil, "toast", "Applied assistant rule to draft"))
 }
 
 func (s *Server) handleAssistantReset(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {

@@ -9,28 +9,32 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jstillwa/mailchute/internal/db"
 	"github.com/jstillwa/mailchute/internal/decider"
+	"github.com/jstillwa/mailchute/internal/engine"
 	"github.com/jstillwa/mailchute/internal/graph"
+	"github.com/jstillwa/mailchute/internal/integration"
 	"github.com/jstillwa/mailchute/internal/ir"
 )
 
 const (
-	ProcessedCategory   = "Triage:Processed"
-	FailureScopeInbox   = "inbox"
-	MaxPoisonAttempts   = 3
-	MoveRateLimit       = 50
-	MoveRateWindow      = 10 * time.Minute
-	DeferredExpiry      = 24 * time.Hour
-	FolderCacheTTL      = 60 * time.Minute
-	DefaultDeferredWait = 5 * time.Minute
+	ProcessedCategory            = "Triage:Processed"
+	FailureScopeInbox            = "inbox"
+	MaxPoisonAttempts            = 3
+	MoveRateLimit                = 50
+	MoveRateWindow               = 10 * time.Minute
+	DefaultIntegrationRateLimit  = 50
+	DefaultIntegrationRateWindow = 10 * time.Minute
+	DeferredExpiry               = 24 * time.Hour
+	FolderCacheTTL               = 60 * time.Minute
+	DefaultDeferredWait          = 5 * time.Minute
 )
 
 var (
-	ErrMoveRateExceeded = errors.New("mailrun: per-user move-rate safety limit exceeded")
+	ErrMoveRateExceeded        = errors.New("mailrun: per-user move-rate safety limit exceeded")
+	ErrIntegrationRateExceeded = errors.New("mailrun: per-user integration-rate safety limit exceeded")
 )
 
 // PreActionState captures the message properties observed before any app mutation.
@@ -43,23 +47,24 @@ type PreActionState struct {
 
 // PlannedEffects captures the deterministic + AI trace outcome persisted in execution_intents.
 type PlannedEffects struct {
-	Placement           ir.Placement `json:"placement"`
-	Folder              string       `json:"folder"`
-	DestinationFolderID string       `json:"destination_folder_id,omitempty"`
-	Categories          []string     `json:"categories,omitempty"`
-	MarkRead            bool         `json:"mark_read,omitempty"`
-	Flag                bool         `json:"flag,omitempty"`
-	TrackThread         bool         `json:"track_thread,omitempty"`
-	TrackNodeID         ir.NodeID    `json:"track_node_id,omitempty"`
-	Sender              string       `json:"sender"`
-	Subject             string       `json:"subject"`
-	ConversationID      string       `json:"conversation_id,omitempty"`
-	TraceJSON           []byte       `json:"trace_json,omitempty"`
-	DeciderProvider     string       `json:"decider_provider,omitempty"`
-	DeciderModel        string       `json:"decider_model,omitempty"`
-	InputTokens         int64        `json:"input_tokens,omitempty"`
-	OutputTokens        int64        `json:"output_tokens,omitempty"`
-	Source              string       `json:"source,omitempty"`
+	Placement           ir.Placement                `json:"placement"`
+	Folder              string                      `json:"folder"`
+	DestinationFolderID string                      `json:"destination_folder_id,omitempty"`
+	Categories          []string                    `json:"categories,omitempty"`
+	MarkRead            bool                        `json:"mark_read,omitempty"`
+	Flag                bool                        `json:"flag,omitempty"`
+	TrackThread         bool                        `json:"track_thread,omitempty"`
+	TrackNodeID         ir.NodeID                   `json:"track_node_id,omitempty"`
+	Sender              string                      `json:"sender"`
+	Subject             string                      `json:"subject"`
+	ConversationID      string                      `json:"conversation_id,omitempty"`
+	TraceJSON           []byte                      `json:"trace_json,omitempty"`
+	DeciderProvider     string                      `json:"decider_provider,omitempty"`
+	DeciderModel        string                      `json:"decider_model,omitempty"`
+	InputTokens         int64                       `json:"input_tokens,omitempty"`
+	OutputTokens        int64                       `json:"output_tokens,omitempty"`
+	Source              string                      `json:"source,omitempty"`
+	Integrations        []engine.PlannedIntegration `json:"integrations,omitempty"`
 }
 
 // AppliedEffects captures what external Graph mutations actually completed.
@@ -67,6 +72,7 @@ type AppliedEffects struct {
 	Moved            bool   `json:"moved,omitempty"`
 	FinalImmutableID string `json:"final_immutable_msg_id,omitempty"`
 	Patched          bool   `json:"patched,omitempty"`
+	WebLink          string `json:"web_link,omitempty"`
 }
 
 // ProcessOptions controls per-message processing behavior.
@@ -77,27 +83,39 @@ type ProcessOptions struct {
 
 // Executor processes individual messages and reconciles crashed intents.
 type Executor struct {
-	db           *db.DB
-	graph        graph.MailClient
-	decider      decider.Decider
-	stormLimiter *decider.StormLimiter
-	logger       *slog.Logger
-	now          func() time.Time
-	deferredWait time.Duration
+	db                    *db.DB
+	graph                 graph.MailClient
+	decider               decider.Decider
+	stormLimiter          *decider.StormLimiter
+	keystore              *integration.Keystore
+	integrationAllowBody  bool
+	onDeliveriesEnqueued  func()
+	integrationRateLimit  int
+	integrationRateWindow time.Duration
+	maxPendingDeliveries  int
+	logger                *slog.Logger
+	now                   func() time.Time
+	deferredWait          time.Duration
 
-	moveMu    sync.Mutex
-	moveTimes map[string][]time.Time
+	moveRates *rateWindow
+	intRates  *rateWindow
 }
 
 // ExecutorConfig configures an Executor.
 type ExecutorConfig struct {
-	DB           *db.DB
-	Graph        graph.MailClient
-	Decider      decider.Decider
-	StormLimiter *decider.StormLimiter
-	Logger       *slog.Logger
-	Now          func() time.Time
-	DeferredWait time.Duration
+	DB                    *db.DB
+	Graph                 graph.MailClient
+	Decider               decider.Decider
+	StormLimiter          *decider.StormLimiter
+	Keystore              *integration.Keystore
+	IntegrationAllowBody  bool
+	OnDeliveriesEnqueued  func()
+	IntegrationRateLimit  int
+	IntegrationRateWindow time.Duration
+	MaxPendingDeliveries  int
+	Logger                *slog.Logger
+	Now                   func() time.Time
+	DeferredWait          time.Duration
 }
 
 // NewExecutor creates an Executor.
@@ -124,15 +142,34 @@ func NewExecutor(cfg ExecutorConfig) (*Executor, error) {
 	if limiter == nil {
 		limiter = decider.NewStormLimiter(decider.DefaultStormLimitPerHour, nowFn)
 	}
+	intRateLimit := cfg.IntegrationRateLimit
+	if intRateLimit <= 0 {
+		intRateLimit = DefaultIntegrationRateLimit
+	}
+	intRateWindow := cfg.IntegrationRateWindow
+	if intRateWindow <= 0 {
+		intRateWindow = DefaultIntegrationRateWindow
+	}
+	maxPending := cfg.MaxPendingDeliveries
+	if maxPending <= 0 {
+		maxPending = db.MaxPendingDeliveriesPerUser
+	}
 	return &Executor{
-		db:           cfg.DB,
-		graph:        cfg.Graph,
-		decider:      cfg.Decider,
-		stormLimiter: limiter,
-		logger:       logger,
-		now:          nowFn,
-		deferredWait: defWait,
-		moveTimes:    make(map[string][]time.Time),
+		db:                    cfg.DB,
+		graph:                 cfg.Graph,
+		decider:               cfg.Decider,
+		stormLimiter:          limiter,
+		keystore:              cfg.Keystore,
+		integrationAllowBody:  cfg.IntegrationAllowBody,
+		onDeliveriesEnqueued:  cfg.OnDeliveriesEnqueued,
+		integrationRateLimit:  intRateLimit,
+		integrationRateWindow: intRateWindow,
+		maxPendingDeliveries:  maxPending,
+		logger:                logger,
+		now:                   nowFn,
+		deferredWait:          defWait,
+		moveRates:             newRateWindow(MoveRateLimit, MoveRateWindow, nowFn),
+		intRates:              newRateWindow(intRateLimit, intRateWindow, nowFn),
 	}, nil
 }
 
@@ -220,7 +257,7 @@ func (e *Executor) reconcileOneIntent(
 		if hasCategory(msg.Categories, ProcessedCategory) {
 			applied.FinalImmutableID = msg.ID
 			applied.Patched = true
-			return e.finalizeIntentAndDecision(ctx, repo, intent, planned, applied, msg)
+			return e.finalizeIntentAndDecision(ctx, repo, mailboxID, intent, planned, applied, msg, false, "")
 		}
 		if pre.ParentFolderID != "" && msg.ParentFolderID != pre.ParentFolderID {
 			return repo.UpdateIntent(ctx, intent.ImmutableMsgID, intent.WorkflowVersionID, db.IntentOutcomeUnknown, intent.AppliedEffectsJSON)
@@ -228,7 +265,7 @@ func (e *Executor) reconcileOneIntent(
 		if msg.IsRead && !pre.IsRead || msg.IsFlagged() && !strings.EqualFold(pre.FlagStatus, "flagged") {
 			return repo.UpdateIntent(ctx, intent.ImmutableMsgID, intent.WorkflowVersionID, db.IntentOutcomeUnknown, intent.AppliedEffectsJSON)
 		}
-		return e.executeLiveIntent(ctx, user, repo, mailboxID, intent, planned, pre, msg.Categories)
+		return e.executeLiveIntent(ctx, user, repo, mailboxID, intent, planned, pre, msg, false, "")
 
 	case db.IntentMoving:
 		msg, found, err := e.lookupMessageWithFallback(ctx, mailboxID, intent.ImmutableMsgID, intent.InternetMessageID, planned.DestinationFolderID)
@@ -244,12 +281,17 @@ func (e *Executor) reconcileOneIntent(
 		if !movedAlready {
 			// Crash happened after DB commit of IntentMoving and before Graph MoveMessage.
 			// Execute from IntentMoving without re-entering planned -> moving.
-			return e.executeMoveFromMovingState(ctx, user, repo, mailboxID, intent, planned, msg.Categories)
+			return e.executeMoveFromMovingState(ctx, user, repo, mailboxID, intent, planned, msg, false, "")
+		}
+		if needsMove && pre.ParentFolderID != "" && msg.ParentFolderID != pre.ParentFolderID && msg.ID == intent.ImmutableMsgID {
+			if destID := e.resolveKnownDestinationID(ctx, repo, planned); destID != "" && msg.ParentFolderID != destID {
+				return repo.UpdateIntent(ctx, intent.ImmutableMsgID, intent.WorkflowVersionID, db.IntentOutcomeUnknown, intent.AppliedEffectsJSON)
+			}
 		}
 
 		applied.Moved = needsMove
 		applied.FinalImmutableID = msg.ID
-		return e.patchAndCompleteIntent(ctx, repo, mailboxID, intent, planned, applied, msg.Categories)
+		return e.patchAndCompleteIntent(ctx, repo, mailboxID, intent, planned, applied, msg, false, "")
 
 	case db.IntentPatching:
 		targetID := applied.FinalImmutableID
@@ -268,7 +310,7 @@ func (e *Executor) reconcileOneIntent(
 			return err
 		}
 		applied.Patched = true
-		return e.finalizeIntentAndDecision(ctx, repo, intent, planned, applied, msg)
+		return e.finalizeIntentAndDecision(ctx, repo, mailboxID, intent, planned, applied, msg, false, "")
 	}
 	return nil
 }
@@ -341,16 +383,123 @@ func buildGraphPatch(existingCategories []string, planned PlannedEffects) graph.
 func (e *Executor) finalizeIntentAndDecision(
 	ctx context.Context,
 	repo *db.UserRepo,
+	mailboxID string,
 	intent db.Intent,
 	planned PlannedEffects,
 	applied AppliedEffects,
 	msg graph.MessageSummary,
+	hasCachedBody bool,
+	cachedBody string,
 ) error {
-	appliedBytes, _ := json.Marshal(applied)
 	finalID := applied.FinalImmutableID
 	if finalID == "" {
 		finalID = msg.ID
 	}
+
+	var deliveries []db.NewIntegrationDelivery
+	if len(planned.Integrations) > 0 && e.keystore != nil {
+		webLink := strings.TrimSpace(applied.WebLink)
+		if webLink == "" {
+			wl, wlErr := e.graph.GetWebLink(ctx, mailboxID, finalID)
+			if wlErr != nil {
+				e.logger.Warn("mailrun: lazy GetWebLink failed",
+					"user_id", repo.UserID(),
+					"msg_id", finalID,
+					"error", scrubErrorForDB(wlErr),
+				)
+				if isOutageError(wlErr) {
+					return wlErr
+				}
+			} else {
+				webLink = strings.TrimSpace(wl)
+				applied.WebLink = webLink
+			}
+		}
+
+		needsBody := false
+		for _, pi := range planned.Integrations {
+			if pi.IncludeBody {
+				needsBody = true
+				break
+			}
+		}
+		body := ""
+		if needsBody && e.integrationAllowBody {
+			if hasCachedBody {
+				body = cachedBody
+			} else {
+				fetched, bErr := e.graph.GetBodyPlainText(ctx, mailboxID, finalID)
+				if bErr != nil {
+					e.logger.Warn("mailrun: lazy GetBodyPlainText failed",
+						"user_id", repo.UserID(),
+						"msg_id", finalID,
+						"error", scrubErrorForDB(bErr),
+					)
+					if isOutageError(bErr) {
+						return bErr
+					}
+				} else {
+					body = fetched
+				}
+			}
+		}
+
+		userID := repo.UserID()
+		deliveries = make([]db.NewIntegrationDelivery, 0, len(planned.Integrations))
+		for _, pi := range planned.Integrations {
+			delID, err := db.NewPrefixedID("del")
+			if err != nil {
+				return err
+			}
+			incBody := pi.IncludeBody && e.integrationAllowBody
+			emBody := ""
+			if incBody {
+				emBody = body
+			}
+			payload := integration.DeliveryPayload{
+				Email: integration.EmailContext{
+					From:           planned.Sender,
+					FromName:       msg.FromName(),
+					Subject:        planned.Subject,
+					BodyPreview:    msg.BodyPreview,
+					Body:           emBody,
+					Folder:         planned.Folder,
+					MatchedPath:    pi.MatchedPath,
+					WebLink:        webLink,
+					ReceivedAt:     intent.ReceivedAt,
+					WorkflowName:   fmt.Sprintf("v%d", intent.WorkflowVersionID),
+					NodeTitle:      pi.Title,
+					DeliveryID:     delID,
+					ImmutableMsgID: intent.ImmutableMsgID,
+				},
+				Node: integration.NodeConfig{
+					NodeID:          string(pi.NodeID),
+					Title:           pi.Title,
+					TitleTemplate:   pi.TitleTemplate,
+					MessageTemplate: pi.MessageTemplate,
+					IncludeBody:     pi.IncludeBody,
+					Params:          pi.Params,
+				},
+				AllowBody: e.integrationAllowBody,
+			}
+			payloadJSON, err := json.Marshal(payload)
+			if err != nil {
+				return err
+			}
+			ct, err := e.keystore.Encrypt(payloadJSON, integration.DeliveryAAD(userID, delID))
+			if err != nil {
+				return err
+			}
+			deliveries = append(deliveries, db.NewIntegrationDelivery{
+				ID:                delID,
+				NodeID:            string(pi.NodeID),
+				ConnectionID:      pi.ConnectionID,
+				PayloadCiphertext: ct,
+			})
+		}
+	}
+
+	appliedBytes, _ := json.Marshal(applied)
 
 	var route *db.ConversationRoute
 	if planned.TrackThread && planned.TrackNodeID != "" && planned.ConversationID != "" {
@@ -362,7 +511,7 @@ func (e *Executor) finalizeIntentAndDecision(
 		}
 	}
 
-	return repo.CompleteIntentWithDecision(ctx, db.CompleteIntentInput{
+	err := repo.CompleteIntentWithDecision(ctx, db.CompleteIntentInput{
 		ImmutableMsgID:     intent.ImmutableMsgID,
 		WorkflowVersionID:  intent.WorkflowVersionID,
 		AppliedEffectsJSON: appliedBytes,
@@ -388,7 +537,18 @@ func (e *Executor) finalizeIntentAndDecision(
 		},
 		Route:             route,
 		ClearFailureScope: FailureScopeInbox,
+		Deliveries:        deliveries,
 	})
+	if err != nil {
+		return err
+	}
+	if len(deliveries) > 0 {
+		e.intRates.record(repo.UserID(), len(deliveries))
+		if e.onDeliveriesEnqueued != nil {
+			e.onDeliveriesEnqueued()
+		}
+	}
+	return nil
 }
 
 func (e *Executor) executeLiveIntent(
@@ -399,16 +559,18 @@ func (e *Executor) executeLiveIntent(
 	intent db.Intent,
 	planned PlannedEffects,
 	_ PreActionState,
-	existingCategories []string,
+	msg graph.MessageSummary,
+	hasCachedBody bool,
+	cachedBody string,
 ) error {
 	if isMovePlacement(planned.Placement) {
 		if err := repo.UpdateIntent(ctx, intent.ImmutableMsgID, intent.WorkflowVersionID, db.IntentMoving, intent.AppliedEffectsJSON); err != nil {
 			return err
 		}
-		return e.executeMoveFromMovingState(ctx, user, repo, mailboxID, intent, planned, existingCategories)
+		return e.executeMoveFromMovingState(ctx, user, repo, mailboxID, intent, planned, msg, hasCachedBody, cachedBody)
 	}
 	applied := AppliedEffects{Moved: false, FinalImmutableID: intent.ImmutableMsgID}
-	return e.patchAndCompleteIntent(ctx, repo, mailboxID, intent, planned, applied, existingCategories)
+	return e.patchAndCompleteIntent(ctx, repo, mailboxID, intent, planned, applied, msg, hasCachedBody, cachedBody)
 }
 
 // executeMoveFromMovingState executes the Graph move when the intent is already
@@ -420,7 +582,9 @@ func (e *Executor) executeMoveFromMovingState(
 	mailboxID string,
 	intent db.Intent,
 	planned PlannedEffects,
-	existingCategories []string,
+	msg graph.MessageSummary,
+	hasCachedBody bool,
+	cachedBody string,
 ) error {
 	destID := planned.DestinationFolderID
 	if planned.Placement == ir.PlacementArchive {
@@ -428,11 +592,11 @@ func (e *Executor) executeMoveFromMovingState(
 	} else if planned.Placement == ir.PlacementDelete {
 		destID = "deleteditems"
 	}
-	newID, err := e.graph.MoveMessage(ctx, mailboxID, intent.ImmutableMsgID, destID)
+	moved, err := e.graph.MoveMessage(ctx, mailboxID, intent.ImmutableMsgID, destID)
 	if err != nil {
 		if graph.IsStaleDestination(err) && planned.Placement == ir.PlacementMoveFolder {
 			// Refresh folder cache once on stale destination and retry move.
-			refreshedID, safeOK, rErr := e.refreshAndResolveFolder(ctx, repo, mailboxID, planned.Folder)
+			refreshedID, safeOK, rErr := e.refreshAndResolveFolder(ctx, repo, mailboxID, planned.Folder, true)
 			if rErr != nil {
 				return rErr
 			}
@@ -441,15 +605,15 @@ func (e *Executor) executeMoveFromMovingState(
 				return fmt.Errorf("destination folder moved under Deleted Items")
 			}
 			planned.DestinationFolderID = refreshedID
-			newID, err = e.graph.MoveMessage(ctx, mailboxID, intent.ImmutableMsgID, refreshedID)
+			moved, err = e.graph.MoveMessage(ctx, mailboxID, intent.ImmutableMsgID, refreshedID)
 		}
 		if err != nil {
 			return err
 		}
 	}
-	e.recordMove(user.ID)
-	applied := AppliedEffects{Moved: true, FinalImmutableID: newID}
-	return e.patchAndCompleteIntent(ctx, repo, mailboxID, intent, planned, applied, existingCategories)
+	e.moveRates.record(user.ID, 1)
+	applied := AppliedEffects{Moved: true, FinalImmutableID: moved.ID, WebLink: moved.WebLink}
+	return e.patchAndCompleteIntent(ctx, repo, mailboxID, intent, planned, applied, msg, hasCachedBody, cachedBody)
 }
 
 func (e *Executor) patchAndCompleteIntent(
@@ -459,7 +623,9 @@ func (e *Executor) patchAndCompleteIntent(
 	intent db.Intent,
 	planned PlannedEffects,
 	applied AppliedEffects,
-	existingCategories []string,
+	msg graph.MessageSummary,
+	hasCachedBody bool,
+	cachedBody string,
 ) error {
 	finalID := applied.FinalImmutableID
 	if finalID == "" {
@@ -476,14 +642,47 @@ func (e *Executor) patchAndCompleteIntent(
 		InternetMessageID: intent.InternetMessageID,
 		ConversationID:    planned.ConversationID,
 		Subject:           planned.Subject,
+		From:              msg.From,
+		Sender:            msg.Sender,
+		BodyPreview:       msg.BodyPreview,
 		ReceivedDateTime:  intent.ReceivedAt,
-		Categories:        existingCategories,
+		Categories:        msg.Categories,
 	}
 	if err := e.applyPatchIfNeeded(ctx, mailboxID, msgSummary, planned); err != nil {
 		return err
 	}
 	applied.Patched = true
-	return e.finalizeIntentAndDecision(ctx, repo, intent, planned, applied, msgSummary)
+	return e.finalizeIntentAndDecision(ctx, repo, mailboxID, intent, planned, applied, msgSummary, hasCachedBody, cachedBody)
+}
+
+func (e *Executor) resolveKnownDestinationID(ctx context.Context, repo *db.UserRepo, planned PlannedEffects) string {
+	if planned.Placement == ir.PlacementMoveFolder {
+		if id := strings.TrimSpace(planned.DestinationFolderID); id != "" {
+			return id
+		}
+		folders, err := repo.FolderCache(ctx)
+		if err == nil {
+			if f, ok := findCachedFolder(folders, planned.Folder); ok {
+				return f.FolderID
+			}
+		}
+		return ""
+	}
+	folders, err := repo.FolderCache(ctx)
+	if err != nil {
+		return ""
+	}
+	switch planned.Placement {
+	case ir.PlacementArchive:
+		if f, ok := findCachedFolder(folders, ir.BinArchive); ok {
+			return f.FolderID
+		}
+	case ir.PlacementDelete:
+		if f, ok := findCachedFolder(folders, ir.BinDeletedItems); ok {
+			return f.FolderID
+		}
+	}
+	return ""
 }
 
 func isMovePlacement(p ir.Placement) bool {

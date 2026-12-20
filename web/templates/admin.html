@@ -29,6 +29,7 @@
           <th scope="col">Sorting</th>
           <th scope="col">Mode</th>
           <th scope="col">Decisions</th>
+          <th scope="col">Deliveries (Sent / Failed)</th>
           <th scope="col">AI Calls</th>
           <th scope="col">Tokens (In / Out)</th>
           <th scope="col">Deferred / Poison</th>
@@ -44,20 +45,17 @@
           <td>{{if .SortingEnabled}}<span class="badge badge--live">Active</span>{{else}}<span class="badge">Paused</span>{{end}}</td>
           <td>{{if .DryRunOnly}}Practice{{else}}Live{{end}}</td>
           <td class="mono">{{.Decisions}}</td>
+          <td class="mono">{{.DeliveriesSent}} / {{.DeliveriesFailed}}</td>
           <td class="mono">{{.DeciderDecisions}}</td>
           <td class="mono">{{.InputTokens}} / {{.OutputTokens}}</td>
           <td class="mono">{{.DeferredFailures}} / {{.PoisonFailures}}</td>
           <td class="mono">{{.OpenIntents}}</td>
           <td>
-            {{if .SortingEnabled}}
             <form method="post" action="/admin/kill-switch" class="inline-form">
               <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
               <input type="hidden" name="user_id" value="{{.UserID}}">
-              <button class="button-quiet button-sm" type="submit" title="Pause background sorting for this user only.">Pause user</button>
+              <button class="button-quiet button-sm" type="submit" title="Pause background sorting and active integrations for this user only.">Pause user</button>
             </form>
-            {{else}}
-            —
-            {{end}}
           </td>
         </tr>
         {{end}}

@@ -34,7 +34,7 @@ type AssistantQuestion struct {
 
 // AssistantSubtree is a validated workflow subtree proposal ready to splice into Draft IR.
 type AssistantSubtree struct {
-	Mode           string                 `json:"mode"` // "top", "open_lane", "replace"
+	Mode           string                 `json:"mode"` // "top", "insert_before", "open_lane", "replace"
 	TargetNodeID   ir.NodeID              `json:"target_node_id,omitempty"`
 	TargetBranchID string                 `json:"target_branch_id,omitempty"`
 	SubRootID      ir.NodeID              `json:"sub_root_id"`
@@ -145,7 +145,7 @@ func buildAssistantUserPrompt(req AssistantRequest) (string, error) {
 	var openLanes []openLaneInfo
 	var wfJSON string
 	if req.Workflow != nil {
-		if raw, err := ir.Marshal(req.Workflow); err == nil {
+		if raw, err := ir.Marshal(scrubWorkflowForCoach(req.Workflow)); err == nil {
 			wfJSON = string(raw)
 		}
 		for _, n := range req.Workflow.Nodes {
@@ -259,7 +259,13 @@ func validateAssistantResponse(req AssistantRequest, resp *AssistantResponse) er
 			knownGroups[strings.ToLower(strings.TrimSpace(g.EntraID))] = true
 		}
 		for _, n := range p.Nodes {
-			if n == nil || n.Type != ir.TypeRule || n.Rule == nil || n.Rule.Field != ir.FieldFromGroup {
+			if n == nil {
+				continue
+			}
+			if n.Type == ir.TypeIntegration {
+				return fmt.Errorf("%w: integration nodes are not allowed in assistant proposals", ErrBadProposal)
+			}
+			if n.Type != ir.TypeRule || n.Rule == nil || n.Rule.Field != ir.FieldFromGroup {
 				continue
 			}
 			val := strings.TrimSpace(n.Rule.Value)

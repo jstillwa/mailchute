@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"time"
 
 	"github.com/jstillwa/mailchute/internal/auth"
@@ -14,9 +15,12 @@ import (
 	"github.com/jstillwa/mailchute/internal/db"
 	"github.com/jstillwa/mailchute/internal/decider"
 	"github.com/jstillwa/mailchute/internal/graph"
+	"github.com/jstillwa/mailchute/internal/integration"
 	"github.com/jstillwa/mailchute/internal/mailrun"
 	"github.com/jstillwa/mailchute/internal/web"
 )
+
+type devWiring struct{}
 
 func wireApp(ctx context.Context, cfg *config.Config, database *db.DB, logger *slog.Logger) (*appWiring, error) {
 	sessions, err := auth.NewSessionManager(auth.SessionConfig{
@@ -70,25 +74,63 @@ func wireApp(ctx context.Context, cfg *config.Config, database *db.DB, logger *s
 		return nil, fmt.Errorf("init bifrost coach: %w", err)
 	}
 
+	keyBytes, err := cfg.IntegrationEncryptionKeyBytes()
+	if err != nil {
+		return nil, fmt.Errorf("init integration key: %w", err)
+	}
+	keystore, err := integration.NewKeystore(keyBytes)
+	if err != nil {
+		return nil, fmt.Errorf("init integration keystore: %w", err)
+	}
+
+	var blockedHosts []string
+	for _, u := range []*url.URL{cfg.BaseURL, cfg.HooksBaseURL, cfg.BifrostBaseURL, cfg.TypeSafeBaseURL, cfg.OktaIssuer} {
+		if u != nil && u.Hostname() != "" {
+			blockedHosts = append(blockedHosts, u.Hostname())
+		}
+	}
+	intClient := integration.NewSafeHTTPClient(integration.SafeClientConfig{
+		BlockedHosts: blockedHosts,
+		BlockedCIDRs: cfg.IntegrationBlockedCIDRs,
+	})
+	intRegistry := integration.NewDefaultRegistry(integration.DefaultRegistryConfig{
+		WebhookAllowedHosts: cfg.IntegrationWebhookAllowedHosts,
+	})
+	dispatcher, err := integration.NewDispatcher(integration.DispatcherConfig{
+		DB:           database,
+		Keystore:     keystore,
+		Client:       intClient,
+		Registry:     intRegistry,
+		DisallowBody: !cfg.IntegrationAllowBody,
+		Logger:       logger,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init integration dispatcher: %w", err)
+	}
+
 	stormLimiter := decider.NewStormLimiter(decider.DefaultStormLimitPerHour, nil)
 	executor, err := mailrun.NewExecutor(mailrun.ExecutorConfig{
-		DB:           database,
-		Graph:        graphClient,
-		Decider:      dec,
-		StormLimiter: stormLimiter,
-		Logger:       logger,
+		DB:                   database,
+		Graph:                graphClient,
+		Decider:              dec,
+		StormLimiter:         stormLimiter,
+		Keystore:             keystore,
+		IntegrationAllowBody: cfg.IntegrationAllowBody,
+		OnDeliveriesEnqueued: dispatcher.Notify,
+		Logger:               logger,
 	})
 	if err != nil {
 		return nil, err
 	}
 
 	runner, err := mailrun.NewRunner(mailrun.RunnerConfig{
-		DB:            database,
-		Graph:         graphClient,
-		Executor:      executor,
-		CanaryUPNs:    cfg.RBACCanaryUPNs,
-		SweepInterval: 2 * time.Minute,
-		Logger:        logger,
+		DB:                    database,
+		Graph:                 graphClient,
+		Executor:              executor,
+		IntegrationDispatcher: dispatcher,
+		CanaryUPNs:            cfg.RBACCanaryUPNs,
+		SweepInterval:         2 * time.Minute,
+		Logger:                logger,
 	})
 	if err != nil {
 		return nil, err
@@ -128,14 +170,18 @@ func wireApp(ctx context.Context, cfg *config.Config, database *db.DB, logger *s
 	}
 
 	srv, err := web.NewServer(web.Config{
-		DB:             database,
-		Sessions:       sessions,
-		OIDC:           oidcHandler,
-		Coach:          bifrostCoach,
-		Decider:        dec,
-		StormLimiter:   stormLimiter,
-		Executor:       executor,
-		WebhookHandler: webhookHandler,
+		DB:                   database,
+		Sessions:             sessions,
+		OIDC:                 oidcHandler,
+		Coach:                bifrostCoach,
+		Decider:              dec,
+		StormLimiter:         stormLimiter,
+		Executor:             executor,
+		WebhookHandler:       webhookHandler,
+		Keystore:             keystore,
+		IntegrationClient:    intClient,
+		IntegrationRegistry:  intRegistry,
+		IntegrationAllowBody: cfg.IntegrationAllowBody,
 		OnSortingChanged: func(userID string, enabled bool) {
 			if !enabled {
 				return

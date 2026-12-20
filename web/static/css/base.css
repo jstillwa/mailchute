@@ -15,6 +15,10 @@
   --ai-tint: #eef0fb;
   --act: #166534;
   --act-tint: #ecf6ef;
+  --and: #0f766e;
+  --and-tint: #edf7f6;
+  --int: #7e22ce;
+  --int-tint: #f5effb;
   --amber: #b45309;
   --amber-tint: #fdf3e4;
   --danger: #9f1239;
@@ -416,6 +420,7 @@ button:disabled {
 
 .field input[type="text"],
 .field input[type="email"],
+.field input[type="password"],
 .field input[type="search"],
 .field input[type="number"],
 .field select,
@@ -571,6 +576,14 @@ button:disabled {
   background: var(--danger-tint);
   border-color: #e3c3cc;
   color: var(--danger);
+}
+
+.delivery-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  margin-top: 0.3rem;
 }
 
 .login-wrap {

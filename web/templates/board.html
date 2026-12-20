@@ -78,6 +78,33 @@
     <a class="button-quiet button-sm js-hide" href="{{if .Assistant.Open}}/#board-heading{{else}}/?assistant=open#assistant-drawer{{end}}" title="Show or hide the plain-English Rule Assistant side panel.">{{if .Assistant.Open}}Hide Assistant{{else}}Ask Assistant{{end}}</a>
   </section>
 
+  {{if .ConnectionWarnings}}
+  <section class="banner banner--warn" role="alert" aria-label="Integration connection warnings">
+    <div>
+      <strong>Integration connection issue on your active workflow:</strong>
+      <ul>
+        {{range .ConnectionWarnings}}
+        <li><strong>{{.Name}}</strong> is {{.Status}}{{if .LastError}} — {{.LastError}}{{end}}</li>
+        {{end}}
+      </ul>
+      <a href="/integrations">Manage integrations</a>
+    </div>
+  </section>
+  {{end}}
+
+  {{if .DraftIssues}}
+  <section class="banner banner--warn" role="status" aria-label="Draft checklist before publishing">
+    <div>
+      <strong>Resolve before publishing:</strong>
+      <ul>
+        {{range .DraftIssues}}
+        <li>{{.}}</li>
+        {{end}}
+      </ul>
+    </div>
+  </section>
+  {{end}}
+
   {{if .PublishWarnings}}
   <section class="banner banner--warn" aria-label="Publish safety notices">
     <div>

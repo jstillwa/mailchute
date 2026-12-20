@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jstillwa/mailchute/internal/auth"
@@ -14,48 +15,61 @@ import (
 	"github.com/jstillwa/mailchute/internal/config"
 	"github.com/jstillwa/mailchute/internal/db"
 	"github.com/jstillwa/mailchute/internal/decider"
+	"github.com/jstillwa/mailchute/internal/integration"
 	"github.com/jstillwa/mailchute/internal/mailrun"
 	webassets "github.com/jstillwa/mailchute/web"
 )
 
 // Config configures the host-split web server.
 type Config struct {
-	DB               *db.DB
-	Sessions         *auth.SessionManager
-	OIDC             *auth.OIDCHandler
-	Coach            coach.Coach
-	Decider          decider.Decider
-	StormLimiter     *decider.StormLimiter
-	Executor         *mailrun.Executor
-	WebhookHandler   *mailrun.WebhookHandler
-	OnSortingChanged func(userID string, enabled bool)
-	OktaOrigin       string
-	HooksHost        string
-	OrgName          string
-	DevMode          bool
-	Logger           *slog.Logger
-	Now              func() time.Time
+	DB                   *db.DB
+	Sessions             *auth.SessionManager
+	OIDC                 *auth.OIDCHandler
+	Coach                coach.Coach
+	Decider              decider.Decider
+	StormLimiter         *decider.StormLimiter
+	Executor             *mailrun.Executor
+	WebhookHandler       *mailrun.WebhookHandler
+	Keystore             *integration.Keystore
+	IntegrationClient    *integration.SafeHTTPClient
+	IntegrationRegistry  *integration.Registry
+	IntegrationAllowBody bool
+	OnSortingChanged     func(userID string, enabled bool)
+	OktaOrigin           string
+	HooksHost            string
+	OrgName              string
+	DevMode              bool
+	Logger               *slog.Logger
+	Now                  func() time.Time
 }
 
 // Server serves the HTML-first UI host and (when configured) the isolated
 // Graph webhook host.
 type Server struct {
-	db               *db.DB
-	sessions         *auth.SessionManager
-	oidc             *auth.OIDCHandler
-	coach            coach.Coach
-	decider          decider.Decider
-	stormLimiter     *decider.StormLimiter
-	executor         *mailrun.Executor
-	webhooks         *mailrun.WebhookHandler
-	onSortingChanged func(userID string, enabled bool)
-	templates        *templateSet
-	cspHeader        string
-	hooksHost        string
-	orgName          string
-	devMode          bool
-	logger           *slog.Logger
-	now              func() time.Time
+	db                   *db.DB
+	sessions             *auth.SessionManager
+	oidc                 *auth.OIDCHandler
+	coach                coach.Coach
+	decider              decider.Decider
+	stormLimiter         *decider.StormLimiter
+	executor             *mailrun.Executor
+	webhooks             *mailrun.WebhookHandler
+	keystore             *integration.Keystore
+	integrationClient    *integration.SafeHTTPClient
+	integrationRegistry  *integration.Registry
+	integrationAllowBody bool
+	onSortingChanged     func(userID string, enabled bool)
+	templates            *templateSet
+	cspHeader            string
+	hooksHost            string
+	orgName              string
+	devMode              bool
+	logger               *slog.Logger
+	now                  func() time.Time
+
+	intGuardMu  sync.Mutex
+	intRateHits map[string][]time.Time
+	intInFlight map[string]bool
 
 	uiHandler    http.Handler
 	hooksHandler http.Handler
@@ -83,22 +97,28 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	s := &Server{
-		db:               cfg.DB,
-		sessions:         cfg.Sessions,
-		oidc:             cfg.OIDC,
-		coach:            cfg.Coach,
-		decider:          cfg.Decider,
-		stormLimiter:     cfg.StormLimiter,
-		executor:         cfg.Executor,
-		webhooks:         cfg.WebhookHandler,
-		onSortingChanged: cfg.OnSortingChanged,
-		templates:        ts,
-		cspHeader:        buildCSPHeader(cfg.OktaOrigin),
-		hooksHost:        normalizedHostOnly(cfg.HooksHost),
-		orgName:          strings.TrimSpace(cfg.OrgName),
-		devMode:          cfg.DevMode,
-		logger:           logger,
-		now:              nowFn,
+		db:                   cfg.DB,
+		sessions:             cfg.Sessions,
+		oidc:                 cfg.OIDC,
+		coach:                cfg.Coach,
+		decider:              cfg.Decider,
+		stormLimiter:         cfg.StormLimiter,
+		executor:             cfg.Executor,
+		webhooks:             cfg.WebhookHandler,
+		keystore:             cfg.Keystore,
+		integrationClient:    cfg.IntegrationClient,
+		integrationRegistry:  cfg.IntegrationRegistry,
+		integrationAllowBody: cfg.IntegrationAllowBody,
+		onSortingChanged:     cfg.OnSortingChanged,
+		templates:            ts,
+		cspHeader:            buildCSPHeader(cfg.OktaOrigin),
+		hooksHost:            normalizedHostOnly(cfg.HooksHost),
+		orgName:              strings.TrimSpace(cfg.OrgName),
+		devMode:              cfg.DevMode,
+		logger:               logger,
+		now:                  nowFn,
+		intRateHits:          make(map[string][]time.Time),
+		intInFlight:          make(map[string]bool),
 	}
 
 	s.uiHandler = s.withSecurityAndRecovery(s.buildUIMux())
@@ -212,6 +232,7 @@ func (s *Server) buildUIMux() *http.ServeMux {
 	mux.HandleFunc("POST /draft/nodes/{id}/insert-before", s.requireSession(s.handleNodeInsertBefore))
 	mux.HandleFunc("POST /draft/nodes/{id}", s.requireSession(s.handleNodeUpdate))
 	mux.HandleFunc("POST /draft/nodes/{id}/buckets", s.requireSession(s.handleNodeBuckets))
+	mux.HandleFunc("POST /draft/nodes/{id}/branches", s.requireSession(s.handleNodeAndBranches))
 	mux.HandleFunc("POST /draft/nodes/{id}/improve", s.requireSession(s.handleNodeImprove))
 	mux.HandleFunc("POST /draft/nodes/{id}/improve/apply", s.requireSession(s.handleNodeImproveApply))
 	mux.HandleFunc("POST /draft/nodes/{id}/delete", s.requireSession(s.handleNodeDelete))
@@ -234,6 +255,14 @@ func (s *Server) buildUIMux() *http.ServeMux {
 	mux.HandleFunc("GET /help", s.requireSession(s.handleHelpGet))
 	mux.HandleFunc("POST /tutorial/dismiss", s.requireSession(s.handleTutorialDismiss))
 	mux.HandleFunc("POST /tutorial/reset", s.requireSession(s.handleTutorialReset))
+
+	// Integrations
+	mux.HandleFunc("GET /integrations", s.requireSession(s.handleIntegrationsGet))
+	mux.HandleFunc("POST /integrations", s.requireSession(s.handleIntegrationCreate))
+	mux.HandleFunc("POST /integrations/{id}/update", s.requireSession(s.handleIntegrationUpdate))
+	mux.HandleFunc("POST /integrations/{id}/test", s.requireSession(s.handleIntegrationTest))
+	mux.HandleFunc("POST /integrations/{id}/toggle", s.requireSession(s.handleIntegrationToggle))
+	mux.HandleFunc("POST /integrations/{id}/delete", s.requireSession(s.handleIntegrationDelete))
 
 	// Activity Log & Bulk Undo
 	mux.HandleFunc("GET /activity", s.requireSession(s.handleActivityGet))
@@ -260,12 +289,32 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 		pageChrome: pageChrome{
 			ShowTopbar:   false,
 			SectionLabel: "Sign in",
-			ErrorBanner:  strings.TrimSpace(r.URL.Query().Get("err")),
+			ErrorBanner:  loginErrorMessage(r.URL.Query().Get("err")),
 		},
 		OrgName:         s.orgName,
 		OIDCEnabled:     s.oidc != nil,
 		DevLoginEnabled: config.IsDevBuild && s.devMode,
 	})
+}
+
+var allowedLoginErrors = map[string]string{
+	"session_expired":  "Your session expired. Please sign in again.",
+	"auth_failed":      "Sign-in failed. Please try again.",
+	"access_denied":    "Access was denied by your identity provider.",
+	"missing_rbac":     "Your account is not in the required access group.",
+	"invalid_state":    "Sign-in request expired or was invalid. Please try again.",
+	"oidc_unavailable": "Single sign-on is temporarily unavailable.",
+}
+
+func loginErrorMessage(raw string) string {
+	code := strings.TrimSpace(raw)
+	if code == "" {
+		return ""
+	}
+	if msg, ok := allowedLoginErrors[strings.ToLower(code)]; ok {
+		return msg
+	}
+	return "Please sign in again."
 }
 
 func normalizedHostOnly(raw string) string {

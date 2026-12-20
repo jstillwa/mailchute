@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -203,13 +204,14 @@ func TestMigrationsCreateAllTables(t *testing.T) {
 		got = append(got, n)
 	}
 	want := []string{"conversation_routes", "decisions", "draft_history", "execution_intents", "failures", "folder_cache",
-		"folder_deltas", "gal_group_members", "gal_groups", "gal_users", "graph_subscriptions", "runner_leases", "schema_migrations", "sessions", "users",
+		"folder_deltas", "gal_group_members", "gal_groups", "gal_users", "graph_subscriptions", "integration_connections",
+		"integration_deliveries", "runner_leases", "schema_migrations", "sessions", "users",
 		"workflow_drafts", "workflow_versions"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("tables = %v\nwant     %v", got, want)
 	}
-	if v, _ := d.SchemaVersion(ctx); v != latestVersion() {
-		t.Fatalf("schema version = %d", v)
+	if v, _ := d.SchemaVersion(ctx); v != 5 || v != latestVersion() {
+		t.Fatalf("schema version = %d, latest = %d, want 5", v, latestVersion())
 	}
 }
 
@@ -945,17 +947,49 @@ func TestPruneChunked(t *testing.T) {
 	u := newUser(t, d)
 	r := d.ForUser(u.ID)
 	v := publish(t, r, irWithNodes("a"))
+	conn, err := r.CreateConnection(ctx, CreateConnectionInput{
+		Provider:          "slack",
+		Name:              "Ops",
+		ConfigJSON:        []byte(`{"channel":"#ops"}`),
+		SecretsCiphertext: []byte("enc-secret"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	old := clk.Now().Add(-15 * 24 * time.Hour).UnixMilli()
 	fresh := clk.Now().Add(-13 * 24 * time.Hour).UnixMilli()
 	const oldDecisions = 2*pruneChunkSize + 205
 	tx, _ := d.sql.BeginTx(ctx, nil)
+	var oldDecID, freshDecID int64
 	for i := 0; i < oldDecisions; i++ {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO decisions (user_id, immutable_msg_id, decided_at) VALUES (?, ?, ?)`, u.ID, fmt.Sprintf("old-%d", i), old); err != nil {
+		var id int64
+		if err := tx.QueryRowContext(ctx, `INSERT INTO decisions (user_id, immutable_msg_id, workflow_version_id, decided_at) VALUES (?, ?, ?, ?) RETURNING id`,
+			u.ID, fmt.Sprintf("old-%d", i), v.ID, old).Scan(&id); err != nil {
 			t.Fatal(err)
+		}
+		if i == 0 {
+			oldDecID = id
 		}
 	}
 	for i := 0; i < 3; i++ {
-		tx.ExecContext(ctx, `INSERT INTO decisions (user_id, immutable_msg_id, decided_at) VALUES (?, ?, ?)`, u.ID, fmt.Sprintf("new-%d", i), fresh)
+		var id int64
+		if err := tx.QueryRowContext(ctx, `INSERT INTO decisions (user_id, immutable_msg_id, workflow_version_id, decided_at) VALUES (?, ?, ?, ?) RETURNING id`,
+			u.ID, fmt.Sprintf("new-%d", i), v.ID, fresh).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			freshDecID = id
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO integration_deliveries (id, user_id, decision_id, immutable_msg_id, workflow_version_id, node_id, connection_id, payload_ciphertext, status, attempts, next_attempt_at, created_at, updated_at)
+		VALUES ('del_old', ?, ?, 'old-0', ?, 'n1', ?, x'', 'delivered', 1, ?, ?, ?)`,
+		u.ID, oldDecID, v.ID, conn.ID, old, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO integration_deliveries (id, user_id, decision_id, immutable_msg_id, workflow_version_id, node_id, connection_id, payload_ciphertext, status, attempts, next_attempt_at, created_at, updated_at)
+		VALUES ('del_fresh', ?, ?, 'new-0', ?, 'n1', ?, x'', 'delivered', 1, ?, ?, ?)`,
+		u.ID, freshDecID, v.ID, conn.ID, fresh, fresh, fresh); err != nil {
+		t.Fatal(err)
 	}
 	tx.ExecContext(ctx, `INSERT INTO execution_intents (user_id, immutable_msg_id, workflow_version_id, planned_effects_json, status, updated_at) VALUES (?, 'done-old', ?, '{}', 'done', ?)`, u.ID, v.ID, old)
 	tx.ExecContext(ctx, `INSERT INTO execution_intents (user_id, immutable_msg_id, workflow_version_id, planned_effects_json, status, updated_at) VALUES (?, 'open-old', ?, '{}', 'moving', ?)`, u.ID, v.ID, old)
@@ -970,7 +1004,7 @@ func TestPruneChunked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := PruneResult{Decisions: oldDecisions, Intents: 1, Failures: 1, Sessions: 1, Chunks: 3 + 1 + 1 + 1}
+	want := PruneResult{Decisions: oldDecisions, Intents: 1, Failures: 1, Sessions: 1, Deliveries: 1, Chunks: 3 + 1 + 1 + 1 + 1}
 	if res != want {
 		t.Fatalf("prune = %+v, want %+v", res, want)
 	}
@@ -978,6 +1012,11 @@ func TestPruneChunked(t *testing.T) {
 	d.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM decisions`).Scan(&left)
 	if left != 3 {
 		t.Fatalf("decisions left = %d", left)
+	}
+	var delLeft int
+	d.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM integration_deliveries`).Scan(&delLeft)
+	if delLeft != 1 {
+		t.Fatalf("integration_deliveries left = %d, want 1", delLeft)
 	}
 	if open, _ := r.ListOpenIntents(ctx); len(open) != 1 {
 		t.Fatal("open intents must never be pruned")
@@ -1078,7 +1117,7 @@ func TestConcurrentWritersNeverBusy(t *testing.T) {
 
 func TestGALCacheSearchMembershipAndAssistantState(t *testing.T) {
 	d, _ := openTest(t)
-	if v, err := d.SchemaVersion(ctx); err != nil || v != 4 {
+	if v, err := d.SchemaVersion(ctx); err != nil || v < 4 {
 		t.Fatalf("schema version = %d, err=%v", v, err)
 	}
 
@@ -1383,5 +1422,1766 @@ func TestApplyCoachProposalAtomicAndStalePreservation(t *testing.T) {
 	dr3, _ := r.Draft(ctx)
 	if dr3.Revision != 2 || len(dr3.PendingCoachJSON) != 0 {
 		t.Fatalf("expected rev=2 and cleared pending_coach_json, got rev=%d pending=%q", dr3.Revision, string(dr3.PendingCoachJSON))
+	}
+}
+
+func irWithIntegration(connIDs ...string) []byte {
+	if len(connIDs) == 1 {
+		return []byte(fmt.Sprintf(
+			`{"ir_version":1,"root_id":"n_int","nodes":{"n_int":{"id":"n_int","type":"integration","title":"Notify","connection_id":%q}}}`,
+			connIDs[0],
+		))
+	}
+	var branches []string
+	var nodes []string
+	for i, cid := range connIDs {
+		nid := fmt.Sprintf("n_int_%d", i+1)
+		branches = append(branches, fmt.Sprintf(`{"id":"b%d","label":"Branch %d","next_id":%q}`, i+1, i+1, nid))
+		nodes = append(nodes, fmt.Sprintf(`%q:{"id":%q,"type":"integration","title":"Notify %d","connection_id":%q}`, nid, nid, i+1, cid))
+	}
+	andNode := fmt.Sprintf(`"n_and":{"id":"n_and","type":"and","title":"Fan out","branches":[%s]}`, strings.Join(branches, ","))
+	allNodes := append([]string{andNode}, nodes...)
+	return []byte(fmt.Sprintf(`{"ir_version":1,"root_id":"n_and","nodes":{%s}}`, strings.Join(allNodes, ",")))
+}
+
+func seedDeliveryViaComplete(t *testing.T, r *UserRepo, wfVerID int64, msgID string, dels []NewIntegrationDelivery) Decision {
+	t.Helper()
+	if _, err := r.CreateIntent(ctx, Intent{
+		ImmutableMsgID:     msgID,
+		WorkflowVersionID:  wfVerID,
+		PlannedEffectsJSON: []byte(`{"placement":"archive","integration_rendered":"sensitive body"}`),
+		Status:             IntentPatching,
+	}); err != nil {
+		t.Fatalf("CreateIntent(%s): %v", msgID, err)
+	}
+	if err := r.CompleteIntentWithDecision(ctx, CompleteIntentInput{
+		ImmutableMsgID:     msgID,
+		WorkflowVersionID:  wfVerID,
+		AppliedEffectsJSON: []byte(`{"moved":true}`),
+		Decision: Decision{
+			ImmutableMsgID:    msgID,
+			WorkflowVersionID: wfVerID,
+			Sender:            "sender@example.com",
+			Subject:           "Subject " + msgID,
+			DestinationFolder: "Archive",
+		},
+		Deliveries: dels,
+	}); err != nil {
+		t.Fatalf("CompleteIntentWithDecision(%s): %v", msgID, err)
+	}
+	decs, err := r.ListDecisions(ctx, DecisionQuery{Limit: 1000})
+	if err != nil {
+		t.Fatalf("ListDecisions: %v", err)
+	}
+	for _, dc := range decs {
+		if dc.ImmutableMsgID == msgID && dc.WorkflowVersionID == wfVerID {
+			return dc
+		}
+	}
+	t.Fatalf("decision not found for msg=%s wfVer=%d", msgID, wfVerID)
+	return Decision{}
+}
+
+func tableIndexColumns(t *testing.T, d *DB, table string) map[string][]string {
+	t.Helper()
+	rows, err := d.sql.QueryContext(ctx, fmt.Sprintf(`PRAGMA index_list(%q)`, table))
+	if err != nil {
+		t.Fatalf("PRAGMA index_list(%s): %v", table, err)
+	}
+	var names []string
+	for rows.Next() {
+		var seq, unique, partial int
+		var name, origin string
+		if err := rows.Scan(&seq, &name, &unique, &origin, &partial); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		names = append(names, name)
+	}
+	rows.Close()
+
+	out := make(map[string][]string, len(names))
+	for _, name := range names {
+		irows, err := d.sql.QueryContext(ctx, fmt.Sprintf(`PRAGMA index_info(%q)`, name))
+		if err != nil {
+			t.Fatalf("PRAGMA index_info(%s): %v", name, err)
+		}
+		var cols []string
+		for irows.Next() {
+			var seqno, cid int
+			var col string
+			if err := irows.Scan(&seqno, &cid, &col); err != nil {
+				irows.Close()
+				t.Fatal(err)
+			}
+			cols = append(cols, col)
+		}
+		irows.Close()
+		out[name] = cols
+	}
+	return out
+}
+
+func TestIntegrationConstantsAndSentinels(t *testing.T) {
+	if MaxActiveConnectionsPerUser != 25 {
+		t.Errorf("MaxActiveConnectionsPerUser = %d, want 25", MaxActiveConnectionsPerUser)
+	}
+	if MaxPendingDeliveriesPerUser != 200 {
+		t.Errorf("MaxPendingDeliveriesPerUser = %d, want 200", MaxPendingDeliveriesPerUser)
+	}
+	if DeliveryPayloadTTL != 24*time.Hour {
+		t.Errorf("DeliveryPayloadTTL = %v, want 24h", DeliveryPayloadTTL)
+	}
+	if ConnActive != "active" || ConnPaused != "paused" || ConnDeleted != "deleted" {
+		t.Errorf("connection status constants = (%q, %q, %q)", ConnActive, ConnPaused, ConnDeleted)
+	}
+	if DeliveryPending != "pending" || DeliverySending != "sending" || DeliveryDelivered != "delivered" || DeliveryFailed != "failed" {
+		t.Errorf("delivery status constants = (%q, %q, %q, %q)", DeliveryPending, DeliverySending, DeliveryDelivered, DeliveryFailed)
+	}
+	sentinels := []error{ErrTooManyConnections, ErrInvalidConnectionRef, ErrPendingDeliveriesLimit, ErrNotFound, ErrEmptyUserID}
+	for i, a := range sentinels {
+		if a == nil {
+			t.Fatalf("sentinel %d is nil", i)
+		}
+		for j := i + 1; j < len(sentinels); j++ {
+			if errors.Is(a, sentinels[j]) {
+				t.Errorf("sentinels %v and %v must be distinct", a, sentinels[j])
+			}
+		}
+	}
+}
+
+func TestMigrationV5SchemaConstraintsAndIndexes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v5.db")
+	d := openAt(t, path)
+	if v, err := d.SchemaVersion(ctx); err != nil || v != 5 {
+		t.Fatalf("SchemaVersion = %d, err=%v, want 5", v, err)
+	}
+
+	// decisions_user_id unique index on decisions(user_id, id).
+	decIdx := tableIndexColumns(t, d, "decisions")
+	if cols, ok := decIdx["decisions_user_id"]; !ok || !slices.Equal(cols, []string{"user_id", "id"}) {
+		t.Fatalf("decisions_user_id index columns = %v (present=%v), want [user_id id]", cols, ok)
+	}
+	var decIdxUnique int
+	if err := d.sql.QueryRowContext(ctx, `SELECT "unique" FROM pragma_index_list('decisions') WHERE name = 'decisions_user_id'`).Scan(&decIdxUnique); err != nil || decIdxUnique != 1 {
+		t.Fatalf("decisions_user_id unique = %d, err=%v, want 1", decIdxUnique, err)
+	}
+
+	// Required indexes on integration_deliveries by column tuple.
+	delIdx := tableIndexColumns(t, d, "integration_deliveries")
+	wantTuples := [][]string{
+		{"status", "next_attempt_at"},
+		{"user_id", "decision_id"},
+		{"user_id", "created_at"},
+	}
+	for _, wantCols := range wantTuples {
+		found := false
+		for _, gotCols := range delIdx {
+			if slices.Equal(gotCols, wantCols) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("integration_deliveries missing index on %v; found indexes = %v", wantCols, delIdx)
+		}
+	}
+
+	// STRICT + CHECK constraints on integration_connections and integration_deliveries.
+	alice := newUser(t, d)
+	bob := newUser(t, d)
+	ra, rb := d.ForUser(alice.ID), d.ForUser(bob.ID)
+	va := publish(t, ra, irWithNodes("a"))
+	vb := publish(t, rb, irWithNodes("b"))
+	ca, err := ra.CreateConnection(ctx, CreateConnectionInput{
+		Provider:          "slack",
+		Name:              "Alice Slack",
+		SecretsCiphertext: []byte("ct"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb, err := rb.CreateConnection(ctx, CreateConnectionInput{
+		Provider:          "slack",
+		Name:              "Bob Slack",
+		SecretsCiphertext: []byte("ct"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decA, err := ra.InsertDecision(ctx, Decision{ImmutableMsgID: "m1", WorkflowVersionID: va.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decB, err := rb.InsertDecision(ctx, Decision{ImmutableMsgID: "m1", WorkflowVersionID: vb.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Invalid status CHECK on integration_connections.
+	if _, err := d.exec(ctx, `INSERT INTO integration_connections (id, user_id, provider, name, secrets_ciphertext, status, created_at, updated_at)
+		VALUES ('conn_bad_status', ?, 'slack', 'bad', x'01', 'exploded', 1, 1)`, alice.ID); err == nil {
+		t.Error("integration_connections CHECK(status) must reject invalid status")
+	}
+	// STRICT type enforcement on integration_connections (TEXT into INTEGER consecutive_errors).
+	if _, err := d.exec(ctx, `INSERT INTO integration_connections (id, user_id, provider, name, secrets_ciphertext, consecutive_errors, created_at, updated_at)
+		VALUES ('conn_bad_type', ?, 'slack', 'bad', x'01', 'not-an-int', 1, 1)`, alice.ID); err == nil {
+		t.Error("integration_connections STRICT must reject TEXT in INTEGER column")
+	}
+	// STRICT type enforcement on integration_connections (TEXT into BLOB secrets_ciphertext).
+	if _, err := d.exec(ctx, `INSERT INTO integration_connections (id, user_id, provider, name, secrets_ciphertext, created_at, updated_at)
+		VALUES ('conn_bad_blob', ?, 'slack', 'bad', 'plain-text-not-blob', 1, 1)`, alice.ID); err == nil {
+		t.Error("integration_connections STRICT must reject TEXT in BLOB column")
+	}
+
+	// Invalid status CHECK on integration_deliveries.
+	if _, err := d.exec(ctx, `INSERT INTO integration_deliveries (id, user_id, decision_id, immutable_msg_id, workflow_version_id, node_id, connection_id, payload_ciphertext, status, next_attempt_at, created_at, updated_at)
+		VALUES ('del_bad_status', ?, ?, 'm1', ?, 'n1', ?, x'01', 'bogus', 1, 1, 1)`, alice.ID, decA, va.ID, ca.ID); err == nil {
+		t.Error("integration_deliveries CHECK(status) must reject invalid status")
+	}
+	// STRICT type enforcement on integration_deliveries (TEXT into BLOB payload_ciphertext).
+	if _, err := d.exec(ctx, `INSERT INTO integration_deliveries (id, user_id, decision_id, immutable_msg_id, workflow_version_id, node_id, connection_id, payload_ciphertext, status, next_attempt_at, created_at, updated_at)
+		VALUES ('del_bad_blob', ?, ?, 'm1', ?, 'n1', ?, 'not-a-blob', 'pending', 1, 1, 1)`, alice.ID, decA, va.ID, ca.ID); err == nil {
+		t.Error("integration_deliveries STRICT must reject TEXT in BLOB column")
+	}
+
+	// Composite FKs on integration_deliveries reject cross-user references.
+	if _, err := d.exec(ctx, `INSERT INTO integration_deliveries (id, user_id, decision_id, immutable_msg_id, workflow_version_id, node_id, connection_id, payload_ciphertext, status, next_attempt_at, created_at, updated_at)
+		VALUES ('del_x_dec', ?, ?, 'm1', ?, 'n1', ?, x'01', 'pending', 1, 1, 1)`, bob.ID, decA, vb.ID, cb.ID); err == nil {
+		t.Error("composite FK decisions(user_id, id) must reject cross-user decision_id")
+	}
+	if _, err := d.exec(ctx, `INSERT INTO integration_deliveries (id, user_id, decision_id, immutable_msg_id, workflow_version_id, node_id, connection_id, payload_ciphertext, status, next_attempt_at, created_at, updated_at)
+		VALUES ('del_x_conn', ?, ?, 'm1', ?, 'n1', ?, x'01', 'pending', 1, 1, 1)`, bob.ID, decB, vb.ID, ca.ID); err == nil {
+		t.Error("composite FK integration_connections(user_id, id) must reject cross-user connection_id")
+	}
+	if _, err := d.exec(ctx, `INSERT INTO integration_deliveries (id, user_id, decision_id, immutable_msg_id, workflow_version_id, node_id, connection_id, payload_ciphertext, status, next_attempt_at, created_at, updated_at)
+		VALUES ('del_x_ver', ?, ?, 'm1', ?, 'n1', ?, x'01', 'pending', 1, 1, 1)`, bob.ID, decB, va.ID, cb.ID); err == nil {
+		t.Error("composite FK workflow_versions(user_id, id) must reject cross-user workflow_version_id")
+	}
+
+	// UNIQUE (user_id, immutable_msg_id, workflow_version_id, node_id).
+	if _, err := d.exec(ctx, `INSERT INTO integration_deliveries (id, user_id, decision_id, immutable_msg_id, workflow_version_id, node_id, connection_id, payload_ciphertext, status, next_attempt_at, created_at, updated_at)
+		VALUES ('del_ok_1', ?, ?, 'm1', ?, 'n1', ?, x'01', 'pending', 1, 1, 1)`, alice.ID, decA, va.ID, ca.ID); err != nil {
+		t.Fatalf("valid delivery insert failed: %v", err)
+	}
+	if _, err := d.exec(ctx, `INSERT INTO integration_deliveries (id, user_id, decision_id, immutable_msg_id, workflow_version_id, node_id, connection_id, payload_ciphertext, status, next_attempt_at, created_at, updated_at)
+		VALUES ('del_dup', ?, ?, 'm1', ?, 'n1', ?, x'01', 'pending', 1, 1, 1)`, alice.ID, decA, va.ID, ca.ID); err == nil {
+		t.Error("UNIQUE(user_id, immutable_msg_id, workflow_version_id, node_id) must reject duplicate")
+	}
+	// Different node_id on same decision/version succeeds.
+	if _, err := d.exec(ctx, `INSERT INTO integration_deliveries (id, user_id, decision_id, immutable_msg_id, workflow_version_id, node_id, connection_id, payload_ciphertext, status, next_attempt_at, created_at, updated_at)
+		VALUES ('del_ok_n2', ?, ?, 'm1', ?, 'n2', ?, x'01', 'pending', 1, 1, 1)`, alice.ID, decA, va.ID, ca.ID); err != nil {
+		t.Fatalf("different node_id must succeed: %v", err)
+	}
+	// Different user with same msg/node succeeds.
+	if _, err := d.exec(ctx, `INSERT INTO integration_deliveries (id, user_id, decision_id, immutable_msg_id, workflow_version_id, node_id, connection_id, payload_ciphertext, status, next_attempt_at, created_at, updated_at)
+		VALUES ('del_ok_bob', ?, ?, 'm1', ?, 'n1', ?, x'01', 'pending', 1, 1, 1)`, bob.ID, decB, vb.ID, cb.ID); err != nil {
+		t.Fatalf("different user with same msg/node must succeed: %v", err)
+	}
+
+	// ON DELETE CASCADE from decisions removes dependent deliveries.
+	if _, err := d.exec(ctx, `DELETE FROM decisions WHERE id = ?`, decA); err != nil {
+		t.Fatal(err)
+	}
+	var aliceDels int
+	d.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM integration_deliveries WHERE user_id = ?`, alice.ID).Scan(&aliceDels)
+	if aliceDels != 0 {
+		t.Fatalf("expected decision delete to cascade deliveries, got %d left", aliceDels)
+	}
+
+	// ON DELETE CASCADE from users removes integration_connections and deliveries.
+	if _, err := d.exec(ctx, `DELETE FROM users WHERE id = ?`, bob.ID); err != nil {
+		t.Fatal(err)
+	}
+	var bobConns, bobDels int
+	d.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM integration_connections WHERE user_id = ?`, bob.ID).Scan(&bobConns)
+	d.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM integration_deliveries WHERE user_id = ?`, bob.ID).Scan(&bobDels)
+	if bobConns != 0 || bobDels != 0 {
+		t.Fatalf("expected user delete cascade, got conns=%d dels=%d", bobConns, bobDels)
+	}
+
+	// ErrSchemaTooNew rejects schema version 6 (> 5).
+	if _, err := d.exec(ctx, `INSERT INTO schema_migrations (version, name, applied_at) VALUES (6, 'future_v6', 0)`); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	if _, err := Open(ctx, path); !errors.Is(err, ErrSchemaTooNew) {
+		t.Fatalf("version 6 Open err = %v, want ErrSchemaTooNew", err)
+	}
+}
+
+func TestIntegrationConnectionsCRUDAndLimits(t *testing.T) {
+	d, clk := openTest(t)
+	alice := newUser(t, d)
+	bob := newUser(t, d)
+	ra, rb := d.ForUser(alice.ID), d.ForUser(bob.ID)
+
+	connIDRe := regexp.MustCompile(`^conn_[0-9a-f]{32}$`)
+
+	// Create with empty ID auto-generates conn_<32 hex> and defaults ConfigJSON to {}.
+	c1, err := ra.CreateConnection(ctx, CreateConnectionInput{
+		Provider:          "slack",
+		Name:              "Alerts",
+		SecretsCiphertext: []byte("secret-v1"),
+	})
+	if err != nil {
+		t.Fatalf("CreateConnection c1: %v", err)
+	}
+	if !connIDRe.MatchString(c1.ID) {
+		t.Fatalf("auto-generated connection ID %q does not match ^conn_[0-9a-f]{32}$", c1.ID)
+	}
+	if c1.UserID != alice.ID || c1.Provider != "slack" || c1.Name != "Alerts" ||
+		string(c1.ConfigJSON) != "{}" || !bytes.Equal(c1.SecretsCiphertext, []byte("secret-v1")) ||
+		c1.Status != ConnActive || c1.ConsecutiveErrors != 0 || c1.LastError != "" ||
+		!c1.CreatedAt.Equal(clk.Now()) || !c1.UpdatedAt.Equal(clk.Now()) {
+		t.Fatalf("c1 = %+v", c1)
+	}
+
+	// Create with explicit ID and ConfigJSON.
+	c2, err := ra.CreateConnection(ctx, CreateConnectionInput{
+		ID:                "conn_custom_jira",
+		Provider:          "jira",
+		Name:              "IT Helpdesk",
+		ConfigJSON:        []byte(`{"project":"ITHELP"}`),
+		SecretsCiphertext: []byte("jira-secret"),
+	})
+	if err != nil || c2.ID != "conn_custom_jira" || string(c2.ConfigJSON) != `{"project":"ITHELP"}` {
+		t.Fatalf("CreateConnection c2 = %+v, err=%v", c2, err)
+	}
+
+	// Bob creates a connection so we verify isolation on ListConnections / ListConnectionsByIDs.
+	cb, err := rb.CreateConnection(ctx, CreateConnectionInput{
+		Provider:          "webhook",
+		Name:              "Bob Hook",
+		SecretsCiphertext: []byte("bob-secret"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// GetConnection happy path and ErrNotFound.
+	gotC1, err := ra.GetConnection(ctx, c1.ID)
+	if err != nil || gotC1.ID != c1.ID || !bytes.Equal(gotC1.SecretsCiphertext, []byte("secret-v1")) {
+		t.Fatalf("GetConnection c1 = %+v, err=%v", gotC1, err)
+	}
+	if _, err := ra.GetConnection(ctx, "conn_missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetConnection missing err = %v, want ErrNotFound", err)
+	}
+	if _, err := ra.GetConnection(ctx, cb.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetConnection other user err = %v, want ErrNotFound", err)
+	}
+
+	// Record an error so we can test ClearErrors=false vs true and SetConnectionStatus resetErrors.
+	if _, err := d.RecordConnectionError(ctx, c1.ID, "http 503", 5); err != nil {
+		t.Fatal(err)
+	}
+
+	// UpdateConnection with nil SecretsCiphertext preserves ciphertext and errors when ClearErrors=false.
+	clk.Advance(time.Minute)
+	u1, err := ra.UpdateConnection(ctx, c1.ID, UpdateConnectionInput{
+		Name:              "Alerts Renamed",
+		ConfigJSON:        []byte(`{"channel":"#alerts"}`),
+		SecretsCiphertext: nil,
+		ClearErrors:       false,
+	})
+	if err != nil {
+		t.Fatalf("UpdateConnection nil secrets: %v", err)
+	}
+	if u1.Name != "Alerts Renamed" || string(u1.ConfigJSON) != `{"channel":"#alerts"}` ||
+		!bytes.Equal(u1.SecretsCiphertext, []byte("secret-v1")) ||
+		u1.ConsecutiveErrors != 1 || u1.LastError != "http 503" || !u1.UpdatedAt.Equal(clk.Now()) {
+		t.Fatalf("UpdateConnection nil secrets result = %+v", u1)
+	}
+
+	// UpdateConnection with empty slice []byte{} also preserves ciphertext.
+	clk.Advance(time.Minute)
+	u2, err := ra.UpdateConnection(ctx, c1.ID, UpdateConnectionInput{
+		Name:              "Alerts v2",
+		ConfigJSON:        []byte(`{"channel":"#alerts-2"}`),
+		SecretsCiphertext: []byte{},
+		ClearErrors:       false,
+	})
+	if err != nil || !bytes.Equal(u2.SecretsCiphertext, []byte("secret-v1")) {
+		t.Fatalf("UpdateConnection empty secrets = %+v, err=%v", u2, err)
+	}
+
+	// UpdateConnection with non-empty SecretsCiphertext replaces ciphertext and clears errors when ClearErrors=true.
+	clk.Advance(time.Minute)
+	u3, err := ra.UpdateConnection(ctx, c1.ID, UpdateConnectionInput{
+		Name:              "Alerts v3",
+		ConfigJSON:        []byte(`{"channel":"#alerts-3"}`),
+		SecretsCiphertext: []byte("secret-v2"),
+		ClearErrors:       true,
+	})
+	if err != nil {
+		t.Fatalf("UpdateConnection replace secrets: %v", err)
+	}
+	if !bytes.Equal(u3.SecretsCiphertext, []byte("secret-v2")) || u3.ConsecutiveErrors != 0 || u3.LastError != "" {
+		t.Fatalf("UpdateConnection replace secrets result = %+v", u3)
+	}
+	if _, err := ra.UpdateConnection(ctx, cb.ID, UpdateConnectionInput{Name: "hijack"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UpdateConnection other user err = %v, want ErrNotFound", err)
+	}
+	if _, err := ra.UpdateConnection(ctx, "conn_missing", UpdateConnectionInput{Name: "x"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UpdateConnection missing err = %v, want ErrNotFound", err)
+	}
+
+	// SetConnectionStatus: active <-> paused, resetErrors false vs true, rejects deleted & unknown.
+	if _, err := d.RecordConnectionError(ctx, c1.ID, "timeout", 5); err != nil {
+		t.Fatal(err)
+	}
+	if err := ra.SetConnectionStatus(ctx, c1.ID, ConnPaused, false); err != nil {
+		t.Fatalf("SetConnectionStatus paused: %v", err)
+	}
+	gotC1, _ = ra.GetConnection(ctx, c1.ID)
+	if gotC1.Status != ConnPaused || gotC1.ConsecutiveErrors != 1 || gotC1.LastError != "timeout" {
+		t.Fatalf("after pause resetErrors=false: %+v", gotC1)
+	}
+	if err := ra.SetConnectionStatus(ctx, c1.ID, ConnActive, true); err != nil {
+		t.Fatalf("SetConnectionStatus active resetErrors=true: %v", err)
+	}
+	gotC1, _ = ra.GetConnection(ctx, c1.ID)
+	if gotC1.Status != ConnActive || gotC1.ConsecutiveErrors != 0 || gotC1.LastError != "" {
+		t.Fatalf("after active resetErrors=true: %+v", gotC1)
+	}
+	for _, bad := range []ConnectionStatus{ConnDeleted, "", "bogus"} {
+		if err := ra.SetConnectionStatus(ctx, c1.ID, bad, false); err == nil {
+			t.Errorf("SetConnectionStatus(%q) must fail", bad)
+		}
+	}
+	if err := ra.SetConnectionStatus(ctx, cb.ID, ConnPaused, false); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SetConnectionStatus other user err = %v, want ErrNotFound", err)
+	}
+	if err := ra.SetConnectionStatus(ctx, "conn_missing", ConnPaused, false); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SetConnectionStatus missing err = %v, want ErrNotFound", err)
+	}
+
+	// SoftDeleteConnection wipes secrets_ciphertext and config_json, returns ErrNotFound on repeat/missing/other.
+	clk.Advance(time.Minute)
+	if err := ra.SoftDeleteConnection(ctx, c2.ID); err != nil {
+		t.Fatalf("SoftDeleteConnection c2: %v", err)
+	}
+	delC2, err := ra.GetConnection(ctx, c2.ID)
+	if err != nil {
+		t.Fatalf("GetConnection after soft delete: %v", err)
+	}
+	if delC2.Status != ConnDeleted || len(delC2.SecretsCiphertext) != 0 || string(delC2.ConfigJSON) != "{}" || !delC2.UpdatedAt.Equal(clk.Now()) {
+		t.Fatalf("soft-deleted connection = %+v", delC2)
+	}
+	// Confirm raw SQL blob length is 0 (not merely hidden on scan).
+	var rawLen int
+	var rawCfg, rawStatus string
+	if err := d.sql.QueryRowContext(ctx, `SELECT length(secrets_ciphertext), config_json, status FROM integration_connections WHERE id = ?`, c2.ID).
+		Scan(&rawLen, &rawCfg, &rawStatus); err != nil || rawLen != 0 || rawCfg != "{}" || rawStatus != "deleted" {
+		t.Fatalf("raw soft-delete row = len=%d cfg=%q status=%q err=%v", rawLen, rawCfg, rawStatus, err)
+	}
+	if err := ra.SoftDeleteConnection(ctx, c2.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("double SoftDeleteConnection err = %v, want ErrNotFound", err)
+	}
+	if err := ra.SoftDeleteConnection(ctx, cb.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("other-user SoftDeleteConnection err = %v, want ErrNotFound", err)
+	}
+	if _, err := ra.UpdateConnection(ctx, c2.ID, UpdateConnectionInput{Name: "revive"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UpdateConnection on deleted err = %v, want ErrNotFound", err)
+	}
+	if err := ra.SetConnectionStatus(ctx, c2.ID, ConnActive, false); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SetConnectionStatus on deleted err = %v, want ErrNotFound", err)
+	}
+
+	// ListConnections returns only non-deleted owned rows (active + paused).
+	c3, err := ra.CreateConnection(ctx, CreateConnectionInput{Provider: "webhook", Name: "Paused Hook", SecretsCiphertext: []byte("s3")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ra.SetConnectionStatus(ctx, c3.ID, ConnPaused, false); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := ra.ListConnections(ctx)
+	if err != nil || len(listed) != 2 {
+		t.Fatalf("ListConnections = %d rows (%+v), err=%v, want 2 (active + paused, excluding deleted and Bob)", len(listed), listed, err)
+	}
+	listedIDs := []string{listed[0].ID, listed[1].ID}
+	if !slices.Contains(listedIDs, c1.ID) || !slices.Contains(listedIDs, c3.ID) {
+		t.Fatalf("ListConnections IDs = %v, want %s and %s", listedIDs, c1.ID, c3.ID)
+	}
+
+	// ListConnectionsByIDs includes deleted, excludes other users, handles empty slice.
+	emptyByIDs, err := ra.ListConnectionsByIDs(ctx, nil)
+	if err != nil || len(emptyByIDs) != 0 {
+		t.Fatalf("ListConnectionsByIDs(nil) = %+v, err=%v", emptyByIDs, err)
+	}
+	byIDs, err := ra.ListConnectionsByIDs(ctx, []string{c1.ID, c2.ID, cb.ID, "conn_missing"})
+	if err != nil || len(byIDs) != 2 {
+		t.Fatalf("ListConnectionsByIDs = %d rows (%+v), err=%v, want 2 (c1 + deleted c2)", len(byIDs), byIDs, err)
+	}
+	byIDMap := map[string]IntegrationConnection{}
+	for _, c := range byIDs {
+		byIDMap[c.ID] = c
+	}
+	if byIDMap[c1.ID].Status != ConnActive || byIDMap[c2.ID].Status != ConnDeleted || len(byIDMap[c2.ID].SecretsCiphertext) != 0 {
+		t.Fatalf("ListConnectionsByIDs contents = %+v", byIDMap)
+	}
+
+	// Enforce MaxActiveConnectionsPerUser (25 non-deleted connections; Alice currently has 2 non-deleted: c1 active + c3 paused).
+	for i := 2; i < MaxActiveConnectionsPerUser; i++ {
+		if _, err := ra.CreateConnection(ctx, CreateConnectionInput{
+			Provider:          "webhook",
+			Name:              fmt.Sprintf("Conn %d", i),
+			SecretsCiphertext: []byte("s"),
+		}); err != nil {
+			t.Fatalf("CreateConnection #%d failed: %v", i+1, err)
+		}
+	}
+	if _, err := ra.CreateConnection(ctx, CreateConnectionInput{
+		Provider:          "webhook",
+		Name:              "26th",
+		SecretsCiphertext: []byte("s"),
+	}); !errors.Is(err, ErrTooManyConnections) {
+		t.Fatalf("26th CreateConnection err = %v, want ErrTooManyConnections", err)
+	}
+	// Limit is per-user: Bob can still create connections.
+	if _, err := rb.CreateConnection(ctx, CreateConnectionInput{
+		Provider:          "webhook",
+		Name:              "Bob 2nd",
+		SecretsCiphertext: []byte("s"),
+	}); err != nil {
+		t.Fatalf("Bob CreateConnection while Alice at limit: %v", err)
+	}
+	// Soft-deleting one of Alice's connections frees a slot.
+	if err := ra.SoftDeleteConnection(ctx, c3.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ra.CreateConnection(ctx, CreateConnectionInput{
+		Provider:          "webhook",
+		Name:              "Replacement",
+		SecretsCiphertext: []byte("s"),
+	}); err != nil {
+		t.Fatalf("CreateConnection after soft-delete failed: %v", err)
+	}
+}
+
+func TestPauseAllConnectionsAndPauseAllForUser(t *testing.T) {
+	d, _ := openTest(t)
+	ra := d.ForUser(newUser(t, d).ID)
+	rb := d.ForUser(newUser(t, d).ID)
+
+	mk := func(r *UserRepo, name string) IntegrationConnection {
+		t.Helper()
+		c, err := r.CreateConnection(ctx, CreateConnectionInput{Provider: "slack", Name: name, SecretsCiphertext: []byte("s")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	a1, a2, a3, a4 := mk(ra, "a1"), mk(ra, "a2"), mk(ra, "a3"), mk(ra, "a4")
+	if err := ra.SetConnectionStatus(ctx, a3.ID, ConnPaused, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := ra.SoftDeleteConnection(ctx, a4.ID); err != nil {
+		t.Fatal(err)
+	}
+	b1, b2, b3 := mk(rb, "b1"), mk(rb, "b2"), mk(rb, "b3")
+	if err := rb.SoftDeleteConnection(ctx, b3.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// PauseAllForUser pauses only Alice's 2 active connections.
+	n, err := ra.PauseAllForUser(ctx)
+	if err != nil || n != 2 {
+		t.Fatalf("alice PauseAllForUser = %d, err=%v, want 2", n, err)
+	}
+	for _, id := range []string{a1.ID, a2.ID, a3.ID} {
+		if c, _ := ra.GetConnection(ctx, id); c.Status != ConnPaused {
+			t.Fatalf("alice conn %s status = %s, want paused", id, c.Status)
+		}
+	}
+	if c, _ := ra.GetConnection(ctx, a4.ID); c.Status != ConnDeleted {
+		t.Fatalf("alice deleted conn mutated to %s", c.Status)
+	}
+	if c, _ := rb.GetConnection(ctx, b1.ID); c.Status != ConnActive {
+		t.Fatalf("bob conn b1 affected by alice PauseAllForUser: %s", c.Status)
+	}
+
+	// Re-activate one of Alice's connections, then global kill switch pauses across all users.
+	if err := ra.SetConnectionStatus(ctx, a1.ID, ConnActive, false); err != nil {
+		t.Fatal(err)
+	}
+	total, err := d.PauseAllConnections(ctx)
+	if err != nil || total != 3 {
+		t.Fatalf("PauseAllConnections = %d, err=%v, want 3 (a1 + b1 + b2)", total, err)
+	}
+	for _, check := range []struct {
+		r    *UserRepo
+		id   string
+		want ConnectionStatus
+	}{
+		{ra, a1.ID, ConnPaused},
+		{ra, a4.ID, ConnDeleted},
+		{rb, b1.ID, ConnPaused},
+		{rb, b2.ID, ConnPaused},
+		{rb, b3.ID, ConnDeleted},
+	} {
+		if c, _ := check.r.GetConnection(ctx, check.id); c.Status != check.want {
+			t.Fatalf("conn %s status = %s, want %s", check.id, c.Status, check.want)
+		}
+	}
+	if second, err := d.PauseAllConnections(ctx); err != nil || second != 0 {
+		t.Fatalf("second PauseAllConnections = %d, err=%v, want 0", second, err)
+	}
+}
+
+func TestCompleteIntentWithDecisionOutboxAndIntentScrubbing(t *testing.T) {
+	d, clk := openTest(t)
+	alice := newUser(t, d)
+	bob := newUser(t, d)
+	ra, rb := d.ForUser(alice.ID), d.ForUser(bob.ID)
+	va := publish(t, ra, irWithNodes("a"))
+
+	activeConn, err := ra.CreateConnection(ctx, CreateConnectionInput{Provider: "slack", Name: "Active", SecretsCiphertext: []byte("s1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deletedConn, err := ra.CreateConnection(ctx, CreateConnectionInput{Provider: "jira", Name: "Deleted", SecretsCiphertext: []byte("s2")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ra.SoftDeleteConnection(ctx, deletedConn.ID); err != nil {
+		t.Fatal(err)
+	}
+	bobConn, err := rb.CreateConnection(ctx, CreateConnectionInput{Provider: "webhook", Name: "Bob", SecretsCiphertext: []byte("sb")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	delIDRe := regexp.MustCompile(`^del_[0-9a-f]{32}$`)
+
+	// 1. Atomic rollback: invalid Route FK rolls back intent, decision, and deliveries together.
+	if _, err := ra.CreateIntent(ctx, Intent{
+		ImmutableMsgID:     "msg-rollback",
+		WorkflowVersionID:  va.ID,
+		PlannedEffectsJSON: []byte(`{"secret":"keep-until-done"}`),
+		Status:             IntentPatching,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ra.CompleteIntentWithDecision(ctx, CompleteIntentInput{
+		ImmutableMsgID:    "msg-rollback",
+		WorkflowVersionID: va.ID,
+		Decision:          Decision{ImmutableMsgID: "msg-rollback", WorkflowVersionID: va.ID},
+		Route: &ConversationRoute{
+			ConversationID:    "c-bad",
+			WorkflowVersionID: 999999,
+			OriginNodeID:      "a",
+			DestinationFolder: "Archive",
+		},
+		Deliveries: []NewIntegrationDelivery{
+			{NodeID: "n1", ConnectionID: activeConn.ID, PayloadCiphertext: []byte("payload")},
+		},
+	}); err == nil {
+		t.Fatal("expected rollback on invalid Route FK")
+	}
+	if in, _ := ra.Intent(ctx, "msg-rollback", va.ID); in.Status != IntentPatching || string(in.PlannedEffectsJSON) != `{"secret":"keep-until-done"}` {
+		t.Fatalf("rollback corrupted intent: %+v", in)
+	}
+	var delCount int
+	d.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM integration_deliveries WHERE immutable_msg_id = 'msg-rollback'`).Scan(&delCount)
+	if delCount != 0 {
+		t.Fatalf("rollback leaked %d integration_deliveries", delCount)
+	}
+
+	// 2. Happy path + mixed INV-5 cases (active, soft-deleted, absent, other-user) + INV-2 intent scrubbing.
+	dec := seedDeliveryViaComplete(t, ra, va.ID, "msg-mixed", []NewIntegrationDelivery{
+		{NodeID: "n_active_auto", ConnectionID: activeConn.ID, PayloadCiphertext: []byte("ct-auto")},
+		{ID: "del_explicit_1", NodeID: "n_active_explicit", ConnectionID: activeConn.ID, PayloadCiphertext: []byte("ct-exp")},
+		{NodeID: "n_deleted", ConnectionID: deletedConn.ID, PayloadCiphertext: []byte("must-be-wiped")},
+		{NodeID: "n_absent", ConnectionID: "conn_does_not_exist", PayloadCiphertext: []byte("skip-me")},
+		{NodeID: "n_other_user", ConnectionID: bobConn.ID, PayloadCiphertext: []byte("skip-cross-user")},
+	})
+
+	// IntentDone scrubs planned_effects_json to '{}'.
+	doneIn, err := ra.Intent(ctx, "msg-mixed", va.ID)
+	if err != nil || doneIn.Status != IntentDone || string(doneIn.PlannedEffectsJSON) != "{}" {
+		t.Fatalf("completed intent must scrub planned_effects_json to '{}', got %+v err=%v", doneIn, err)
+	}
+
+	delMap, err := ra.ListDeliveriesForDecisions(ctx, []int64{dec.ID})
+	if err != nil {
+		t.Fatalf("ListDeliveriesForDecisions: %v", err)
+	}
+	gotDels := delMap[dec.ID]
+	if len(gotDels) != 3 {
+		t.Fatalf("expected 3 deliveries (2 active + 1 soft-deleted; absent and other-user skipped), got %d: %+v", len(gotDels), gotDels)
+	}
+	byNode := map[string]IntegrationDelivery{}
+	for _, dl := range gotDels {
+		byNode[dl.NodeID] = dl
+	}
+	dAuto := byNode["n_active_auto"]
+	if !delIDRe.MatchString(dAuto.ID) || dAuto.Status != DeliveryPending || dAuto.Attempts != 0 ||
+		!bytes.Equal(dAuto.PayloadCiphertext, []byte("ct-auto")) || dAuto.DecisionID != dec.ID ||
+		dAuto.ConnectionID != activeConn.ID || !dAuto.NextAttemptAt.Equal(clk.Now()) {
+		t.Fatalf("dAuto = %+v", dAuto)
+	}
+	dExp := byNode["n_active_explicit"]
+	if dExp.ID != "del_explicit_1" || dExp.Status != DeliveryPending || !bytes.Equal(dExp.PayloadCiphertext, []byte("ct-exp")) {
+		t.Fatalf("dExp = %+v", dExp)
+	}
+	dDel := byNode["n_deleted"]
+	if !delIDRe.MatchString(dDel.ID) || dDel.Status != DeliveryFailed || len(dDel.PayloadCiphertext) != 0 || dDel.LastError != "connection deleted" {
+		t.Fatalf("soft-deleted connection delivery = %+v, want failed with empty payload and last_error='connection deleted'", dDel)
+	}
+
+	// 3. Idempotent retry: existing live Decision + existing delivery for node_dup, completing open intent with [node_dup, node_new].
+	existingDecID, err := ra.InsertDecision(ctx, Decision{
+		ImmutableMsgID:    "msg-idem",
+		WorkflowVersionID: va.ID,
+		Subject:           "Idempotent",
+		DryRun:            false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.exec(ctx, `INSERT INTO integration_deliveries (id, user_id, decision_id, immutable_msg_id, workflow_version_id, node_id, connection_id, payload_ciphertext, status, next_attempt_at, created_at, updated_at)
+		VALUES ('del_orig_idem', ?, ?, 'msg-idem', ?, 'node_dup', ?, ?, 'pending', ?, ?, ?)`,
+		alice.ID, existingDecID, va.ID, activeConn.ID, []byte("orig-ct"), clk.Now().UnixMilli(), clk.Now().UnixMilli(), clk.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ra.CreateIntent(ctx, Intent{
+		ImmutableMsgID:     "msg-idem",
+		WorkflowVersionID:  va.ID,
+		PlannedEffectsJSON: []byte(`{"sensitive":"scrub-on-done"}`),
+		Status:             IntentPatching,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ra.CompleteIntentWithDecision(ctx, CompleteIntentInput{
+		ImmutableMsgID:    "msg-idem",
+		WorkflowVersionID: va.ID,
+		Decision:          Decision{ImmutableMsgID: "msg-idem", WorkflowVersionID: va.ID, Subject: "Duplicate"},
+		Deliveries: []NewIntegrationDelivery{
+			{ID: "del_dup_ignored", NodeID: "node_dup", ConnectionID: activeConn.ID, PayloadCiphertext: []byte("new-ct")},
+			{NodeID: "node_new", ConnectionID: activeConn.ID, PayloadCiphertext: []byte("fresh-ct")},
+			{NodeID: "node_new", ConnectionID: activeConn.ID, PayloadCiphertext: []byte("fresh-ct-dup")},
+		},
+	}); err != nil {
+		t.Fatalf("idempotent CompleteIntentWithDecision: %v", err)
+	}
+	var idemDecCount int
+	d.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM decisions WHERE user_id = ? AND immutable_msg_id = 'msg-idem' AND workflow_version_id = ?`, alice.ID, va.ID).Scan(&idemDecCount)
+	if idemDecCount != 1 {
+		t.Fatalf("expected 1 idempotent decision, got %d", idemDecCount)
+	}
+	idemMap, err := ra.ListDeliveriesForDecisions(ctx, []int64{existingDecID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(idemMap[existingDecID]) != 2 {
+		t.Fatalf("expected 2 deliveries on resolved decision %d, got %d: %+v", existingDecID, len(idemMap[existingDecID]), idemMap[existingDecID])
+	}
+	idemByNode := map[string]IntegrationDelivery{}
+	for _, dl := range idemMap[existingDecID] {
+		idemByNode[dl.NodeID] = dl
+	}
+	if idemByNode["node_dup"].ID != "del_orig_idem" || !bytes.Equal(idemByNode["node_dup"].PayloadCiphertext, []byte("orig-ct")) {
+		t.Fatalf("existing delivery overwritten on idempotent retry: %+v", idemByNode["node_dup"])
+	}
+	if idemByNode["node_new"].DecisionID != existingDecID || !bytes.Equal(idemByNode["node_new"].PayloadCiphertext, []byte("fresh-ct")) {
+		t.Fatalf("new delivery on resolved decision = %+v", idemByNode["node_new"])
+	}
+
+	// 4. IntentOutcomeUnknown scrubs planned_effects_json while open transitions preserve it (INV-2).
+	if _, err := ra.CreateIntent(ctx, Intent{
+		ImmutableMsgID:     "msg-unknown",
+		WorkflowVersionID:  va.ID,
+		PlannedEffectsJSON: []byte(`{"body":"must-be-scrubbed"}`),
+		Status:             IntentPlanned,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ra.UpdateIntent(ctx, "msg-unknown", va.ID, IntentMoving, []byte(`{"moved":false}`)); err != nil {
+		t.Fatal(err)
+	}
+	movingIn, _ := ra.Intent(ctx, "msg-unknown", va.ID)
+	if string(movingIn.PlannedEffectsJSON) != `{"body":"must-be-scrubbed"}` {
+		t.Fatalf("open moving intent must keep planned_effects_json, got %q", string(movingIn.PlannedEffectsJSON))
+	}
+	if err := ra.UpdateIntent(ctx, "msg-unknown", va.ID, IntentOutcomeUnknown, nil); err != nil {
+		t.Fatal(err)
+	}
+	unkIn, _ := ra.Intent(ctx, "msg-unknown", va.ID)
+	if unkIn.Status != IntentOutcomeUnknown || string(unkIn.PlannedEffectsJSON) != "{}" {
+		t.Fatalf("IntentOutcomeUnknown must scrub planned_effects_json to '{}', got %+v", unkIn)
+	}
+}
+
+func TestDeliveryQueryMethods(t *testing.T) {
+	d, clk := openTest(t)
+	alice := newUser(t, d)
+	bob := newUser(t, d)
+	ra, rb := d.ForUser(alice.ID), d.ForUser(bob.ID)
+	if err := ra.SetSortingEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := ra.SetDryRunOnly(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := rb.SetSortingEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := rb.SetDryRunOnly(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	va := publish(t, ra, irWithNodes("a"))
+	vb := publish(t, rb, irWithNodes("b"))
+
+	ca1, _ := ra.CreateConnection(ctx, CreateConnectionInput{Provider: "slack", Name: "A1", SecretsCiphertext: []byte("s")})
+	ca2, _ := ra.CreateConnection(ctx, CreateConnectionInput{Provider: "jira", Name: "A2", SecretsCiphertext: []byte("s")})
+	cb1, _ := rb.CreateConnection(ctx, CreateConnectionInput{Provider: "slack", Name: "B1", SecretsCiphertext: []byte("s")})
+
+	// Empty decisionIDs returns empty map without error.
+	emptyMap, err := ra.ListDeliveriesForDecisions(ctx, nil)
+	if err != nil || len(emptyMap) != 0 {
+		t.Fatalf("ListDeliveriesForDecisions(nil) = %+v, err=%v", emptyMap, err)
+	}
+
+	// T0: seed an old attempted delivery (delivered) for Alice.
+	decOld := seedDeliveryViaComplete(t, ra, va.ID, "m-old", []NewIntegrationDelivery{
+		{ID: "del_old_att", NodeID: "n1", ConnectionID: ca1.ID, PayloadCiphertext: []byte("p")},
+	})
+	if err := d.MarkDeliveryDelivered(ctx, "del_old_att", "https://example.test/1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance 2 hours -> T1 = since cutoff.
+	clk.Advance(2 * time.Hour)
+	since := clk.Now()
+
+	// Seed boundary delivery updated at exact `since` (must count) + retry delivery + failed + deferred (attempts==0) + pending + sending.
+	decBoundary := seedDeliveryViaComplete(t, ra, va.ID, "m-boundary", []NewIntegrationDelivery{
+		{ID: "del_at_since", NodeID: "n1", ConnectionID: ca1.ID, PayloadCiphertext: []byte("p")},
+		{ID: "del_retry", NodeID: "n2", ConnectionID: ca2.ID, PayloadCiphertext: []byte("p")},
+	})
+	if err := d.MarkDeliveryDelivered(ctx, "del_at_since", "https://example.test/2"); err != nil {
+		t.Fatal(err)
+	}
+
+	clk.Advance(5 * time.Minute)
+	if err := d.MarkDeliveryRetry(ctx, "del_retry", clk.Now().Add(time.Hour), "rate limited"); err != nil {
+		t.Fatal(err)
+	}
+
+	decMix := seedDeliveryViaComplete(t, ra, va.ID, "m-mix", []NewIntegrationDelivery{
+		{ID: "del_failed", NodeID: "n1", ConnectionID: ca1.ID, PayloadCiphertext: []byte("p")},
+		{ID: "del_deferred", NodeID: "n2", ConnectionID: ca2.ID, PayloadCiphertext: []byte("p")},
+	})
+	if err := d.MarkDeliveryFailed(ctx, "del_failed", "400 bad request"); err != nil {
+		t.Fatal(err)
+	}
+	// Deferred delivery has updated_at >= since, but attempts == 0 so it MUST NOT count in CountUserDeliveriesSince.
+	if err := d.MarkDeliveryDeferred(ctx, "del_deferred", clk.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	// One fresh pending delivery that we claim so it becomes `sending`.
+	seedDeliveryViaComplete(t, ra, va.ID, "m-sending", []NewIntegrationDelivery{
+		{ID: "del_sending", NodeID: "n1", ConnectionID: ca1.ID, PayloadCiphertext: []byte("p")},
+	})
+	claimed, err := d.ClaimDueDeliveries(ctx, 10)
+	if err != nil || len(claimed) != 1 || claimed[0].Delivery.ID != "del_sending" {
+		t.Fatalf("ClaimDueDeliveries = %+v, err=%v", claimed, err)
+	}
+
+	// Bob also has an attempted + pending delivery (must never leak into Alice's queries).
+	decBob := seedDeliveryViaComplete(t, rb, vb.ID, "m-bob", []NewIntegrationDelivery{
+		{ID: "del_bob_1", NodeID: "n1", ConnectionID: cb1.ID, PayloadCiphertext: []byte("p")},
+		{ID: "del_bob_2", NodeID: "n2", ConnectionID: cb1.ID, PayloadCiphertext: []byte("p")},
+	})
+	if err := d.MarkDeliveryDelivered(ctx, "del_bob_1", "https://bob.test/1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// ListDeliveriesForDecisions: batch loads Alice's decisions and ignores Bob's decision ID.
+	decNoDel, err := ra.InsertDecision(ctx, Decision{ImmutableMsgID: "m-none", WorkflowVersionID: va.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotMap, err := ra.ListDeliveriesForDecisions(ctx, []int64{decOld.ID, decBoundary.ID, decMix.ID, decNoDel, decBob.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotMap[decOld.ID]) != 1 || len(gotMap[decBoundary.ID]) != 2 || len(gotMap[decMix.ID]) != 2 ||
+		len(gotMap[decNoDel]) != 0 || len(gotMap[decBob.ID]) != 0 {
+		t.Fatalf("ListDeliveriesForDecisions counts = old:%d boundary:%d mix:%d none:%d bob:%d",
+			len(gotMap[decOld.ID]), len(gotMap[decBoundary.ID]), len(gotMap[decMix.ID]), len(gotMap[decNoDel]), len(gotMap[decBob.ID]))
+	}
+
+	// CountPendingDeliveries: del_retry (pending), del_deferred (pending), del_sending (sending) => 3 for Alice, 1 for Bob.
+	if pendA, err := ra.CountPendingDeliveries(ctx); err != nil || pendA != 3 {
+		t.Fatalf("alice CountPendingDeliveries = %d, err=%v, want 3", pendA, err)
+	}
+	if pendB, err := rb.CountPendingDeliveries(ctx); err != nil || pendB != 1 {
+		t.Fatalf("bob CountPendingDeliveries = %d, err=%v, want 1", pendB, err)
+	}
+
+	// CountUserDeliveriesSince(since): del_at_since (attempts=1), del_retry (attempts=1), del_failed (attempts=1) => 3 for Alice, 1 for Bob.
+	// Excludes del_old_att (updated_at < since), del_deferred (attempts=0), del_sending (attempts=0).
+	if cntA, err := ra.CountUserDeliveriesSince(ctx, since); err != nil || cntA != 3 {
+		t.Fatalf("alice CountUserDeliveriesSince = %d, err=%v, want 3", cntA, err)
+	}
+	if cntB, err := rb.CountUserDeliveriesSince(ctx, since); err != nil || cntB != 1 {
+		t.Fatalf("bob CountUserDeliveriesSince = %d, err=%v, want 1", cntB, err)
+	}
+	// Just 1ms after `since` excludes `del_at_since`.
+	if cntAfter, err := ra.CountUserDeliveriesSince(ctx, since.Add(time.Millisecond)); err != nil || cntAfter != 2 {
+		t.Fatalf("alice CountUserDeliveriesSince(since+1ms) = %d, err=%v, want 2", cntAfter, err)
+	}
+}
+
+func TestClaimDueDeliveriesEligibilityAndConcurrencyCaps(t *testing.T) {
+	d, clk := openTest(t)
+
+	setupUser := func(sorting bool) (User, *UserRepo, WorkflowVersion) {
+		t.Helper()
+		u := newUser(t, d)
+		r := d.ForUser(u.ID)
+		if sorting {
+			if err := r.SetSortingEnabled(ctx, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := r.SetDryRunOnly(ctx, false); err != nil {
+			t.Fatal(err)
+		}
+		v := publish(t, r, irWithNodes("a"))
+		return u, r, v
+	}
+
+	alice, ra, va := setupUser(true)
+	_, rb, vb := setupUser(true)
+	_, rNoSort, vNoSort := setupUser(false)
+	uNoRBAC, rNoRBAC, vNoRBAC := setupUser(true)
+	// Force in_rbac_group=0 while keeping sorting_enabled=1 to test in_rbac_group gate independently.
+	if _, err := d.exec(ctx, `UPDATE users SET in_rbac_group = 0 WHERE id = ?`, uNoRBAC.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	mkConn := func(r *UserRepo, name string) IntegrationConnection {
+		t.Helper()
+		c, err := r.CreateConnection(ctx, CreateConnectionInput{
+			Provider:          "slack",
+			Name:              name,
+			ConfigJSON:        []byte(`{"ch":"#` + name + `"}`),
+			SecretsCiphertext: []byte("sec-" + name),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	// Ineligible users and connections.
+	cNoSort := mkConn(rNoSort, "nosort")
+	seedDeliveryViaComplete(t, rNoSort, vNoSort.ID, "m-nosort", []NewIntegrationDelivery{
+		{ID: "del_nosort", NodeID: "n1", ConnectionID: cNoSort.ID, PayloadCiphertext: []byte("p")},
+	})
+	cNoRBAC := mkConn(rNoRBAC, "norbac")
+	seedDeliveryViaComplete(t, rNoRBAC, vNoRBAC.ID, "m-norbac", []NewIntegrationDelivery{
+		{ID: "del_norbac", NodeID: "n1", ConnectionID: cNoRBAC.ID, PayloadCiphertext: []byte("p")},
+	})
+
+	// Alice has 3 active connections + 1 paused + 1 deleted.
+	ca1, ca2, ca3 := mkConn(ra, "a1"), mkConn(ra, "a2"), mkConn(ra, "a3")
+	caPaused := mkConn(ra, "apaused")
+	if err := ra.SetConnectionStatus(ctx, caPaused.ID, ConnPaused, false); err != nil {
+		t.Fatal(err)
+	}
+	caDeleted := mkConn(ra, "adeleted")
+	seedDeliveryViaComplete(t, ra, va.ID, "m-paused", []NewIntegrationDelivery{
+		{ID: "del_paused_conn", NodeID: "n1", ConnectionID: caPaused.ID, PayloadCiphertext: []byte("p")},
+		{ID: "del_future", NodeID: "n2", ConnectionID: ca1.ID, PayloadCiphertext: []byte("p")},
+	})
+	if err := d.MarkDeliveryDeferred(ctx, "del_future", clk.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// Seed a pending delivery on caDeleted BEFORE soft-deleting caDeleted so we verify ClaimDueDeliveries skips deleted connections.
+	seedDeliveryViaComplete(t, ra, va.ID, "m-delconn", []NewIntegrationDelivery{
+		{ID: "del_deleted_conn", NodeID: "n1", ConnectionID: caDeleted.ID, PayloadCiphertext: []byte("p")},
+	})
+	if err := ra.SoftDeleteConnection(ctx, caDeleted.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Currently nothing is eligible -> ClaimDueDeliveries returns 0.
+	if none, err := d.ClaimDueDeliveries(ctx, 10); err != nil || len(none) != 0 {
+		t.Fatalf("expected 0 eligible deliveries, got %+v err=%v", none, err)
+	}
+	// limit <= 0 returns empty without error.
+	if zero, err := d.ClaimDueDeliveries(ctx, 0); err != nil || len(zero) != 0 {
+		t.Fatalf("ClaimDueDeliveries(0) = %+v, err=%v", zero, err)
+	}
+
+	// Per-connection cap (<= 1 in-flight per connection_id): 3 due deliveries on ca1 -> claims only 1.
+	seedDeliveryViaComplete(t, ra, va.ID, "m-ca1-1", []NewIntegrationDelivery{{ID: "del_ca1_1", NodeID: "n1", ConnectionID: ca1.ID, PayloadCiphertext: []byte("p1")}})
+	seedDeliveryViaComplete(t, ra, va.ID, "m-ca1-2", []NewIntegrationDelivery{{ID: "del_ca1_2", NodeID: "n1", ConnectionID: ca1.ID, PayloadCiphertext: []byte("p2")}})
+	seedDeliveryViaComplete(t, ra, va.ID, "m-ca1-3", []NewIntegrationDelivery{{ID: "del_ca1_3", NodeID: "n1", ConnectionID: ca1.ID, PayloadCiphertext: []byte("p3")}})
+
+	batch1, err := d.ClaimDueDeliveries(ctx, 10)
+	if err != nil || len(batch1) != 1 {
+		t.Fatalf("same-connection batch1 = %d (%+v), err=%v, want 1", len(batch1), batch1, err)
+	}
+	got := batch1[0]
+	if got.Delivery.ConnectionID != ca1.ID || got.Delivery.Status != DeliverySending || len(got.Delivery.PayloadCiphertext) == 0 ||
+		got.Connection.ID != ca1.ID || got.Connection.UserID != alice.ID || got.Connection.Provider != "slack" ||
+		!bytes.Equal(got.Connection.SecretsCiphertext, []byte("sec-a1")) || got.Connection.Status != ConnActive {
+		t.Fatalf("ClaimedDelivery fields incomplete: %+v", got)
+	}
+	// Calling again while that 1 is still sending claims 0 for ca1.
+	if again, err := d.ClaimDueDeliveries(ctx, 10); err != nil || len(again) != 0 {
+		t.Fatalf("second claim while ca1 in-flight = %+v, err=%v, want 0", again, err)
+	}
+
+	// Per-user cap (<= 2 in-flight per user_id): ca1 already has 1 sending; add due deliveries on ca2 and ca3.
+	// ClaimDueDeliveries must count the already-sending row and claim only 1 more for Alice (bringing Alice to 2).
+	seedDeliveryViaComplete(t, ra, va.ID, "m-ca2-1", []NewIntegrationDelivery{{ID: "del_ca2_1", NodeID: "n1", ConnectionID: ca2.ID, PayloadCiphertext: []byte("p")}})
+	seedDeliveryViaComplete(t, ra, va.ID, "m-ca3-1", []NewIntegrationDelivery{{ID: "del_ca3_1", NodeID: "n1", ConnectionID: ca3.ID, PayloadCiphertext: []byte("p")}})
+
+	batch2, err := d.ClaimDueDeliveries(ctx, 10)
+	if err != nil || len(batch2) != 1 {
+		t.Fatalf("with 1 already sending for alice, batch2 = %d (%+v), err=%v, want 1", len(batch2), batch2, err)
+	}
+	if batch2[0].Delivery.ConnectionID == ca1.ID {
+		t.Fatalf("batch2 must not claim a second delivery on ca1: %+v", batch2[0])
+	}
+	// Alice is now at 2 in-flight -> claiming again returns 0 for Alice even though ca3 (or ca2) has a due delivery.
+	if atCap, err := d.ClaimDueDeliveries(ctx, 10); err != nil || len(atCap) != 0 {
+		t.Fatalf("alice at cap 2 claimed %+v, err=%v, want 0", atCap, err)
+	}
+
+	// Meanwhile Bob has 3 active connections with due deliveries -> Bob gets 2 (within a single batch) despite Alice being at cap!
+	cb1, cb2, cb3 := mkConn(rb, "b1"), mkConn(rb, "b2"), mkConn(rb, "b3")
+	seedDeliveryViaComplete(t, rb, vb.ID, "m-cb1", []NewIntegrationDelivery{{ID: "del_cb1", NodeID: "n1", ConnectionID: cb1.ID, PayloadCiphertext: []byte("p")}})
+	seedDeliveryViaComplete(t, rb, vb.ID, "m-cb2", []NewIntegrationDelivery{{ID: "del_cb2", NodeID: "n1", ConnectionID: cb2.ID, PayloadCiphertext: []byte("p")}})
+	seedDeliveryViaComplete(t, rb, vb.ID, "m-cb3", []NewIntegrationDelivery{{ID: "del_cb3", NodeID: "n1", ConnectionID: cb3.ID, PayloadCiphertext: []byte("p")}})
+
+	batchBob, err := d.ClaimDueDeliveries(ctx, 10)
+	if err != nil || len(batchBob) != 2 {
+		t.Fatalf("bob single-batch cap = %d (%+v), err=%v, want 2", len(batchBob), batchBob, err)
+	}
+	if batchBob[0].Delivery.ConnectionID == batchBob[1].Delivery.ConnectionID {
+		t.Fatalf("bob claimed 2 deliveries on same connection: %+v", batchBob)
+	}
+
+	// Complete Alice's 2 in-flight deliveries and Bob's 2 in-flight deliveries, then test `limit`.
+	if err := d.MarkDeliveryDelivered(ctx, batch1[0].Delivery.ID, "https://ok/1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.MarkDeliveryDelivered(ctx, batch2[0].Delivery.ID, "https://ok/2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.MarkDeliveryDelivered(ctx, batchBob[0].Delivery.ID, "https://ok/3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.MarkDeliveryDelivered(ctx, batchBob[1].Delivery.ID, "https://ok/4"); err != nil {
+		t.Fatal(err)
+	}
+	// Now Alice has due deliveries on ca1 and one of ca2/ca3 (>=2), Bob has 1 remaining -> limit=2 returns exactly 2.
+	limited, err := d.ClaimDueDeliveries(ctx, 2)
+	if err != nil || len(limited) != 2 {
+		t.Fatalf("ClaimDueDeliveries(limit=2) = %d, err=%v, want 2", len(limited), err)
+	}
+
+	// Advancing clock to exact future next_attempt_at makes del_future claimable once ca1 slot opens.
+	for _, cl := range limited {
+		if err := d.MarkDeliveryDelivered(ctx, cl.Delivery.ID, "https://ok/x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Drain remaining due deliveries before advancing clock.
+	for {
+		rem, err := d.ClaimDueDeliveries(ctx, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rem) == 0 {
+			break
+		}
+		for _, cl := range rem {
+			if err := d.MarkDeliveryDelivered(ctx, cl.Delivery.ID, "https://ok/drain"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	clk.Advance(time.Minute)
+	futureBatch, err := d.ClaimDueDeliveries(ctx, 10)
+	if err != nil || len(futureBatch) != 1 || futureBatch[0].Delivery.ID != "del_future" {
+		t.Fatalf("expected del_future claimed at exact next_attempt_at, got %+v err=%v", futureBatch, err)
+	}
+}
+
+func TestDeliveryLifecycleAndConnectionErrors(t *testing.T) {
+	d, clk := openTest(t)
+	alice := newUser(t, d)
+	ra := d.ForUser(alice.ID)
+	if err := ra.SetSortingEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := ra.SetDryRunOnly(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	va := publish(t, ra, irWithNodes("a"))
+	conn, err := ra.CreateConnection(ctx, CreateConnectionInput{Provider: "slack", Name: "Ops", SecretsCiphertext: []byte("sec")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. MarkDeliveryDeferred: resets to pending + next_attempt_at without incrementing attempts or touching connection errors.
+	dec1 := seedDeliveryViaComplete(t, ra, va.ID, "m-1", []NewIntegrationDelivery{
+		{ID: "del_1", NodeID: "n1", ConnectionID: conn.ID, PayloadCiphertext: []byte("ct-1")},
+	})
+	if _, err := d.RecordConnectionError(ctx, conn.ID, "prior err", 5); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := d.ClaimDueDeliveries(ctx, 1)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim del_1: %+v, %v", claimed, err)
+	}
+	deferUntil := clk.Now().Add(10 * time.Minute)
+	if err := d.MarkDeliveryDeferred(ctx, "del_1", deferUntil); err != nil {
+		t.Fatalf("MarkDeliveryDeferred: %v", err)
+	}
+	dels, _ := ra.ListDeliveriesForDecisions(ctx, []int64{dec1.ID})
+	if len(dels[dec1.ID]) != 1 || dels[dec1.ID][0].Status != DeliveryPending || dels[dec1.ID][0].Attempts != 0 ||
+		!dels[dec1.ID][0].NextAttemptAt.Equal(deferUntil) || !bytes.Equal(dels[dec1.ID][0].PayloadCiphertext, []byte("ct-1")) {
+		t.Fatalf("after MarkDeliveryDeferred: %+v", dels[dec1.ID])
+	}
+	if c, _ := ra.GetConnection(ctx, conn.ID); c.ConsecutiveErrors != 1 || c.LastError != "prior err" {
+		t.Fatalf("MarkDeliveryDeferred must not modify connection errors: %+v", c)
+	}
+
+	// 2. MarkDeliveryRetry: pending, attempts+1, retains payload_ciphertext, stores last_error.
+	clk.Advance(10 * time.Minute)
+	if cl, err := d.ClaimDueDeliveries(ctx, 1); err != nil || len(cl) != 1 || cl[0].Delivery.ID != "del_1" {
+		t.Fatalf("ClaimDueDeliveries(del_1 retry) = %+v, err=%v", cl, err)
+	}
+	retryAt := clk.Now().Add(5 * time.Minute)
+	if err := d.MarkDeliveryRetry(ctx, "del_1", retryAt, "502 bad gateway"); err != nil {
+		t.Fatalf("MarkDeliveryRetry: %v", err)
+	}
+	dels, _ = ra.ListDeliveriesForDecisions(ctx, []int64{dec1.ID})
+	if dels[dec1.ID][0].Status != DeliveryPending || dels[dec1.ID][0].Attempts != 1 ||
+		dels[dec1.ID][0].LastError != "502 bad gateway" || !dels[dec1.ID][0].NextAttemptAt.Equal(retryAt) ||
+		!bytes.Equal(dels[dec1.ID][0].PayloadCiphertext, []byte("ct-1")) {
+		t.Fatalf("after MarkDeliveryRetry: %+v", dels[dec1.ID][0])
+	}
+
+	// 3. MarkDeliveryDelivered: delivered, attempts+1, wipes payload_ciphertext (INV-2), stores external_url, clears last_error & connection errors.
+	clk.Advance(5 * time.Minute)
+	if cl, err := d.ClaimDueDeliveries(ctx, 1); err != nil || len(cl) != 1 || cl[0].Delivery.ID != "del_1" {
+		t.Fatalf("ClaimDueDeliveries(del_1 deliver) = %+v, err=%v", cl, err)
+	}
+	if err := d.MarkDeliveryDelivered(ctx, "del_1", "https://slack.example/archives/C1/p123"); err != nil {
+		t.Fatalf("MarkDeliveryDelivered: %v", err)
+	}
+	dels, _ = ra.ListDeliveriesForDecisions(ctx, []int64{dec1.ID})
+	dl1 := dels[dec1.ID][0]
+	if dl1.Status != DeliveryDelivered || dl1.Attempts != 2 || len(dl1.PayloadCiphertext) != 0 ||
+		dl1.ExternalURL != "https://slack.example/archives/C1/p123" || dl1.LastError != "" {
+		t.Fatalf("after MarkDeliveryDelivered: %+v", dl1)
+	}
+	var rawPayloadLen int
+	d.sql.QueryRowContext(ctx, `SELECT length(payload_ciphertext) FROM integration_deliveries WHERE id = 'del_1'`).Scan(&rawPayloadLen)
+	if rawPayloadLen != 0 {
+		t.Fatalf("MarkDeliveryDelivered must wipe payload_ciphertext in DB, got len=%d", rawPayloadLen)
+	}
+	if c, _ := ra.GetConnection(ctx, conn.ID); c.ConsecutiveErrors != 0 || c.LastError != "" {
+		t.Fatalf("MarkDeliveryDelivered must reset connection errors, got %+v", c)
+	}
+
+	// 4. MarkDeliveryFailed: failed, attempts+1, wipes payload_ciphertext (INV-2), sets last_error.
+	dec2 := seedDeliveryViaComplete(t, ra, va.ID, "m-2", []NewIntegrationDelivery{
+		{ID: "del_2", NodeID: "n1", ConnectionID: conn.ID, PayloadCiphertext: []byte("ct-2")},
+	})
+	if err := d.MarkDeliveryFailed(ctx, "del_2", "401 unauthorized"); err != nil {
+		t.Fatalf("MarkDeliveryFailed: %v", err)
+	}
+	dels2, _ := ra.ListDeliveriesForDecisions(ctx, []int64{dec2.ID})
+	dl2 := dels2[dec2.ID][0]
+	if dl2.Status != DeliveryFailed || dl2.Attempts != 1 || len(dl2.PayloadCiphertext) != 0 || dl2.LastError != "401 unauthorized" {
+		t.Fatalf("after MarkDeliveryFailed: %+v", dl2)
+	}
+	d.sql.QueryRowContext(ctx, `SELECT length(payload_ciphertext) FROM integration_deliveries WHERE id = 'del_2'`).Scan(&rawPayloadLen)
+	if rawPayloadLen != 0 {
+		t.Fatalf("MarkDeliveryFailed must wipe payload_ciphertext in DB, got len=%d", rawPayloadLen)
+	}
+
+	// Missing delivery ID returns ErrNotFound for all transition methods.
+	if err := d.MarkDeliveryDelivered(ctx, "del_missing", "https://x"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("MarkDeliveryDelivered missing = %v, want ErrNotFound", err)
+	}
+	if err := d.MarkDeliveryDeferred(ctx, "del_missing", clk.Now()); !errors.Is(err, ErrNotFound) {
+		t.Errorf("MarkDeliveryDeferred missing = %v, want ErrNotFound", err)
+	}
+	if err := d.MarkDeliveryRetry(ctx, "del_missing", clk.Now(), "err"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("MarkDeliveryRetry missing = %v, want ErrNotFound", err)
+	}
+	if err := d.MarkDeliveryFailed(ctx, "del_missing", "err"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("MarkDeliveryFailed missing = %v, want ErrNotFound", err)
+	}
+
+	// 5. RecordConnectionError auto-pause threshold, already-paused, deleted, threshold<=0, missing.
+	paused, err := d.RecordConnectionError(ctx, conn.ID, "err1", 3)
+	if err != nil || paused {
+		t.Fatalf("err1: paused=%v err=%v", paused, err)
+	}
+	paused, err = d.RecordConnectionError(ctx, conn.ID, "err2", 3)
+	if err != nil || paused {
+		t.Fatalf("err2: paused=%v err=%v", paused, err)
+	}
+	paused, err = d.RecordConnectionError(ctx, conn.ID, "err3", 3)
+	if err != nil || !paused {
+		t.Fatalf("err3 at threshold: paused=%v err=%v, want true", paused, err)
+	}
+	if c, _ := ra.GetConnection(ctx, conn.ID); c.Status != ConnPaused || c.ConsecutiveErrors != 3 || c.LastError != "err3" {
+		t.Fatalf("after auto-pause: %+v", c)
+	}
+	// Already paused: does not report newly paused.
+	paused, err = d.RecordConnectionError(ctx, conn.ID, "err4", 3)
+	if err != nil || paused {
+		t.Fatalf("err4 while already paused: paused=%v err=%v, want false", paused, err)
+	}
+	if c, _ := ra.GetConnection(ctx, conn.ID); c.Status != ConnPaused || c.ConsecutiveErrors != 4 {
+		t.Fatalf("after err4: %+v", c)
+	}
+	// Threshold <= 0 never auto-pauses.
+	cNoPause, _ := ra.CreateConnection(ctx, CreateConnectionInput{Provider: "webhook", Name: "NoPause", SecretsCiphertext: []byte("s")})
+	if paused, err := d.RecordConnectionError(ctx, cNoPause.ID, "e1", 0); err != nil || paused {
+		t.Fatalf("threshold 0: paused=%v err=%v", paused, err)
+	}
+	if c, _ := ra.GetConnection(ctx, cNoPause.ID); c.Status != ConnActive || c.ConsecutiveErrors != 1 {
+		t.Fatalf("threshold 0 mutated status: %+v", c)
+	}
+	// Deleted connection stays deleted.
+	if err := ra.SoftDeleteConnection(ctx, cNoPause.ID); err != nil {
+		t.Fatal(err)
+	}
+	if paused, err := d.RecordConnectionError(ctx, cNoPause.ID, "e2", 1); err != nil || paused {
+		t.Fatalf("deleted conn RecordConnectionError: paused=%v err=%v", paused, err)
+	}
+	if c, _ := ra.GetConnection(ctx, cNoPause.ID); c.Status != ConnDeleted {
+		t.Fatalf("deleted conn status changed to %s", c.Status)
+	}
+	if _, err := d.RecordConnectionError(ctx, "conn_missing", "e", 3); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("RecordConnectionError missing = %v, want ErrNotFound", err)
+	}
+
+	// 6. ResetOrphanedSendingDeliveries resets sending rows without disturbing future pending or terminal rows.
+	if err := ra.SetConnectionStatus(ctx, conn.ID, ConnActive, true); err != nil {
+		t.Fatal(err)
+	}
+	dec3 := seedDeliveryViaComplete(t, ra, va.ID, "m-orphan", []NewIntegrationDelivery{
+		{ID: "del_orphan", NodeID: "n1", ConnectionID: conn.ID, PayloadCiphertext: []byte("ct-orphan")},
+		{ID: "del_future_keep", NodeID: "n2", ConnectionID: conn.ID, PayloadCiphertext: []byte("ct-future")},
+	})
+	futureAt := clk.Now().Add(3 * time.Hour)
+	if err := d.MarkDeliveryDeferred(ctx, "del_future_keep", futureAt); err != nil {
+		t.Fatal(err)
+	}
+	if cl, err := d.ClaimDueDeliveries(ctx, 10); err != nil || len(cl) != 1 || cl[0].Delivery.ID != "del_orphan" {
+		t.Fatalf("claim orphan = %+v, err=%v", cl, err)
+	}
+	clk.Advance(2 * time.Minute)
+	resetCount, err := d.ResetOrphanedSendingDeliveries(ctx)
+	if err != nil || resetCount != 1 {
+		t.Fatalf("ResetOrphanedSendingDeliveries = %d, err=%v, want 1", resetCount, err)
+	}
+	dels3, _ := ra.ListDeliveriesForDecisions(ctx, []int64{dec3.ID})
+	byID3 := map[string]IntegrationDelivery{}
+	for _, dl := range dels3[dec3.ID] {
+		byID3[dl.ID] = dl
+	}
+	if byID3["del_orphan"].Status != DeliveryPending || !byID3["del_orphan"].NextAttemptAt.Equal(clk.Now()) ||
+		byID3["del_orphan"].Attempts != 0 || !bytes.Equal(byID3["del_orphan"].PayloadCiphertext, []byte("ct-orphan")) {
+		t.Fatalf("reset orphan = %+v", byID3["del_orphan"])
+	}
+	if byID3["del_future_keep"].Status != DeliveryPending || !byID3["del_future_keep"].NextAttemptAt.Equal(futureAt) {
+		t.Fatalf("future pending row disturbed by reset: %+v", byID3["del_future_keep"])
+	}
+	// Reset orphan is immediately claimable again.
+	if cl, err := d.ClaimDueDeliveries(ctx, 10); err != nil || len(cl) != 1 || cl[0].Delivery.ID != "del_orphan" {
+		t.Fatalf("reclaim after reset = %+v, err=%v", cl, err)
+	}
+
+	// 7. ScrubExpiredDeliveryPayloads skips status='sending' rows, wipes expired pending payloads
+	// and transitions them to failed with last_error='delivery payload expired', keeps fresh rows,
+	// and ignores already-empty rows (INV-2).
+	clk.Advance(23 * time.Hour)
+	decFresh := seedDeliveryViaComplete(t, ra, va.ID, "m-fresh-ttl", []NewIntegrationDelivery{
+		{ID: "del_fresh_ttl", NodeID: "n1", ConnectionID: conn.ID, PayloadCiphertext: []byte("ct-fresh")},
+	})
+	clk.Advance(2 * time.Hour) // del_orphan (sending) & del_future_keep (pending) are 25h old; del_fresh_ttl is 2h old.
+	scrubbed, err := d.ScrubExpiredDeliveryPayloads(ctx, DeliveryPayloadTTL)
+	if err != nil || scrubbed != 1 {
+		t.Fatalf("ScrubExpiredDeliveryPayloads = %d, err=%v, want 1 (only pending del_future_keep)", scrubbed, err)
+	}
+	// Second immediate run returns 0 because empty/sending rows are skipped.
+	if scrubbed2, err := d.ScrubExpiredDeliveryPayloads(ctx, DeliveryPayloadTTL); err != nil || scrubbed2 != 0 {
+		t.Fatalf("second ScrubExpiredDeliveryPayloads = %d, err=%v, want 0", scrubbed2, err)
+	}
+	dels3After, _ := ra.ListDeliveriesForDecisions(ctx, []int64{dec3.ID, decFresh.ID})
+	byID3After := map[string]IntegrationDelivery{}
+	for _, dl := range dels3After[dec3.ID] {
+		byID3After[dl.ID] = dl
+	}
+	if dl := byID3After["del_orphan"]; dl.Status != DeliverySending || !bytes.Equal(dl.PayloadCiphertext, []byte("ct-orphan")) {
+		t.Fatalf("sending row must be excluded from payload scrub: %+v", dl)
+	}
+	if dl := byID3After["del_future_keep"]; dl.Status != DeliveryFailed || len(dl.PayloadCiphertext) != 0 || dl.LastError != "delivery payload expired" {
+		t.Fatalf("expired pending row must fail with wiped payload and expired error: %+v", dl)
+	}
+	if len(dels3After[decFresh.ID]) != 1 || dels3After[decFresh.ID][0].Status != DeliveryPending || !bytes.Equal(dels3After[decFresh.ID][0].PayloadCiphertext, []byte("ct-fresh")) {
+		t.Fatalf("fresh delivery payload must remain pending and intact: %+v", dels3After[decFresh.ID])
+	}
+
+	// 8. SoftDeleteConnection atomically wipes connection secrets/config and fails+wipes pending deliveries without disturbing delivered ones.
+	cSoftDel, err := ra.CreateConnection(ctx, CreateConnectionInput{Provider: "webhook", Name: "ToDelete", ConfigJSON: []byte(`{"origin":"https://hooks.example.com"}`), SecretsCiphertext: []byte("top-secret")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decSoftDel := seedDeliveryViaComplete(t, ra, va.ID, "m-softdel", []NewIntegrationDelivery{
+		{ID: "del_softdel_pend", NodeID: "n1", ConnectionID: cSoftDel.ID, PayloadCiphertext: []byte("ct-pend")},
+		{ID: "del_softdel_done", NodeID: "n2", ConnectionID: cSoftDel.ID, PayloadCiphertext: []byte("ct-done")},
+	})
+	if err := d.MarkDeliveryDelivered(ctx, "del_softdel_done", "https://hooks.example.com/ok"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ra.SoftDeleteConnection(ctx, cSoftDel.ID); err != nil {
+		t.Fatalf("SoftDeleteConnection: %v", err)
+	}
+	deletedConn, err := ra.GetConnection(ctx, cSoftDel.ID)
+	if err != nil || deletedConn.Status != ConnDeleted || len(deletedConn.SecretsCiphertext) != 0 || string(deletedConn.ConfigJSON) != "{}" {
+		t.Fatalf("soft-deleted connection = %+v, err=%v", deletedConn, err)
+	}
+	delsSoft, _ := ra.ListDeliveriesForDecisions(ctx, []int64{decSoftDel.ID})
+	byIDSoft := map[string]IntegrationDelivery{}
+	for _, dl := range delsSoft[decSoftDel.ID] {
+		byIDSoft[dl.ID] = dl
+	}
+	if dl := byIDSoft["del_softdel_pend"]; dl.Status != DeliveryFailed || len(dl.PayloadCiphertext) != 0 || dl.LastError != "connection deleted" {
+		t.Fatalf("pending delivery after SoftDeleteConnection = %+v, want failed/empty/'connection deleted'", dl)
+	}
+	if dl := byIDSoft["del_softdel_done"]; dl.Status != DeliveryDelivered || dl.ExternalURL != "https://hooks.example.com/ok" {
+		t.Fatalf("delivered row disturbed by SoftDeleteConnection: %+v", dl)
+	}
+}
+
+func TestPublishAndActivateConnectionOwnershipGate(t *testing.T) {
+	d, _ := openTest(t)
+	alice := newUser(t, d)
+	bob := newUser(t, d)
+	ra, rb := d.ForUser(alice.ID), d.ForUser(bob.ID)
+
+	cActive, err := ra.CreateConnection(ctx, CreateConnectionInput{Provider: "slack", Name: "Active", SecretsCiphertext: []byte("s1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cPaused, err := ra.CreateConnection(ctx, CreateConnectionInput{Provider: "jira", Name: "Paused", SecretsCiphertext: []byte("s2")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ra.SetConnectionStatus(ctx, cPaused.ID, ConnPaused, false); err != nil {
+		t.Fatal(err)
+	}
+	cDeleted, err := ra.CreateConnection(ctx, CreateConnectionInput{Provider: "webhook", Name: "Deleted", SecretsCiphertext: []byte("s3")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ra.SoftDeleteConnection(ctx, cDeleted.ID); err != nil {
+		t.Fatal(err)
+	}
+	cBob, err := rb.CreateConnection(ctx, CreateConnectionInput{Provider: "slack", Name: "Bob", SecretsCiphertext: []byte("sb")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// PublishDraft succeeds with own active connection.
+	v1 := publish(t, ra, irWithIntegration(cActive.ID))
+	// PublishDraft succeeds with own paused connection (non-deleted).
+	v2 := publish(t, ra, irWithIntegration(cPaused.ID))
+	if act, err := ra.ActiveVersion(ctx); err != nil || act.ID != v2.ID {
+		t.Fatalf("active version = %+v, err=%v, want v2=%d", act, err, v2.ID)
+	}
+
+	// PublishDraft rejects missing, other-user, soft-deleted, and mixed invalid connection refs while keeping v2 active.
+	for name, irBytes := range map[string][]byte{
+		"missing":       irWithIntegration("conn_missing"),
+		"other_user":    irWithIntegration(cBob.ID),
+		"soft_deleted":  irWithIntegration(cDeleted.ID),
+		"mixed_invalid": irWithIntegration(cActive.ID, cBob.ID),
+	} {
+		t.Run("publish_"+name, func(t *testing.T) {
+			dr, err := ra.Draft(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rev, err := ra.SaveDraft(ctx, dr.Revision, irBytes, "bad ref "+name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ra.PublishDraft(ctx, rev); !errors.Is(err, ErrInvalidConnectionRef) {
+				t.Fatalf("PublishDraft(%s) err = %v, want ErrInvalidConnectionRef", name, err)
+			}
+			if act, err := ra.ActiveVersion(ctx); err != nil || act.ID != v2.ID {
+				t.Fatalf("active version changed after failed publish(%s): got %+v, want %d", name, act, v2.ID)
+			}
+		})
+	}
+
+	// ActivateVersion succeeds while v1's connection is still non-deleted.
+	if err := ra.ActivateVersion(ctx, v1.ID); err != nil {
+		t.Fatalf("ActivateVersion(v1) while active: %v", err)
+	}
+	if err := ra.ActivateVersion(ctx, v2.ID); err != nil {
+		t.Fatalf("ActivateVersion(v2) while paused: %v", err)
+	}
+
+	// Soft-deleting cActive makes activating v1 fail with ErrInvalidConnectionRef, leaving v2 active.
+	if err := ra.SoftDeleteConnection(ctx, cActive.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := ra.ActivateVersion(ctx, v1.ID); !errors.Is(err, ErrInvalidConnectionRef) {
+		t.Fatalf("ActivateVersion(v1) after soft-delete err = %v, want ErrInvalidConnectionRef", err)
+	}
+	if act, err := ra.ActiveVersion(ctx); err != nil || act.ID != v2.ID {
+		t.Fatalf("active version changed after failed ActivateVersion: got %+v, want %d", act, v2.ID)
+	}
+}
+
+func TestSetDryRunOnlyAdvancesEnabledAt(t *testing.T) {
+	d, clk := openTest(t)
+
+	// Case 1: user enables sorting in shadow mode at T1, then leaves shadow mode at T2.
+	u1 := newUser(t, d)
+	r1 := d.ForUser(u1.ID)
+	t1 := clk.Now()
+	if err := r1.SetSortingEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := r1.User(ctx)
+	if !got.DryRunOnly || !got.EnabledAt.Equal(t1) {
+		t.Fatalf("at T1: %+v", got)
+	}
+
+	clk.Advance(2 * time.Hour)
+	t2 := clk.Now()
+	if err := r1.SetDryRunOnly(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = r1.User(ctx)
+	if got.DryRunOnly || !got.EnabledAt.Equal(t2) {
+		t.Fatalf("1->0 must advance enabled_at to T2 (%v), got %+v", t2, got)
+	}
+
+	// Calling SetDryRunOnly(false) when already 0 MUST NOT change enabled_at.
+	clk.Advance(3 * time.Hour)
+	if err := r1.SetDryRunOnly(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = r1.User(ctx)
+	if got.DryRunOnly || !got.EnabledAt.Equal(t2) {
+		t.Fatalf("0->0 must keep enabled_at at T2 (%v), got %+v", t2, got)
+	}
+
+	// Returning to shadow mode (0->1) preserves enabled_at; leaving again (1->0) advances enabled_at.
+	if err := r1.SetDryRunOnly(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = r1.User(ctx)
+	if !got.DryRunOnly || !got.EnabledAt.Equal(t2) {
+		t.Fatalf("0->1 must preserve enabled_at T2 (%v), got %+v", t2, got)
+	}
+	clk.Advance(time.Hour)
+	t4 := clk.Now()
+	if err := r1.SetDryRunOnly(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = r1.User(ctx)
+	if got.DryRunOnly || !got.EnabledAt.Equal(t4) {
+		t.Fatalf("second 1->0 must advance enabled_at to T4 (%v), got %+v", t4, got)
+	}
+
+	// Case 2: user with NULL enabled_at leaving shadow mode sets enabled_at to now.
+	u2 := newUser(t, d)
+	r2 := d.ForUser(u2.ID)
+	if err := r2.SetDryRunOnly(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	got2, _ := r2.User(ctx)
+	if got2.DryRunOnly || !got2.EnabledAt.Equal(t4) {
+		t.Fatalf("NULL enabled_at 1->0 must set enabled_at to %v, got %+v", t4, got2)
+	}
+}
+
+func TestPruneIntegrationDeliveries(t *testing.T) {
+	d, clk := openTest(t)
+	u := newUser(t, d)
+	r := d.ForUser(u.ID)
+	v := publish(t, r, irWithNodes("a"))
+	conn, err := r.CreateConnection(ctx, CreateConnectionInput{Provider: "slack", Name: "Ops", SecretsCiphertext: []byte("s")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldMs := clk.Now().Add(-15 * 24 * time.Hour).UnixMilli()
+	freshMs := clk.Now().Add(-13 * 24 * time.Hour).UnixMilli()
+
+	// Seed 1 old decision + 1 fresh decision, plus > pruneChunkSize old deliveries across both
+	// (including old deliveries attached to the old decision so cascade ordering is tested)
+	// and 2 fresh deliveries that must survive.
+	var oldDecID, freshDecID int64
+	if err := d.sql.QueryRowContext(ctx, `INSERT INTO decisions (user_id, immutable_msg_id, workflow_version_id, decided_at) VALUES (?, 'd-old', ?, ?) RETURNING id`,
+		u.ID, v.ID, oldMs).Scan(&oldDecID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.sql.QueryRowContext(ctx, `INSERT INTO decisions (user_id, immutable_msg_id, workflow_version_id, decided_at) VALUES (?, 'd-fresh', ?, ?) RETURNING id`,
+		u.ID, v.ID, freshMs).Scan(&freshDecID); err != nil {
+		t.Fatal(err)
+	}
+
+	const oldDelCount = pruneChunkSize + 15
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < oldDelCount; i++ {
+		decID := oldDecID
+		if i%2 == 1 {
+			decID = freshDecID
+		}
+		status := "delivered"
+		if i%3 == 0 {
+			status = "failed"
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO integration_deliveries (id, user_id, decision_id, immutable_msg_id, workflow_version_id, node_id, connection_id, payload_ciphertext, status, attempts, next_attempt_at, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, 'n1', ?, x'', ?, 1, ?, ?, ?)`,
+			fmt.Sprintf("del_old_%04d", i), u.ID, decID, fmt.Sprintf("msg-old-%04d", i), v.ID, conn.ID, status, oldMs, oldMs, oldMs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO integration_deliveries (id, user_id, decision_id, immutable_msg_id, workflow_version_id, node_id, connection_id, payload_ciphertext, status, attempts, next_attempt_at, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, 'n1', ?, x'01', 'pending', 0, ?, ?, ?)`,
+			fmt.Sprintf("del_fresh_%d", i), u.ID, freshDecID, fmt.Sprintf("msg-fresh-%d", i), v.ID, conn.ID, freshMs, freshMs, freshMs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := d.Prune(ctx)
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if res.Deliveries != oldDelCount {
+		t.Fatalf("PruneResult.Deliveries = %d, want %d (full res=%+v)", res.Deliveries, oldDelCount, res)
+	}
+	if res.Decisions != 1 {
+		t.Fatalf("PruneResult.Decisions = %d, want 1", res.Decisions)
+	}
+	var left int
+	d.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM integration_deliveries`).Scan(&left)
+	if left != 2 {
+		t.Fatalf("expected 2 fresh deliveries preserved, got %d", left)
+	}
+}
+
+func TestAdminMetricsIntegrationDeliveries(t *testing.T) {
+	d, clk := openTest(t)
+	alice := newUser(t, d)
+	bob := newUser(t, d)
+	carol := newUser(t, d)
+	ra, rb := d.ForUser(alice.ID), d.ForUser(bob.ID)
+	if err := ra.SetSortingEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := ra.SetDryRunOnly(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	va := publish(t, ra, irWithNodes("a"))
+	vb := publish(t, rb, irWithNodes("b"))
+	ca, _ := ra.CreateConnection(ctx, CreateConnectionInput{Provider: "slack", Name: "A", SecretsCiphertext: []byte("TOP-SECRET-TOKEN")})
+	cb, _ := rb.CreateConnection(ctx, CreateConnectionInput{Provider: "jira", Name: "B", SecretsCiphertext: []byte("BOB-SECRET")})
+
+	// Ancient deliveries before `since` window (must be excluded).
+	seedDeliveryViaComplete(t, ra, va.ID, "m-ancient", []NewIntegrationDelivery{
+		{ID: "del_anc_sent", NodeID: "n1", ConnectionID: ca.ID, PayloadCiphertext: []byte("p")},
+		{ID: "del_anc_fail", NodeID: "n2", ConnectionID: ca.ID, PayloadCiphertext: []byte("p")},
+	})
+	if err := d.MarkDeliveryDelivered(ctx, "del_anc_sent", "https://secret.example/old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.MarkDeliveryFailed(ctx, "del_anc_fail", "old err"); err != nil {
+		t.Fatal(err)
+	}
+
+	clk.Advance(48 * time.Hour)
+	since := clk.Now().Add(-24 * time.Hour)
+
+	// Recent deliveries for Alice: 2 delivered, 1 failed, 1 pending, 1 sending.
+	seedDeliveryViaComplete(t, ra, va.ID, "m-rec-1", []NewIntegrationDelivery{
+		{ID: "del_a_sent1", NodeID: "n1", ConnectionID: ca.ID, PayloadCiphertext: []byte("p")},
+		{ID: "del_a_sent2", NodeID: "n2", ConnectionID: ca.ID, PayloadCiphertext: []byte("p")},
+		{ID: "del_a_fail1", NodeID: "n3", ConnectionID: ca.ID, PayloadCiphertext: []byte("p")},
+		{ID: "del_a_pend", NodeID: "n4", ConnectionID: ca.ID, PayloadCiphertext: []byte("p")},
+	})
+	if err := d.MarkDeliveryDelivered(ctx, "del_a_sent1", "https://secret.example/1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.MarkDeliveryDelivered(ctx, "del_a_sent2", "https://secret.example/2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.MarkDeliveryFailed(ctx, "del_a_fail1", "boom"); err != nil {
+		t.Fatal(err)
+	}
+	// Put del_a_pend into future and claim a separate sending row.
+	if err := d.MarkDeliveryDeferred(ctx, "del_a_pend", clk.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	seedDeliveryViaComplete(t, ra, va.ID, "m-rec-send", []NewIntegrationDelivery{
+		{ID: "del_a_sending", NodeID: "n1", ConnectionID: ca.ID, PayloadCiphertext: []byte("p")},
+	})
+	if cl, err := d.ClaimDueDeliveries(ctx, 1); err != nil || len(cl) != 1 || cl[0].Delivery.ID != "del_a_sending" {
+		t.Fatalf("ClaimDueDeliveries(sending) = %+v, err=%v", cl, err)
+	}
+
+	// Recent deliveries for Bob: 0 delivered, 1 failed.
+	seedDeliveryViaComplete(t, rb, vb.ID, "m-bob-fail", []NewIntegrationDelivery{
+		{ID: "del_b_fail1", NodeID: "n1", ConnectionID: cb.ID, PayloadCiphertext: []byte("p")},
+	})
+	if err := d.MarkDeliveryFailed(ctx, "del_b_fail1", "500"); err != nil {
+		t.Fatal(err)
+	}
+
+	metrics, err := d.AdminMetrics(ctx, since)
+	if err != nil {
+		t.Fatalf("AdminMetrics: %v", err)
+	}
+	byID := map[string]UserMetrics{}
+	for _, m := range metrics {
+		byID[m.UserID] = m
+	}
+	if ma := byID[alice.ID]; ma.DeliveriesSent != 2 || ma.DeliveriesFailed != 1 {
+		t.Fatalf("alice delivery metrics = sent:%d failed:%d, want sent:2 failed:1 (full=%+v)", ma.DeliveriesSent, ma.DeliveriesFailed, ma)
+	}
+	if mb := byID[bob.ID]; mb.DeliveriesSent != 0 || mb.DeliveriesFailed != 1 {
+		t.Fatalf("bob delivery metrics = sent:%d failed:%d, want sent:0 failed:1 (full=%+v)", mb.DeliveriesSent, mb.DeliveriesFailed, mb)
+	}
+	if mc := byID[carol.ID]; mc.DeliveriesSent != 0 || mc.DeliveriesFailed != 0 {
+		t.Fatalf("carol delivery metrics = sent:%d failed:%d, want 0/0", mc.DeliveriesSent, mc.DeliveriesFailed)
+	}
+	if dump := fmt.Sprintf("%+v", metrics); strings.Contains(dump, "TOP-SECRET-TOKEN") || strings.Contains(dump, "secret.example") {
+		t.Fatal("AdminMetrics leaked connection secret or external URL")
+	}
+}
+
+func TestCountUserDeliveriesSinceQuotaLivelockAndDryRunClaimSkip(t *testing.T) {
+	d, clk := openTest(t)
+
+	// 1. INV-3: ClaimDueDeliveries must skip dry_run_only = 1 users until they switch to live mode.
+	shadowUser := newUser(t, d)
+	rs := d.ForUser(shadowUser.ID)
+	if err := rs.SetSortingEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	vs := publish(t, rs, irWithNodes("s"))
+	cShadow, err := rs.CreateConnection(ctx, CreateConnectionInput{Provider: "slack", Name: "Shadow", SecretsCiphertext: []byte("sec")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedDeliveryViaComplete(t, rs, vs.ID, "m-shadow-skip", []NewIntegrationDelivery{
+		{ID: "del_shadow_skip", NodeID: "n1", ConnectionID: cShadow.ID, PayloadCiphertext: []byte("ct-shadow")},
+	})
+	if cl, err := d.ClaimDueDeliveries(ctx, 10); err != nil || len(cl) != 0 {
+		t.Fatalf("ClaimDueDeliveries must skip dry_run_only=1 users, got %+v err=%v", cl, err)
+	}
+	if err := rs.SetDryRunOnly(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if cl, err := d.ClaimDueDeliveries(ctx, 10); err != nil || len(cl) != 1 || cl[0].Delivery.ID != "del_shadow_skip" {
+		t.Fatalf("ClaimDueDeliveries after SetDryRunOnly(false) = %+v, err=%v", cl, err)
+	}
+	if err := d.MarkDeliveryDelivered(ctx, "del_shadow_skip", "https://hooks.slack.com/ok"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. CountUserDeliveriesSince tracks last_attempted_at (not updated_at), so claiming and
+	// deferring a retrying row (attempts >= 1) after its quota window expires must not livelock.
+	alice := newUser(t, d)
+	ra := d.ForUser(alice.ID)
+	if err := ra.SetSortingEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := ra.SetDryRunOnly(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	va := publish(t, ra, irWithNodes("a"))
+	cJira, err := ra.CreateConnection(ctx, CreateConnectionInput{Provider: "jira", Name: "Jira", SecretsCiphertext: []byte("sec")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := seedDeliveryViaComplete(t, ra, va.ID, "m-quota-retry", []NewIntegrationDelivery{
+		{ID: "del_quota_retry", NodeID: "n1", ConnectionID: cJira.ID, PayloadCiphertext: []byte("ct-q")},
+	})
+
+	// Unattempted pending row is not counted.
+	if n, err := ra.CountUserDeliveriesSince(ctx, clk.Now().Add(-time.Hour)); err != nil || n != 0 {
+		t.Fatalf("CountUserDeliveriesSince before attempt = %d, err=%v, want 0", n, err)
+	}
+
+	// First attempt fails transiently -> attempts=1, last_attempted_at=T0.
+	if cl, err := d.ClaimDueDeliveries(ctx, 1); err != nil || len(cl) != 1 || cl[0].Delivery.ID != "del_quota_retry" {
+		t.Fatalf("first claim = %+v, err=%v", cl, err)
+	}
+	if err := d.MarkDeliveryRetry(ctx, "del_quota_retry", clk.Now().Add(time.Minute), "503 unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := ra.CountUserDeliveriesSince(ctx, clk.Now().Add(-time.Hour)); err != nil || n != 1 {
+		t.Fatalf("CountUserDeliveriesSince right after retry = %d, err=%v, want 1", n, err)
+	}
+
+	// Advance past the 1-hour window; count drops to 0.
+	clk.Advance(2 * time.Hour)
+	if n, err := ra.CountUserDeliveriesSince(ctx, clk.Now().Add(-time.Hour)); err != nil || n != 0 {
+		t.Fatalf("CountUserDeliveriesSince after 2h = %d, err=%v, want 0", n, err)
+	}
+
+	// ClaimDueDeliveries + MarkDeliveryDeferred touches updated_at=now but MUST NOT refresh last_attempted_at.
+	if cl, err := d.ClaimDueDeliveries(ctx, 1); err != nil || len(cl) != 1 || cl[0].Delivery.ID != "del_quota_retry" {
+		t.Fatalf("second claim = %+v, err=%v", cl, err)
+	}
+	if err := d.MarkDeliveryDeferred(ctx, "del_quota_retry", clk.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := ra.CountUserDeliveriesSince(ctx, clk.Now().Add(-time.Hour)); err != nil || n != 0 {
+		t.Fatalf("ClaimDueDeliveries + MarkDeliveryDeferred refreshed last_attempted_at (quota livelock): count=%d err=%v, want 0", n, err)
+	}
+
+	// 3. ResetOrphanedSendingDeliveries delays Jira recoveries by 30s so JQL indexing catches up.
+	clk.Advance(time.Minute)
+	if cl, err := d.ClaimDueDeliveries(ctx, 1); err != nil || len(cl) != 1 || !cl[0].Delivery.EverClaimed {
+		t.Fatalf("third claim (ever_claimed must be true) = %+v, err=%v", cl, err)
+	}
+	resetAt := clk.Now()
+	if n, err := d.ResetOrphanedSendingDeliveries(ctx); err != nil || n != 1 {
+		t.Fatalf("ResetOrphanedSendingDeliveries(jira) = %d, err=%v, want 1", n, err)
+	}
+	dels, err := ra.ListDeliveriesForDecisions(ctx, []int64{dec.ID})
+	if err != nil || len(dels[dec.ID]) != 1 {
+		t.Fatalf("ListDeliveriesForDecisions: %+v, err=%v", dels, err)
+	}
+	wantNext := resetAt.Add(30 * time.Second)
+	if got := dels[dec.ID][0]; got.Status != DeliveryPending || !got.NextAttemptAt.Equal(wantNext) {
+		t.Fatalf("Jira orphan reset = status:%s next_attempt_at:%v, want pending / %v", got.Status, got.NextAttemptAt, wantNext)
 	}
 }

@@ -1,0 +1,254 @@
+{{define "title"}}Integrations · Mailchute{{end}}
+{{define "topbar_extra"}}{{end}}
+{{define "content"}}
+<section class="panel-card" aria-labelledby="integrations-heading">
+  <div class="panel-head">
+    <div>
+      <h1 id="integrations-heading">Integrations</h1>
+      <p class="hint">Connect outbound destinations used by Integration steps in your sorting tree. Secrets are encrypted at rest and never shown again after saving.</p>
+    </div>
+  </div>
+
+  {{if .OneTimeSecret}}
+  <div class="banner banner--warn" role="alert" id="one-time-secret-banner">
+    <div>
+      <strong>One-time signing secret for {{.OneTimeName}}:</strong>
+      <p>Copy this secret now — it will not be displayed again after you leave or reload this page.</p>
+      <p class="mono"><code>{{.OneTimeSecret}}</code></p>
+    </div>
+  </div>
+  {{end}}
+
+  {{if .Connections}}
+  <section class="help-section" aria-labelledby="conn-list-heading">
+    <h2 id="conn-list-heading">Your connections</h2>
+    <div class="data-table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th scope="col">Name</th>
+            <th scope="col">Provider</th>
+            <th scope="col">Destination</th>
+            <th scope="col">Status</th>
+            <th scope="col">Last error</th>
+            <th scope="col">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Connections}}
+          <tr>
+            <td><strong>{{.Name}}</strong></td>
+            <td>{{.ProviderLabel}}</td>
+            <td class="mono">{{.MaskedHost}}{{if .AuthMode}} · {{.AuthMode}}{{end}}</td>
+            <td>
+              {{if .IsActive}}
+              <span class="badge badge--live">Active</span>
+              {{else}}
+              <span class="badge badge--dry">Paused</span>
+              {{end}}
+            </td>
+            <td>{{if .LastError}}{{.LastError}}{{else}}—{{end}}</td>
+            <td>
+              <div class="form-actions">
+                <form class="inline-form" method="post" action="/integrations/{{.ID}}/test">
+                  <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                  <button class="button-quiet button-sm" type="submit" aria-label="Test {{.Name}}">Test</button>
+                </form>
+                <form class="inline-form" method="post" action="/integrations/{{.ID}}/toggle">
+                  <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                  <button class="button-quiet button-sm" type="submit" aria-label="{{if .IsActive}}Pause{{else}}Resume{{end}} {{.Name}}">{{if .IsActive}}Pause{{else}}Resume{{end}}</button>
+                </form>
+                <details class="add-slot"{{if eq $.EditConnID .ID}} open{{end}}>
+                  <summary class="button-quiet button-sm" aria-label="Edit {{.Name}}">Edit</summary>
+                  <div class="add-menu">
+                    <form class="editor-form" method="post" action="/integrations/{{.ID}}/update">
+                      <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                      <input type="hidden" name="provider" value="{{.Provider}}">
+                      <div class="field">
+                        <label for="upd-name-{{.ID}}">Name</label>
+                        <input id="upd-name-{{.ID}}" name="name" type="text" maxlength="120" value="{{if and (eq $.EditConnID .ID) $.EditForm.Name}}{{$.EditForm.Name}}{{else}}{{.Name}}{{end}}"{{if and (eq $.EditConnID .ID) (index $.FieldErrors "edit_name")}} aria-invalid="true" aria-errormessage="err-upd-name-{{.ID}}"{{end}} required>
+                        {{if and (eq $.EditConnID .ID) (index $.FieldErrors "edit_name")}}<p class="field-error" id="err-upd-name-{{.ID}}">{{index $.FieldErrors "edit_name"}}</p>{{end}}
+                      </div>
+                      {{if eq .Provider "webhook"}}
+                      <div class="field">
+                        <label for="upd-url-{{.ID}}">New webhook URL (leave blank to keep)</label>
+                        <input id="upd-url-{{.ID}}" name="url" type="password" autocomplete="new-password" placeholder="hooks.example.com/in/..."{{if and (eq $.EditConnID .ID) (index $.FieldErrors "edit_config")}} aria-invalid="true" aria-errormessage="err-upd-cfg-{{.ID}}"{{end}}>
+                      </div>
+                      <div class="field">
+                        <label for="upd-auth-{{.ID}}">Auth mode</label>
+                        <select id="upd-auth-{{.ID}}" name="auth_mode">
+                          <option value="hmac"{{if eq (condStr (and (eq $.EditConnID .ID) $.EditForm.AuthMode) $.EditForm.AuthMode .AuthMode) "hmac"}} selected{{end}}>HMAC signature</option>
+                          <option value="bearer"{{if eq (condStr (and (eq $.EditConnID .ID) $.EditForm.AuthMode) $.EditForm.AuthMode .AuthMode) "bearer"}} selected{{end}}>Bearer token</option>
+                        </select>
+                      </div>
+                      <div class="field">
+                        <label for="upd-bearer-{{.ID}}">Bearer token (required if switching to bearer or changing host)</label>
+                        <input id="upd-bearer-{{.ID}}" name="bearer_token" type="password" autocomplete="new-password"{{if and (eq $.EditConnID .ID) (index $.FieldErrors "edit_config")}} aria-invalid="true" aria-errormessage="err-upd-cfg-{{.ID}}"{{end}}>
+                      </div>
+                      <label class="check-row"><input type="checkbox" name="rotate_secret" value="1"> Rotate HMAC signing secret</label>
+                      {{else if eq .Provider "jira"}}
+                      <div class="field">
+                        <label for="upd-site-{{.ID}}">Jira site host</label>
+                        <input id="upd-site-{{.ID}}" name="site_host" type="text" value="{{if and (eq $.EditConnID .ID) $.EditForm.SiteHost}}{{$.EditForm.SiteHost}}{{else}}{{.SiteHost}}{{end}}" placeholder="your-site.atlassian.net"{{if and (eq $.EditConnID .ID) (index $.FieldErrors "edit_config")}} aria-invalid="true" aria-errormessage="err-upd-cfg-{{.ID}}"{{end}}>
+                      </div>
+                      <div class="field">
+                        <label for="upd-email-{{.ID}}">Atlassian account email (leave blank to keep)</label>
+                        <input id="upd-email-{{.ID}}" name="email" type="email" autocomplete="off" value="{{if eq $.EditConnID .ID}}{{$.EditForm.Email}}{{end}}"{{if and (eq $.EditConnID .ID) (index $.FieldErrors "edit_config")}} aria-invalid="true" aria-errormessage="err-upd-cfg-{{.ID}}"{{end}}>
+                      </div>
+                      <div class="field">
+                        <label for="upd-token-{{.ID}}">API token (required when changing site host)</label>
+                        <input id="upd-token-{{.ID}}" name="api_token" type="password" autocomplete="new-password"{{if and (eq $.EditConnID .ID) (index $.FieldErrors "edit_config")}} aria-invalid="true" aria-errormessage="err-upd-cfg-{{.ID}}"{{end}}>
+                      </div>
+                      {{else}}
+                      <div class="field">
+                        <label for="upd-url-{{.ID}}">New trigger URL (leave blank to keep)</label>
+                        <input id="upd-url-{{.ID}}" name="url" type="password" autocomplete="new-password"{{if and (eq $.EditConnID .ID) (index $.FieldErrors "edit_config")}} aria-invalid="true" aria-errormessage="err-upd-cfg-{{.ID}}"{{end}}>
+                      </div>
+                      {{end}}
+                      {{if and (eq $.EditConnID .ID) (index $.FieldErrors "edit_config")}}<p class="field-error" id="err-upd-cfg-{{.ID}}">{{index $.FieldErrors "edit_config"}}</p>{{end}}
+                      <button class="button-primary button-sm" type="submit">Save changes</button>
+                    </form>
+                  </div>
+                </details>
+                <details class="add-slot">
+                  <summary class="button-danger button-sm" aria-label="Delete {{.Name}}">Delete</summary>
+                  <div class="add-menu">
+                    <p class="hint">Remove <strong>{{.Name}}</strong> and wipe its stored credentials?</p>
+                    <form class="inline-form" method="post" action="/integrations/{{.ID}}/delete">
+                      <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                      <button class="button-danger button-sm" type="submit">Delete {{.Name}}</button>
+                    </form>
+                  </div>
+                </details>
+              </div>
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {{else}}
+  <p class="empty-state">No integrations configured yet. Add one below to use Integration steps on your sorting board.</p>
+  {{end}}
+
+  <section class="help-section" aria-labelledby="add-conn-heading">
+    <h2 id="add-conn-heading">Add a connection</h2>
+
+    <details class="bucket"{{if or (eq .CreateForm.Provider "") (eq .CreateForm.Provider "webhook")}} open{{end}}>
+      <summary>Webhook (HMAC or Bearer)</summary>
+      <div class="bucket-fields">
+        <form class="editor-form" method="post" action="/integrations">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <input type="hidden" name="provider" value="webhook">
+          <div class="field">
+            <label for="wh-name">Connection name</label>
+            <input id="wh-name" name="name" type="text" maxlength="120" value="{{if eq .CreateForm.Provider "webhook"}}{{.CreateForm.Name}}{{end}}" placeholder="Ops Webhook"{{if and (eq .CreateForm.Provider "webhook") (index .FieldErrors "name")}} aria-invalid="true" aria-errormessage="err-wh-name"{{end}} required>
+            {{if and (eq .CreateForm.Provider "webhook") (index .FieldErrors "name")}}<p class="field-error" id="err-wh-name">{{index .FieldErrors "name"}}</p>{{end}}
+          </div>
+          <div class="field">
+            <label for="wh-url">Endpoint URL</label>
+            <input id="wh-url" name="url" type="password" autocomplete="new-password" placeholder="hooks.example.com/in/..."{{if and (eq .CreateForm.Provider "webhook") (index .FieldErrors "config")}} aria-invalid="true" aria-errormessage="err-wh-cfg"{{end}} required>
+            <span class="field-hint">Must use HTTPS on an approved webhook host.</span>
+          </div>
+          <div class="field">
+            <label for="wh-auth">Authentication mode</label>
+            <select id="wh-auth" name="auth_mode">
+              <option value="hmac"{{if or (not (eq .CreateForm.Provider "webhook")) (eq .CreateForm.AuthMode "") (eq .CreateForm.AuthMode "hmac")}} selected{{end}}>HMAC signature (generates one-time signing secret)</option>
+              <option value="bearer"{{if and (eq .CreateForm.Provider "webhook") (eq .CreateForm.AuthMode "bearer")}} selected{{end}}>Bearer token</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="wh-bearer">Bearer token (for Bearer mode only)</label>
+            <input id="wh-bearer" name="bearer_token" type="password" autocomplete="new-password"{{if and (eq .CreateForm.Provider "webhook") (index .FieldErrors "config")}} aria-invalid="true" aria-errormessage="err-wh-cfg"{{end}}>
+          </div>
+          {{if and (eq .CreateForm.Provider "webhook") (index .FieldErrors "config")}}<p class="field-error" id="err-wh-cfg">{{index .FieldErrors "config"}}</p>{{end}}
+          <div class="form-actions">
+            <button class="button-primary button-sm" type="submit">Save &amp; test Webhook</button>
+          </div>
+        </form>
+      </div>
+    </details>
+
+    <details class="bucket"{{if eq .CreateForm.Provider "slack"}} open{{end}}>
+      <summary>Slack (Workflow Builder trigger)</summary>
+      <div class="bucket-fields">
+        <p class="hint">In Slack Workflow Builder, create a webhook trigger and add the variables below so Mailchute can populate your channel message.</p>
+        <p class="hint"><strong>Workflow Builder variables:</strong> {{range $i, $v := .SlackVars}}{{if $i}}, {{end}}<code>{{$v}}</code>{{end}}</p>
+        <form class="editor-form" method="post" action="/integrations">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <input type="hidden" name="provider" value="slack">
+          <div class="field">
+            <label for="sl-name">Connection name</label>
+            <input id="sl-name" name="name" type="text" maxlength="120" value="{{if eq .CreateForm.Provider "slack"}}{{.CreateForm.Name}}{{end}}" placeholder="Alerts Slack"{{if and (eq .CreateForm.Provider "slack") (index .FieldErrors "name")}} aria-invalid="true" aria-errormessage="err-sl-name"{{end}} required>
+            {{if and (eq .CreateForm.Provider "slack") (index .FieldErrors "name")}}<p class="field-error" id="err-sl-name">{{index .FieldErrors "name"}}</p>{{end}}
+          </div>
+          <div class="field">
+            <label for="sl-url">Slack trigger URL</label>
+            <input id="sl-url" name="url" type="password" autocomplete="new-password" placeholder="hooks.slack.com/triggers/..."{{if and (eq .CreateForm.Provider "slack") (index .FieldErrors "config")}} aria-invalid="true" aria-errormessage="err-sl-cfg"{{end}} required>
+          </div>
+          {{if and (eq .CreateForm.Provider "slack") (index .FieldErrors "config")}}<p class="field-error" id="err-sl-cfg">{{index .FieldErrors "config"}}</p>{{end}}
+          <div class="form-actions">
+            <button class="button-primary button-sm" type="submit">Save &amp; test Slack</button>
+          </div>
+        </form>
+      </div>
+    </details>
+
+    <details class="bucket"{{if eq .CreateForm.Provider "teams"}} open{{end}}>
+      <summary>Microsoft Teams (Power Automate)</summary>
+      <div class="bucket-fields">
+        <form class="editor-form" method="post" action="/integrations">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <input type="hidden" name="provider" value="teams">
+          <div class="field">
+            <label for="tm-name">Connection name</label>
+            <input id="tm-name" name="name" type="text" maxlength="120" value="{{if eq .CreateForm.Provider "teams"}}{{.CreateForm.Name}}{{end}}" placeholder="Alerts Teams"{{if and (eq .CreateForm.Provider "teams") (index .FieldErrors "name")}} aria-invalid="true" aria-errormessage="err-tm-name"{{end}} required>
+            {{if and (eq .CreateForm.Provider "teams") (index .FieldErrors "name")}}<p class="field-error" id="err-tm-name">{{index .FieldErrors "name"}}</p>{{end}}
+          </div>
+          <div class="field">
+            <label for="tm-url">Power Automate trigger URL</label>
+            <input id="tm-url" name="url" type="password" autocomplete="new-password" placeholder="environment.api.powerplatform.com/..."{{if and (eq .CreateForm.Provider "teams") (index .FieldErrors "config")}} aria-invalid="true" aria-errormessage="err-tm-cfg"{{end}} required>
+          </div>
+          {{if and (eq .CreateForm.Provider "teams") (index .FieldErrors "config")}}<p class="field-error" id="err-tm-cfg">{{index .FieldErrors "config"}}</p>{{end}}
+          <div class="form-actions">
+            <button class="button-primary button-sm" type="submit">Save &amp; test Teams</button>
+          </div>
+        </form>
+      </div>
+    </details>
+
+    <details class="bucket"{{if eq .CreateForm.Provider "jira"}} open{{end}}>
+      <summary>Jira Cloud</summary>
+      <div class="bucket-fields">
+        <p class="hint">Scoped Atlassian API tokens are detected automatically. If using a scoped token, include the classic scopes <code>read:jira-work</code> and <code>write:jira-work</code>.</p>
+        <form class="editor-form" method="post" action="/integrations">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <input type="hidden" name="provider" value="jira">
+          <div class="field">
+            <label for="jr-name">Connection name</label>
+            <input id="jr-name" name="name" type="text" maxlength="120" value="{{if eq .CreateForm.Provider "jira"}}{{.CreateForm.Name}}{{end}}" placeholder="Ops Jira"{{if and (eq .CreateForm.Provider "jira") (index .FieldErrors "name")}} aria-invalid="true" aria-errormessage="err-jr-name"{{end}} required>
+            {{if and (eq .CreateForm.Provider "jira") (index .FieldErrors "name")}}<p class="field-error" id="err-jr-name">{{index .FieldErrors "name"}}</p>{{end}}
+          </div>
+          <div class="field">
+            <label for="jr-site">Jira site host</label>
+            <input id="jr-site" name="site_host" type="text" value="{{if eq .CreateForm.Provider "jira"}}{{.CreateForm.SiteHost}}{{end}}" placeholder="your-site.atlassian.net"{{if and (eq .CreateForm.Provider "jira") (index .FieldErrors "config")}} aria-invalid="true" aria-errormessage="err-jr-cfg"{{end}} required>
+          </div>
+          <div class="field">
+            <label for="jr-email">Atlassian account email</label>
+            <input id="jr-email" name="email" type="email" autocomplete="off" value="{{if eq .CreateForm.Provider "jira"}}{{.CreateForm.Email}}{{end}}" placeholder="bot@company.example"{{if and (eq .CreateForm.Provider "jira") (index .FieldErrors "config")}} aria-invalid="true" aria-errormessage="err-jr-cfg"{{end}} required>
+          </div>
+          <div class="field">
+            <label for="jr-token">API token</label>
+            <input id="jr-token" name="api_token" type="password" autocomplete="new-password"{{if and (eq .CreateForm.Provider "jira") (index .FieldErrors "config")}} aria-invalid="true" aria-errormessage="err-jr-cfg"{{end}} required>
+          </div>
+          {{if and (eq .CreateForm.Provider "jira") (index .FieldErrors "config")}}<p class="field-error" id="err-jr-cfg">{{index .FieldErrors "config"}}</p>{{end}}
+          <div class="form-actions">
+            <button class="button-primary button-sm" type="submit">Save &amp; test Jira</button>
+          </div>
+        </form>
+      </div>
+    </details>
+  </section>
+</section>
+{{end}}

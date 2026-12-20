@@ -12,6 +12,7 @@ import (
 	"github.com/jstillwa/mailchute/internal/db"
 	"github.com/jstillwa/mailchute/internal/decider"
 	"github.com/jstillwa/mailchute/internal/engine"
+	"github.com/jstillwa/mailchute/internal/integration"
 	"github.com/jstillwa/mailchute/internal/ir"
 )
 
@@ -68,7 +69,7 @@ func (s *Server) handleTestGenerate(w http.ResponseWriter, r *http.Request, user
 		s.templates.renderBlock(w, http.StatusOK, "board.html", "chute", vm)
 		return
 	}
-	http.Redirect(w, r, "/?chute=open&toast="+url.QueryEscape("Generated fresh test emails"), http.StatusSeeOther)
+	http.Redirect(w, r, s.signedRedirectURL(sess, "/", url.Values{"chute": {"open"}}, "toast", "Generated fresh test emails"), http.StatusSeeOther)
 }
 
 func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
@@ -83,7 +84,7 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 	switch mode {
 	case "all":
 		if len(st.Emails) == 0 {
-			s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{Toast: "Generate test emails first"}, "/?toast="+url.QueryEscape("Generate test emails first"))
+			s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{Toast: "Generate test emails first"}, s.signedRedirectURL(sess, "/", nil, "toast", "Generate test emails first"))
 			return
 		}
 		var lastEmail coach.SampleEmail
@@ -99,10 +100,11 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 			lastRes = res
 		}
 		st.LastDrop = &storedDropTrace{
-			Email:   lastEmail,
-			Steps:   lastRes.Steps,
-			Folder:  lastRes.Effects.Folder,
-			Summary: lastRes.Summary,
+			Email:               lastEmail,
+			Steps:               lastRes.Steps,
+			Folder:              lastRes.Effects.Folder,
+			Summary:             lastRes.Summary,
+			IntegrationPreviews: s.buildIntegrationPreviews(r.Context(), user.ID, lastEmail, lastRes),
 		}
 		if err := s.saveDeckState(r.Context(), user.ID, st); err != nil {
 			http.Error(w, "save test trace failed", http.StatusInternalServerError)
@@ -139,10 +141,11 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 		}
 		st.Landings[em.ID] = res.Effects.Folder
 		st.LastDrop = &storedDropTrace{
-			Email:   em,
-			Steps:   res.Steps,
-			Folder:  res.Effects.Folder,
-			Summary: res.Summary,
+			Email:               em,
+			Steps:               res.Steps,
+			Folder:              res.Effects.Folder,
+			Summary:             res.Summary,
+			IntegrationPreviews: s.buildIntegrationPreviews(r.Context(), user.ID, em, res),
 		}
 		if err := s.saveDeckState(r.Context(), user.ID, st); err != nil {
 			http.Error(w, "save test trace failed", http.StatusInternalServerError)
@@ -166,7 +169,7 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 			picked = &st.Emails[0]
 		}
 		if picked == nil {
-			s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{Toast: "Generate test emails first"}, "/?toast="+url.QueryEscape("Generate test emails first"))
+			s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{Toast: "Generate test emails first"}, s.signedRedirectURL(sess, "/", nil, "toast", "Generate test emails first"))
 			return
 		}
 
@@ -180,10 +183,11 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 			}
 			st.Landings[picked.ID] = res.Effects.Folder
 			st.LastDrop = &storedDropTrace{
-				Email:   *picked,
-				Steps:   res.Steps,
-				Folder:  res.Effects.Folder,
-				Summary: res.Summary,
+				Email:               *picked,
+				Steps:               res.Steps,
+				Folder:              res.Effects.Folder,
+				Summary:             res.Summary,
+				IntegrationPreviews: s.buildIntegrationPreviews(r.Context(), user.ID, *picked, res),
 			}
 			if err := s.saveDeckState(r.Context(), user.ID, st); err != nil {
 				http.Error(w, "save test trace failed", http.StatusInternalServerError)
@@ -235,6 +239,65 @@ func (s *Server) traceSampleEmail(ctx context.Context, userID string, wf *ir.Wor
 		GALMemberLookup: s.db.IsGALMember,
 		Decide:          decFn,
 	})
+}
+
+func (s *Server) buildIntegrationPreviews(ctx context.Context, userID string, em coach.SampleEmail, res engine.Result) []integrationPreviewVM {
+	if len(res.Effects.Integrations) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(res.Effects.Integrations))
+	for _, pi := range res.Effects.Integrations {
+		if pi.ConnectionID != "" {
+			ids = append(ids, pi.ConnectionID)
+		}
+	}
+	connByID := make(map[string]db.IntegrationConnection, len(ids))
+	if conns, err := s.db.ForUser(userID).ListConnectionsByIDs(ctx, ids); err == nil {
+		for _, c := range conns {
+			connByID[c.ID] = c
+		}
+	}
+
+	preview := em.Body
+	if runes := []rune(preview); len(runes) > 240 {
+		preview = string(runes[:240])
+	}
+
+	out := make([]integrationPreviewVM, 0, len(res.Effects.Integrations))
+	for _, pi := range res.Effects.Integrations {
+		allowBody := pi.IncludeBody && s.integrationAllowBody
+		body := ""
+		if allowBody {
+			body = em.Body
+		}
+		emCtx := integration.EmailContext{
+			From:         em.FromEmail,
+			FromName:     em.FromName,
+			Subject:      em.Subject,
+			BodyPreview:  preview,
+			Body:         body,
+			Folder:       res.Effects.Folder,
+			MatchedPath:  pi.MatchedPath,
+			ReceivedAt:   s.now(),
+			WorkflowName: "Draft",
+			NodeTitle:    pi.Title,
+			IncludeBody:  allowBody,
+		}
+		connName := pi.ConnectionID
+		provider := ""
+		if c, ok := connByID[pi.ConnectionID]; ok {
+			connName = c.Name
+			provider = c.Provider
+		}
+		out = append(out, integrationPreviewVM{
+			NodeTitle: pi.Title,
+			ConnName:  connName,
+			Provider:  provider,
+			Title:     integration.ExpandTemplate(pi.TitleTemplate, emCtx),
+			Message:   integration.ExpandTemplate(pi.MessageTemplate, emCtx),
+		})
+	}
+	return out
 }
 
 func (s *Server) saveDeckState(ctx context.Context, userID string, st storedDeckState) error {

@@ -36,14 +36,17 @@ const (
 
 // Errors.
 var (
-	ErrNotFound          = errors.New("db: not found")
-	ErrRevisionConflict  = errors.New("db: draft revision conflict")
-	ErrStaleProposal     = errors.New("db: stale coach proposal")
-	ErrInvalidTransition = errors.New("db: invalid intent state transition")
-	ErrSchemaTooNew      = errors.New("db: database schema is newer than this binary")
-	ErrWriterStalled     = errors.New("db: writer stalled")
-	ErrEmptyUserID       = errors.New("db: empty user id")
-	ErrUnsafePath        = errors.New("db: unsafe database path")
+	ErrNotFound               = errors.New("db: not found")
+	ErrRevisionConflict       = errors.New("db: draft revision conflict")
+	ErrStaleProposal          = errors.New("db: stale coach proposal")
+	ErrInvalidTransition      = errors.New("db: invalid intent state transition")
+	ErrSchemaTooNew           = errors.New("db: database schema is newer than this binary")
+	ErrWriterStalled          = errors.New("db: writer stalled")
+	ErrEmptyUserID            = errors.New("db: empty user id")
+	ErrUnsafePath             = errors.New("db: unsafe database path")
+	ErrTooManyConnections     = errors.New("db: too many integration connections")
+	ErrInvalidConnectionRef   = errors.New("db: invalid integration connection reference")
+	ErrPendingDeliveriesLimit = errors.New("db: pending integration deliveries limit reached")
 )
 
 func init() {
