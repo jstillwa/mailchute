@@ -622,9 +622,13 @@
       }
     }
     root.querySelectorAll('button[type="submit"]').forEach(function (btn) {
-      if (!btn.disabled) {
-        btn.disabled = true;
-        btn._mcInFlightDisabled = true;
+      if (btn._mcInFlightDisabled || !btn.disabled) {
+        if (!btn._mcInFlightDisabled) {
+          btn.disabled = true;
+          btn._mcInFlightDisabled = true;
+          btn._mcInFlightCount = 0;
+        }
+        btn._mcInFlightCount += 1;
         if (list) {
           list.push(btn);
         }
@@ -648,9 +652,12 @@
     for (var i = 0; i < list.length; i++) {
       var btn = list[i];
       if (btn && btn._mcInFlightDisabled) {
-        btn._mcInFlightDisabled = false;
-        if (!(ctx._mcBoardSwapped && btn.isConnected && btn.hasAttribute("disabled"))) {
-          btn.disabled = false;
+        btn._mcInFlightCount = Math.max(0, (btn._mcInFlightCount || 1) - 1);
+        if (btn._mcInFlightCount === 0) {
+          btn._mcInFlightDisabled = false;
+          if (!(ctx._mcBoardSwapped && btn.isConnected && btn.hasAttribute("disabled"))) {
+            btn.disabled = false;
+          }
         }
       }
     }
@@ -868,11 +875,21 @@
       }
 
       var form = source && source.closest ? source.closest("form") : null;
+      if (!form && target && target.closest) {
+        form = target.closest("form");
+      }
+      if (form && method === "GET" && target && target.id && target.id.indexOf("jira-editor-") === 0) {
+        disableSubmitButtons(form, ctx);
+        return;
+      }
       if (
         form &&
         method === "POST" &&
         ((target && target.id === "board-fragment") || form.getAttribute("hx-target") === "#board-fragment")
       ) {
+        form.querySelectorAll('[hx-get^="/integrations/jira-editor"]').forEach(function (ctrl) {
+          ctrl.dispatchEvent(new Event("htmx:abort"));
+        });
         disableSubmitButtons(form, ctx);
       }
 
@@ -1224,7 +1241,9 @@
     var ctx = detail && detail.ctx;
     var tasks = detail && detail.tasks;
     var swapTarget = (ctx && ctx.target) || (tasks && tasks[0] && tasks[0].target) || null;
-    if (!swapTarget || swapTarget.id !== "board-fragment") {
+    var isBoardSwap = Boolean(swapTarget && swapTarget.id === "board-fragment");
+    var isJiraSwap = Boolean(swapTarget && swapTarget.id && swapTarget.id.indexOf("jira-editor-") === 0);
+    if (!isBoardSwap && !isJiraSwap) {
       return;
     }
 
@@ -1244,21 +1263,32 @@
         mainTask = tasks[0];
       }
     }
-    var hasBoardFragment = Boolean(
+    var expectedID = isBoardSwap
+      ? "board-fragment"
+      : (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(swapTarget.id) : swapTarget.id);
+    var hasExpected = Boolean(
       mainTask &&
       mainTask.fragment &&
       typeof mainTask.fragment.querySelector === "function" &&
-      mainTask.fragment.querySelector("#board-fragment")
+      mainTask.fragment.querySelector("#" + expectedID)
     );
-    if (!isHTML || !hasBoardFragment) {
+    if (!isHTML || !hasExpected) {
       ev.preventDefault();
-      pendingBoardSwap = null;
+      if (isBoardSwap) {
+        pendingBoardSwap = null;
+      }
       if (ctx) {
         ctx._mcSwapBlocked = true;
       }
       var status = ctx && ctx.response ? ctx.response.status : 0;
       if (status === 403) {
         showToastMessage("Your session expired or the request was rejected (403). Reload the page and try again.", false);
+      } else if (isJiraSwap) {
+        if (status) {
+          showToastMessage("Could not load Jira options (error " + status + "). Your current selection was kept.", false);
+        } else {
+          showToastMessage("Could not load Jira options. Your current selection was kept.", false);
+        }
       } else if (status) {
         showToastMessage("Could not update the board (error " + status + "). Your current view was kept.", false);
       } else {
@@ -1267,6 +1297,9 @@
       return;
     }
 
+    if (isJiraSwap) {
+      return;
+    }
     var source = (ctx && ctx.sourceElement) || (ev ? ev.target : null);
     pendingBoardSwap = captureBoardSwap(source);
   });

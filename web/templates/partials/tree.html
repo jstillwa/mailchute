@@ -441,7 +441,7 @@
         </div>
         <div class="field">
           <label for="conn-{{.Node.ID}}">Connection</label>
-          <select id="conn-{{.Node.ID}}" name="connection_id"{{if index .FieldErrors "connection_id"}} aria-invalid="true" aria-errormessage="err-conn-{{.Node.ID}}"{{end}}>
+          <select id="conn-{{.Node.ID}}" name="connection_id"{{if index .FieldErrors "connection_id"}} aria-invalid="true" aria-errormessage="err-conn-{{.Node.ID}}"{{end}} hx-get="/integrations/jira-editor?node_id={{.Node.ID}}" hx-trigger="change" hx-include="this" hx-target="#jira-editor-{{.Node.ID}}" hx-swap="outerHTML" hx-sync="closest form:replace">
             <option value="">Select a connection…</option>
             {{range .IntegrationConnOptions}}
             <option value="{{.ID}}"{{if eq $.Node.Integration.ConnectionID .ID}} selected{{end}}>{{.Label}}</option>
@@ -460,20 +460,13 @@
           {{if index .FieldErrors "message_template"}}<p class="field-error" id="err-mtmpl-{{.Node.ID}}">{{index .FieldErrors "message_template"}}</p>{{end}}
           <span class="field-hint">Available tokens: from, from_name, subject, body_preview, folder, matched_path, web_link, received_at.</span>
         </div>
-        <div class="field">
-          <label for="pk-{{.Node.ID}}">Jira project key (Jira only)</label>
-          <input id="pk-{{.Node.ID}}" name="param_project_key" type="text" value="{{.IntegrationProjectKey}}" placeholder="e.g., OPS"{{if or (index .FieldErrors "params") (index .FieldErrors "params.project_key")}} aria-invalid="true" aria-errormessage="err-params-{{.Node.ID}}"{{end}}>
-        </div>
-        <div class="field">
-          <label for="it-{{.Node.ID}}">Jira issue type (Jira only)</label>
-          <input id="it-{{.Node.ID}}" name="param_issue_type" type="text" value="{{.IntegrationIssueType}}" placeholder="e.g., Task"{{if or (index .FieldErrors "params") (index .FieldErrors "params.issue_type")}} aria-invalid="true" aria-errormessage="err-params-{{.Node.ID}}"{{end}}>
-        </div>
-        {{if or (index .FieldErrors "params") (index .FieldErrors "params.project_key") (index .FieldErrors "params.issue_type")}}<p class="field-error" id="err-params-{{.Node.ID}}">{{if index .FieldErrors "params"}}{{index .FieldErrors "params"}}{{else if index .FieldErrors "params.project_key"}}{{index .FieldErrors "params.project_key"}}{{else}}{{index .FieldErrors "params.issue_type"}}{{end}}</p>{{end}}
+        {{template "jira_fields" .JiraEditor}}
         {{if .IntegrationAllowBody}}
         <label class="check-row"><input type="checkbox" name="include_body" value="1"{{if .Node.Integration.IncludeBody}} checked{{end}}> Include full email body</label>
         {{end}}
         <div class="editor-actions">
           <button class="button-primary button-sm" type="submit">Save integration</button>
+          <button type="submit" class="button-quiet button-sm js-hide" name="jira_refresh" value="1" formnovalidate>Load Jira options</button>
         </div>
       </form>
       {{end}}

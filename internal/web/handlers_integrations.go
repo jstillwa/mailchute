@@ -55,6 +55,22 @@ type connectionRowVM struct {
 	LastError     string
 }
 
+func pruneRateHitsLocked(hits map[string][]time.Time, cutoff time.Time) {
+	for uid, hist := range hits {
+		kept := hist[:0]
+		for _, ts := range hist {
+			if ts.After(cutoff) {
+				kept = append(kept, ts)
+			}
+		}
+		if len(kept) == 0 {
+			delete(hits, uid)
+		} else {
+			hits[uid] = kept
+		}
+	}
+}
+
 func (s *Server) acquireIntegrationGuard(userID string) (func(), bool) {
 	now := s.now()
 	cutoff := now.Add(-intRateLimitWindow)
@@ -66,20 +82,7 @@ func (s *Server) acquireIntegrationGuard(userID string) (func(), bool) {
 		return nil, false
 	}
 
-	// Evict idle keys from the sliding-window map.
-	for uid, hist := range s.intRateHits {
-		kept := hist[:0]
-		for _, ts := range hist {
-			if ts.After(cutoff) {
-				kept = append(kept, ts)
-			}
-		}
-		if len(kept) == 0 {
-			delete(s.intRateHits, uid)
-		} else {
-			s.intRateHits[uid] = kept
-		}
-	}
+	pruneRateHitsLocked(s.intRateHits, cutoff)
 
 	kept := s.intRateHits[userID]
 	if len(kept) >= intRateLimitMax {
@@ -546,6 +549,7 @@ func (s *Server) handleIntegrationUpdate(w http.ResponseWriter, r *http.Request,
 		})
 		return
 	}
+	s.jiraMetaCache.evictConnection(user.ID, existing.ID)
 
 	if vc.OneTimeSecret != "" {
 		s.renderIntegrations(w, r, user, sess, integrationsRenderOpts{
@@ -625,6 +629,7 @@ func (s *Server) handleIntegrationTest(w http.ResponseWriter, r *http.Request, u
 
 	if len(tr.UpdatedConfigJSON) > 0 {
 		_, _ = repo.UpdateConnectionConfigIfUnchanged(r.Context(), conn.ID, conn.UpdatedAt, tr.UpdatedConfigJSON)
+		s.jiraMetaCache.evictConnection(user.ID, conn.ID)
 	}
 	http.Redirect(w, r, s.signedRedirectURL(sess, "/integrations", nil, "ok", fmt.Sprintf("Connection %q succeeded.", conn.Name)), http.StatusSeeOther)
 }
@@ -642,6 +647,7 @@ func (s *Server) handleIntegrationToggle(w http.ResponseWriter, r *http.Request,
 			http.NotFound(w, r)
 			return
 		}
+		s.jiraMetaCache.evictConnection(user.ID, conn.ID)
 		http.Redirect(w, r, s.signedRedirectURL(sess, "/integrations", nil, "ok", fmt.Sprintf("Paused connection %q.", conn.Name)), http.StatusSeeOther)
 		return
 	}
@@ -649,6 +655,7 @@ func (s *Server) handleIntegrationToggle(w http.ResponseWriter, r *http.Request,
 		http.NotFound(w, r)
 		return
 	}
+	s.jiraMetaCache.evictConnection(user.ID, conn.ID)
 	http.Redirect(w, r, s.signedRedirectURL(sess, "/integrations", nil, "ok", fmt.Sprintf("Resumed connection %q.", conn.Name)), http.StatusSeeOther)
 }
 
@@ -664,6 +671,7 @@ func (s *Server) handleIntegrationDelete(w http.ResponseWriter, r *http.Request,
 		http.NotFound(w, r)
 		return
 	}
+	s.jiraMetaCache.evictConnection(user.ID, conn.ID)
 	http.Redirect(w, r, s.signedRedirectURL(sess, "/integrations", nil, "ok", fmt.Sprintf("Deleted connection %q.", conn.Name)), http.StatusSeeOther)
 }
 

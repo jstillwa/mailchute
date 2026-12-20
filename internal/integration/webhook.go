@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -211,7 +212,10 @@ func (p *webhookProvider) ValidateConnection(in ConnectionInput) (ValidatedConne
 	}, nil
 }
 
-func (p *webhookProvider) ValidateNodeParams(_ map[string]string) error {
+func (p *webhookProvider) ValidateNodeParams(params map[string]string) error {
+	if len(params) > 0 {
+		return fmt.Errorf("%w: webhook nodes do not accept parameters", ErrInvalidNodeParams)
+	}
 	return nil
 }
 

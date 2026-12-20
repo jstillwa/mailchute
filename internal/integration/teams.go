@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -15,6 +16,7 @@ var teamsDNSLabelRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$
 const (
 	teamsMaxURLLen      = 2048
 	teamsMaxPayloadSize = 24 << 10
+	teamsTriggerSuffix  = "/triggers/manual/paths/invoke"
 )
 
 var teamsAllowedHostSuffixes = []string{
@@ -68,8 +70,27 @@ func parseTeamsURL(raw string) (*url.URL, error) {
 			return nil, ErrInvalidConfig
 		}
 	}
-	if !strings.HasSuffix(u.Path, "/triggers/manual/paths/invoke") {
+	if !strings.HasSuffix(u.Path, teamsTriggerSuffix) || !strings.HasSuffix(u.EscapedPath(), teamsTriggerSuffix) {
 		return nil, ErrInvalidConfig
+	}
+	for _, p := range []string{u.Path, u.EscapedPath(), u.RawPath} {
+		if p == "" {
+			continue
+		}
+		if !strings.HasSuffix(p, teamsTriggerSuffix) {
+			return nil, ErrInvalidConfig
+		}
+		lower := strings.ToLower(p)
+		if strings.Contains(lower, "//") || strings.Contains(lower, `\`) ||
+			strings.Contains(lower, "%2f") || strings.Contains(lower, "%3f") || strings.Contains(lower, "%23") {
+			return nil, ErrInvalidConfig
+		}
+		prefix := strings.TrimSuffix(lower, teamsTriggerSuffix)
+		for _, seg := range strings.Split(prefix, "/") {
+			if seg == ".." || seg == "%2e%2e" || seg == ".%2e" || seg == "%2e." {
+				return nil, ErrInvalidConfig
+			}
+		}
 	}
 	return u, nil
 }
@@ -106,7 +127,10 @@ func (p *teamsProvider) ValidateConnection(in ConnectionInput) (ValidatedConnect
 	}, nil
 }
 
-func (p *teamsProvider) ValidateNodeParams(_ map[string]string) error {
+func (p *teamsProvider) ValidateNodeParams(params map[string]string) error {
+	if len(params) > 0 {
+		return fmt.Errorf("%w: teams nodes do not accept parameters", ErrInvalidNodeParams)
+	}
 	return nil
 }
 

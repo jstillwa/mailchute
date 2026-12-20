@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -145,32 +144,31 @@ func (devRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		case strings.Contains(path, "/_edge/tenant_info"):
 			body = `{"cloudId":"00000000-0000-4000-8000-000000000001"}`
 		case strings.Contains(path, "/project/search"):
-			body = `{"values":[{"key":"DEV"}]}`
-		case strings.Contains(path, "/createmeta"):
-			projKey := strings.TrimSpace(req.URL.Query().Get("projectKeys"))
-			if projKey == "" {
-				projKey = "DEV"
+			if req.URL.Query().Get("maxResults") == "1" && req.URL.Query().Get("action") == "" {
+				body = `{"isLast":true,"total":1,"values":[{"key":"DEV","name":"Dev Engineering","projectTypeKey":"software"}]}`
+			} else {
+				body = `{"isLast":true,"total":2,"values":[{"key":"DEV","name":"Dev Engineering","projectTypeKey":"software"},{"key":"ITTEST","name":"IT Test Desk","projectTypeKey":"service_desk"}]}`
 			}
-			issueType := strings.TrimSpace(req.URL.Query().Get("issuetypeNames"))
-			if issueType == "" {
-				issueType = "Task"
+		case strings.HasSuffix(path, "/rest/servicedeskapi/servicedesk"):
+			body = `{"size":1,"start":0,"limit":50,"isLastPage":true,"values":[{"id":"77","projectKey":"ITTEST"}]}`
+		case strings.Contains(path, "/rest/servicedeskapi/servicedesk/") && strings.HasSuffix(path, "/requesttype"):
+			body = `{"size":2,"start":0,"limit":50,"isLastPage":true,"values":[{"id":"382","serviceDeskId":"77","name":"Component Request","description":"Select affected components"},{"id":"383","serviceDeskId":"77","name":"Get IT help","description":"General IT assistance"}]}`
+		case strings.Contains(path, "/rest/servicedeskapi/servicedesk/") && strings.HasSuffix(path, "/field"):
+			if strings.Contains(path, "/requesttype/382/field") {
+				body = `{"requestTypeFields":[{"fieldId":"summary","name":"Summary","required":true,"visible":true,"jiraSchema":{"type":"string","system":"summary"}},{"fieldId":"description","name":"Description","required":false,"visible":true,"jiraSchema":{"type":"string","system":"description"}},{"fieldId":"components","name":"Components","required":true,"visible":true,"validValues":[{"value":"10100","label":"Auth"},{"value":"10101","label":"Billing"}],"defaultValues":[],"jiraSchema":{"type":"array","items":"component","system":"components"}}]}`
+			} else {
+				body = `{"requestTypeFields":[{"fieldId":"summary","name":"Summary","required":true,"visible":true,"jiraSchema":{"type":"string","system":"summary"}},{"fieldId":"description","name":"Description","required":false,"visible":true,"jiraSchema":{"type":"string","system":"description"}},{"fieldId":"customfield_10217","name":"IT Category","required":true,"visible":true,"validValues":[{"value":"10185","label":"Hardware"},{"value":"10186","label":"Software"}],"defaultValues":[{"value":"10185","label":"Hardware"}],"jiraSchema":{"type":"option","custom":"com.atlassian.jira.plugin.system.customfieldtypes:select"}}]}`
 			}
-			b, _ := json.Marshal(map[string]any{
-				"projects": []map[string]any{
-					{
-						"key": projKey,
-						"issuetypes": []map[string]any{
-							{
-								"name":   issueType,
-								"fields": map[string]any{"labels": map[string]any{}},
-							},
-						},
-					},
-				},
-			})
-			body = string(b)
+		case strings.Contains(path, "/issue/createmeta/") && strings.Contains(path, "/issuetypes/"):
+			body = `{"isLast":true,"total":5,"values":[{"fieldId":"project","key":"project","name":"Project","required":true},{"fieldId":"issuetype","key":"issuetype","name":"Issue Type","required":true},{"fieldId":"summary","key":"summary","name":"Summary","required":true},{"fieldId":"description","key":"description","name":"Description","required":false},{"fieldId":"labels","key":"labels","name":"Labels","required":false}]}`
+		case strings.Contains(path, "/issue/createmeta/") && strings.HasSuffix(path, "/issuetypes"):
+			body = `{"isLast":true,"total":3,"values":[{"id":"10001","name":"Task","description":"Standard task","subtask":false,"hierarchyLevel":0},{"id":"10005","name":"Bug","description":"Defect report","subtask":false,"hierarchyLevel":0},{"id":"10009","name":"Sub-task","description":"Child task","subtask":true,"hierarchyLevel":-1}]}`
 		case strings.Contains(path, "/search/jql"):
 			body = `{"issues":[]}`
+		case req.Method == http.MethodPost && strings.HasSuffix(path, "/rest/servicedeskapi/request"):
+			status, body = http.StatusCreated, `{"issueId":"10201","issueKey":"ITTEST-101"}`
+		case req.Method == http.MethodPut && strings.Contains(path, "/issue/"):
+			status, body = http.StatusNoContent, ""
 		case req.Method == http.MethodPost && strings.HasSuffix(path, "/issue"):
 			status, body = http.StatusCreated, `{"id":"10101","key":"DEV-101"}`
 		default:

@@ -379,3 +379,71 @@
     grid-template-columns: 4.5rem minmax(0, 1fr);
   }
 }
+
+/* ---------- Unified Jira / JSM picker ---------- */
+
+.jira-editor-slot {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.jira-editor-slot:empty {
+  display: none;
+}
+
+.jira-notice {
+  display: grid;
+  gap: 0.35rem;
+  justify-items: start;
+  padding: 0.5rem 0.65rem;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  font-size: 0.875rem;
+}
+
+.jira-notice--error {
+  border-color: var(--danger);
+  background: #fbeef1;
+  color: var(--danger);
+}
+
+.jira-notice--warn {
+  border-color: var(--amber);
+  background: #fdf6e7;
+  color: var(--ink);
+}
+
+.jira-notice--info {
+  border-color: var(--rail);
+  background: var(--paper);
+  color: var(--ink);
+}
+
+.jsm-fieldset {
+  margin: 0;
+  padding: 0.5rem 0.65rem 0.6rem;
+  border: 1px solid var(--rail);
+  border-radius: 6px;
+  background: var(--card);
+}
+
+.jsm-fieldset legend {
+  padding: 0 0.25rem;
+  font-size: 0.875rem;
+  font-weight: 700;
+}
+
+.jsm-checkbox-list {
+  display: grid;
+  gap: 0.3rem;
+}
+
+.field input[type="date"] {
+  width: 100%;
+  min-height: 2.25rem;
+  padding: 0.375rem 0.5rem;
+  border: 1px solid var(--rail);
+  border-radius: 6px;
+  background: var(--card);
+}

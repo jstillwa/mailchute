@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -79,7 +80,10 @@ func (p *slackProvider) ValidateConnection(in ConnectionInput) (ValidatedConnect
 	}, nil
 }
 
-func (p *slackProvider) ValidateNodeParams(_ map[string]string) error {
+func (p *slackProvider) ValidateNodeParams(params map[string]string) error {
+	if len(params) > 0 {
+		return fmt.Errorf("%w: slack nodes do not accept parameters", ErrInvalidNodeParams)
+	}
 	return nil
 }
 

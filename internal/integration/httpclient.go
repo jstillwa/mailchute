@@ -15,12 +15,13 @@ import (
 )
 
 const (
-	defaultHTTPTimeout    = 12 * time.Second
-	defaultDialTimeout    = 5 * time.Second
-	defaultTLSTimeout     = 5 * time.Second
-	defaultHeaderTimeout  = 8 * time.Second
-	defaultMaxHeaderBytes = 16 << 10
-	defaultMaxBodyBytes   = 64 << 10
+	defaultHTTPTimeout                = 12 * time.Second
+	defaultDialTimeout                = 5 * time.Second
+	defaultTLSTimeout                 = 5 * time.Second
+	defaultHeaderTimeout              = 8 * time.Second
+	defaultMaxHeaderBytes             = 16 << 10
+	defaultMaxBodyBytes               = 64 << 10
+	maxAllowedResponseBodyBytes int64 = 512 << 10
 )
 
 var (
@@ -34,6 +35,8 @@ var (
 	ErrTimeout = errors.New("integration: request timed out")
 	// ErrTransport reports a scrubbed network or TLS transport error.
 	ErrTransport = errors.New("integration: transport error")
+	// ErrResponseTooLarge reports a response body that exceeds the maximum allowed size.
+	ErrResponseTooLarge = errors.New("integration: response exceeded maximum size")
 )
 
 var reservedPrefixes = []netip.Prefix{
@@ -81,7 +84,7 @@ type SafeClientConfig struct {
 	Transport    http.RoundTripper
 }
 
-// HTTPResponse is a capped HTTP response returned by SafeHTTPClient.Do.
+// HTTPResponse is a capped HTTP response returned by SafeHTTPClient.Do and DoWithMaxBody.
 type HTTPResponse struct {
 	StatusCode int
 	Header     http.Header
@@ -115,6 +118,9 @@ func NewSafeHTTPClient(cfg SafeClientConfig) *SafeHTTPClient {
 	maxBody := cfg.MaxBodyBytes
 	if maxBody <= 0 {
 		maxBody = defaultMaxBodyBytes
+	}
+	if maxBody > maxAllowedResponseBodyBytes {
+		maxBody = maxAllowedResponseBodyBytes
 	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {
@@ -224,6 +230,22 @@ func (c *SafeHTTPClient) ValidateAddress(network, address string) error {
 
 // Do validates the request URL, refuses redirects, caps the response body, and scrubs errors.
 func (c *SafeHTTPClient) Do(req *http.Request) (*HTTPResponse, error) {
+	return c.doRequest(req, c.maxBody, false)
+}
+
+// DoWithMaxBody sends req with a response body limit clamped to [1, 512 KiB] and returns ErrResponseTooLarge on overflow.
+func (c *SafeHTTPClient) DoWithMaxBody(req *http.Request, maxBytes int64) (*HTTPResponse, error) {
+	limit := maxBytes
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > maxAllowedResponseBodyBytes {
+		limit = maxAllowedResponseBodyBytes
+	}
+	return c.doRequest(req, limit, true)
+}
+
+func (c *SafeHTTPClient) doRequest(req *http.Request, limit int64, failOnOverflow bool) (*HTTPResponse, error) {
 	if req == nil || req.URL == nil {
 		return nil, ErrURLNotAllowed
 	}
@@ -242,14 +264,17 @@ func (c *SafeHTTPClient) Do(req *http.Request) (*HTTPResponse, error) {
 	if resp.StatusCode >= 300 && resp.StatusCode <= 399 {
 		return nil, ErrRedirectRefused
 	}
-	limited := io.LimitReader(resp.Body, c.maxBody+1)
+	limited := io.LimitReader(resp.Body, limit+1)
 	body, err := io.ReadAll(limited)
 	if err != nil {
 		return nil, scrubHTTPError(err)
 	}
 	truncated := false
-	if int64(len(body)) > c.maxBody {
-		body = body[:c.maxBody]
+	if int64(len(body)) > limit {
+		if failOnOverflow {
+			return nil, ErrResponseTooLarge
+		}
+		body = body[:limit]
 		truncated = true
 	}
 	var hdr http.Header

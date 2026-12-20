@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.0] - 2026-12-20
+
+### Added
+- Census-driven Jira Cloud & Jira Service Management (JSM) dynamic picker (`GET /integrations/jira-editor`, `partials/jira_fields.html`, `internal/integration/jira_metadata.go`, `internal/web/jira_meta_cache.go`) with `(JSM)` vs `(Jira)` space classification, paginated createmeta non-subtask Issue Types, JSM Request Types, verified Tier-1 required visible portal fields (`option` with pre-selected defaults, `textfield`, `textarea`, `date`, `number`, `array_id`), omit-aware `summary`/`description`, truncated `>200`-space targeted lookup fallback, legacy `service_desk` Jira Issue mode preservation with explicit HTML-first `Switch to JSM Request Type`, full no-JS progressive enhancement (`Load Jira options` POST `formnovalidate` + `GET /?edit=...&jira_refresh=1`), and classic JSM scope guidance (`read:servicedesk-request`, `write:servicedesk-request`) on `/integrations`.
+- JSM request delivery via `POST /rest/servicedeskapi/request` with `"isAdfRequest": true`, typed-struct ADF v1 `description`/`textarea`, sanitized single-line `textfield` (`<= 255` runes), post-expansion `<= 28 KiB` payload bound, `512 KiB` response cap (`SafeHTTPClient.DoWithMaxBody` + `ErrResponseTooLarge`), `ORDER BY created DESC` retry dedup JQL search (`403`/`400`/`404`-tolerant), `3s` bounded best-effort `PUT /rest/api/3/issue/{key}` dedup label append with `10m` credential-fingerprinted capability caching and `JSMDedupPutFailures()` counter, plus offline `devmode` JSM discovery & delivery mocks (`cmd/mailchute/wire_dev.go`).
+
+### Changed
+- Raised `ir.MaxParamValueRunes` from `256` to `4096` (keeping `MaxIntegrationParams = 6`, `MaxBytes = 256 KiB`), tightened Slack/Teams/Webhook `ValidateNodeParams` to reject non-empty `Params`, inferred Jira vs JSM mode strictly from `request_type_id != ""` (zero `space_type` key, zero new persisted `jiraConfig` fields, zero SQLite migrations, standard Jira nodes byte-for-byte compatible with `v1.1.0`/`v1.1.1`), and updated `MarkDeliveryDelivered` to skip `updated_at` writes when already healthy.
+
+### Security
+- Added inbound Atlassian notification loop guard (`graph.IsAtlassianNotification` checking `X-JIRA-FingerPrint` and RFC 3834 `Auto-Submitted != "no"` + `atlassian.net`/`atlassian.com` on `From`/`Sender`/`Return-Path` without changing `DeltaSelectFingerprint()`, fail-closed in `mailrun` planner & reconciled-intent executor), strict regex + `url.PathEscape` path validation, remote pagination URL refusal, hard `422` Save & Publish blocking on unsupported/missing/stale required fields, scoped `hx-include` excluding `csrf_token` from GET URLs, per-user rate limit (`30/min`), concurrency cap (`4`), per-user cache quota (`64`/`512 KiB`), same-ms `ConfigJSON`/`SecretsCiphertext` cache key fingerprinting, `handleAdminKillSwitch` cache eviction, and `#jira-editor-*` non-HTML swap guard in `pachinko-ui.js`.
+
 ## [1.1.1] - 2026-12-20
 
 ### Fixed

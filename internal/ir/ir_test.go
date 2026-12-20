@@ -1058,8 +1058,8 @@ func TestAndAndIntegrationConstants(t *testing.T) {
 	if MaxIntegrationParams != 6 {
 		t.Fatalf("MaxIntegrationParams = %d, want 6", MaxIntegrationParams)
 	}
-	if MaxParamValueRunes != 256 {
-		t.Fatalf("MaxParamValueRunes = %d, want 256", MaxParamValueRunes)
+	if MaxParamValueRunes != 4096 {
+		t.Fatalf("MaxParamValueRunes = %d, want 4096", MaxParamValueRunes)
 	}
 }
 
@@ -2444,7 +2444,7 @@ func TestValidateIntegrationNode(t *testing.T) {
 			{"param key hyphen", "params", integrationNode("i", "T", Integration{ConnectionID: "c1", Params: map[string]string{"my-key": "v"}})},
 			{"param key space", "params", integrationNode("i", "T", Integration{ConnectionID: "c1", Params: map[string]string{"my key": "v"}})},
 			{"param key 33 chars", "params", integrationNode("i", "T", Integration{ConnectionID: "c1", Params: map[string]string{strings.Repeat("a", 33): "v"}})},
-			{"param value 257 runes", "params", integrationNode("i", "T", Integration{ConnectionID: "c1", Params: map[string]string{"k": strings.Repeat("é", MaxParamValueRunes+1)}})},
+			{"param value 4097 runes", "params", integrationNode("i", "T", Integration{ConnectionID: "c1", Params: map[string]string{"k": strings.Repeat("é", MaxParamValueRunes+1)}})},
 			{"param value nul control char", "params", integrationNode("i", "T", Integration{ConnectionID: "c1", Params: map[string]string{"k": "v\x00x"}})},
 			{"param value esc control char", "params", integrationNode("i", "T", Integration{ConnectionID: "c1", Params: map[string]string{"k": "v\x1bx"}})},
 			{"nil Integration payload", "type", &Node{ID: "i", Type: TypeIntegration, Title: "T"}},

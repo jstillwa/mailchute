@@ -229,9 +229,8 @@ type treeNodeVM struct {
 	IsAnd                  bool
 	IsIntegration          bool
 	IntegrationConnOptions []connOptionVM
-	IntegrationProjectKey  string
-	IntegrationIssueType   string
 	IntegrationAllowBody   bool
+	JiraEditor             *jiraEditorVM
 	StopBin                string
 	StopClass              string
 	BinPathsAttr           string
@@ -377,14 +376,17 @@ func buildTreeVM(
 	draftRev int64,
 	csrfToken string,
 	allowBody bool,
+	jiraEditor *jiraEditorVM,
 	conns ...db.IntegrationConnection,
 ) *treeNodeVM {
 	if wf == nil || wf.RootID == "" || wf.Nodes[wf.RootID] == nil {
 		return nil
 	}
 
+	connByID := make(map[string]db.IntegrationConnection, len(conns))
 	connOpts := make([]connOptionVM, 0, len(conns))
 	for _, c := range conns {
+		connByID[c.ID] = c
 		label := c.Name + " (" + c.Provider + ")"
 		if c.Status != db.ConnActive {
 			label += " — " + string(c.Status)
@@ -511,9 +513,15 @@ func buildTreeVM(
 			vm.IsIntegration = true
 			vm.IntegrationConnOptions = connOpts
 			vm.IntegrationAllowBody = allowBody
-			if n.Integration != nil && n.Integration.Params != nil {
-				vm.IntegrationProjectKey = n.Integration.Params["project_key"]
-				vm.IntegrationIssueType = n.Integration.Params["issue_type"]
+			if n.Integration != nil {
+				vm.Summary = summarizeIntegrationNode(n, connByID[n.Integration.ConnectionID].Provider)
+			}
+			if vm.IsOpen {
+				if jiraEditor != nil && jiraEditor.NodeID == string(n.ID) {
+					vm.JiraEditor = jiraEditor
+				} else {
+					vm.JiraEditor = &jiraEditorVM{NodeID: string(n.ID)}
+				}
 			}
 		}
 
@@ -632,15 +640,38 @@ func summarizeNode(n *ir.Node, gal db.GALSummary) string {
 	case n.Type == ir.TypeAnd && n.And != nil:
 		return fmt.Sprintf("Runs all %d branches", len(n.And.Branches))
 	case n.Type == ir.TypeIntegration && n.Integration != nil:
-		if n.Integration.TitleTemplate != "" {
-			return n.Integration.TitleTemplate
-		}
-		if n.Integration.MessageTemplate != "" {
-			return n.Integration.MessageTemplate
-		}
-		return "Send outbound action"
+		return summarizeIntegrationNode(n, "")
 	}
 	return ""
+}
+
+func summarizeIntegrationNode(n *ir.Node, connProvider string) string {
+	if n == nil || n.Integration == nil {
+		return "Send outbound action"
+	}
+	if connProvider == "jira" && n.Integration.Params != nil {
+		pk := strings.TrimSpace(n.Integration.Params["project_key"])
+		rtID := strings.TrimSpace(n.Integration.Params["request_type_id"])
+		rtName := strings.TrimSpace(n.Integration.Params["request_type_name"])
+		it := strings.TrimSpace(n.Integration.Params["issue_type"])
+		if pk != "" && rtID != "" {
+			label := rtName
+			if label == "" {
+				label = rtID
+			}
+			return "JSM · " + pk + " · " + label
+		}
+		if pk != "" && it != "" {
+			return "Jira · " + pk + " · " + it
+		}
+	}
+	if n.Integration.TitleTemplate != "" {
+		return n.Integration.TitleTemplate
+	}
+	if n.Integration.MessageTemplate != "" {
+		return n.Integration.MessageTemplate
+	}
+	return "Send outbound action"
 }
 
 func summarizeFromGroup(val string, gal db.GALSummary) string {

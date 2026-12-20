@@ -689,7 +689,7 @@ func (d *DB) MarkDeliveryDelivered(ctx context.Context, id, externalURL string) 
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE integration_connections
 			SET consecutive_errors = 0, last_error = '', updated_at = ?
-			WHERE id = ?`, now, connID)
+			WHERE id = ? AND (consecutive_errors > 0 OR last_error != '')`, now, connID)
 		return err
 	})
 	return wrap("mark delivery delivered", err)

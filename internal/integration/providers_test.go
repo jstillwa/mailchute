@@ -1184,9 +1184,12 @@ func TestJiraTestConnectionAutoDetectionScopedVsClassic(t *testing.T) {
 					return makeHTTPResp(http.StatusOK, []byte(`{"values":[{"key":"OPS"}]}`), nil), nil
 				case r.URL.Host == "acme.atlassian.net" && r.URL.Path == "/rest/api/3/project/search":
 					return makeHTTPResp(http.StatusUnauthorized, nil, nil), nil
-				case strings.Contains(r.URL.Path, "/createmeta"):
+				case strings.Contains(r.URL.Path, "/createmeta/") && strings.HasSuffix(r.URL.Path, "/issuetypes"):
 					createmetaCalls.Add(1)
-					return makeHTTPResp(http.StatusOK, []byte(`{"projects":[{"key":"OPS","issuetypes":[{"id":"10001","name":"Task","fields":{"summary":{},"labels":{}}}]}],"issueTypes":[{"id":"10001","name":"Task"}],"values":[{"fieldId":"summary","key":"summary"},{"fieldId":"labels","key":"labels"}],"fields":[{"fieldId":"summary","key":"summary"},{"fieldId":"labels","key":"labels"}]}`), nil), nil
+					return makeHTTPResp(http.StatusOK, []byte(`{"issueTypes":[{"id":"10001","name":"Task"}],"isLast":true}`), nil), nil
+				case strings.Contains(r.URL.Path, "/createmeta/") && strings.Contains(r.URL.Path, "/issuetypes/"):
+					createmetaCalls.Add(1)
+					return makeHTTPResp(http.StatusOK, []byte(`{"values":[{"fieldId":"labels","key":"labels"}],"isLast":true}`), nil), nil
 				case r.URL.Host == "api.atlassian.com" && strings.HasSuffix(r.URL.Path, "/issue"):
 					deliveredHost, deliveredPath = r.URL.Host, r.URL.Path
 					return makeHTTPResp(http.StatusCreated, []byte(`{"id":"10042","key":"OPS-42"}`), nil), nil
@@ -1221,8 +1224,8 @@ func TestJiraTestConnectionAutoDetectionScopedVsClassic(t *testing.T) {
 		if updatedCfg.LabelsSupported == nil || !*updatedCfg.LabelsSupported {
 			t.Fatalf("UpdatedConfigJSON labels_supported = %v, want *true", updatedCfg.LabelsSupported)
 		}
-		if createmetaCalls.Load() != 1 {
-			t.Fatalf("TestConnection(scoped) createmeta calls = %d, want 1", createmetaCalls.Load())
+		if createmetaCalls.Load() != 2 {
+			t.Fatalf("TestConnection(scoped) createmeta calls = %d, want 2", createmetaCalls.Load())
 		}
 
 		// Deliver using cached UpdatedConfigJSON hits scoped gateway without issuing an extra /createmeta call.
@@ -1262,9 +1265,12 @@ func TestJiraTestConnectionAutoDetectionScopedVsClassic(t *testing.T) {
 						return makeHTTPResp(http.StatusUnauthorized, nil, nil), nil
 					}
 					return makeHTTPResp(http.StatusOK, []byte(`{"values":[{"key":"OPS"}]}`), nil), nil
-				case strings.Contains(r.URL.Path, "/createmeta"):
+				case strings.Contains(r.URL.Path, "/createmeta/") && strings.HasSuffix(r.URL.Path, "/issuetypes"):
 					createmetaCalls.Add(1)
-					return makeHTTPResp(http.StatusOK, []byte(`{"projects":[{"key":"OPS","issuetypes":[{"id":"10001","name":"Task","fields":{"summary":{},"labels":{}}}]}],"issueTypes":[{"id":"10001","name":"Task"}],"values":[{"fieldId":"summary","key":"summary"},{"fieldId":"labels","key":"labels"}],"fields":[{"fieldId":"summary","key":"summary"},{"fieldId":"labels","key":"labels"}]}`), nil), nil
+					return makeHTTPResp(http.StatusOK, []byte(`{"issueTypes":[{"id":"10001","name":"Task"}],"isLast":true}`), nil), nil
+				case strings.Contains(r.URL.Path, "/createmeta/") && strings.Contains(r.URL.Path, "/issuetypes/"):
+					createmetaCalls.Add(1)
+					return makeHTTPResp(http.StatusOK, []byte(`{"values":[{"fieldId":"labels","key":"labels"}],"isLast":true}`), nil), nil
 				case r.URL.Host == "acme.atlassian.net" && r.URL.Path == "/rest/api/3/issue":
 					deliveredHost, deliveredPath = r.URL.Host, r.URL.Path
 					return makeHTTPResp(http.StatusCreated, []byte(`{"id":"10099","key":"OPS-99"}`), nil), nil

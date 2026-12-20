@@ -12,10 +12,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/jstillwa/mailchute/internal/db"
+	"github.com/jstillwa/mailchute/internal/integration"
 	"github.com/jstillwa/mailchute/internal/ir"
 )
 
@@ -90,6 +92,7 @@ type boardRenderOpts struct {
 	Drop        bool
 	EditID      ir.NodeID
 	OverrideWF  *ir.Workflow
+	JiraEditor  *jiraEditorVM
 	FieldErrors map[string]string
 }
 
@@ -254,7 +257,102 @@ func (s *Server) buildBoardViewModel(
 	assistantOpen := r.URL.Query().Get("assistant") == "open"
 	chuteOpen := opts.ChuteOpen || opts.Drop || opts.Step > 0 || opts.ChuteErrMsg != "" ||
 		r.URL.Query().Get("chute") == "open" || r.URL.Query().Get("drop") == "1" || r.URL.Query().Get("step") != ""
-	rootVM := buildTreeVM(wf, editID, opts.FieldErrors, pending, galSummary, dr.Revision, csrfTok, s.integrationAllowBody, userConns...)
+	var jiraEditor *jiraEditorVM
+	if opts.JiraEditor != nil && opts.JiraEditor.NodeID == string(editID) {
+		jiraEditor = opts.JiraEditor
+	} else if editID != "" {
+		if n := wf.Nodes[editID]; n != nil && n.Type == ir.TypeIntegration && n.Integration != nil {
+			q := r.URL.Query()
+			jiraRefresh := q.Get("jira_refresh") == "1" || strings.TrimSpace(q.Get("param_mode")) != ""
+			origConnID := n.Integration.ConnectionID
+			connID := origConnID
+			if jiraRefresh {
+				wf = wf.Clone()
+				nCopy := wf.Nodes[editID]
+				if q.Has("title") {
+					nCopy.Title = strings.TrimSpace(q.Get("title"))
+				}
+				if q.Has("title_template") {
+					nCopy.Integration.TitleTemplate = strings.TrimSpace(q.Get("title_template"))
+				}
+				if q.Has("message_template") {
+					nCopy.Integration.MessageTemplate = strings.TrimSpace(q.Get("message_template"))
+				}
+				if q.Has("include_body") {
+					nCopy.Integration.IncludeBody = q.Get("include_body") == "1" && s.integrationAllowBody
+				}
+				if q.Has("connection_id") {
+					qConn := strings.TrimSpace(q.Get("connection_id"))
+					if qConn != connID {
+						connID = qConn
+						nCopy.Integration.ConnectionID = qConn
+					}
+				}
+			}
+			var selConn db.IntegrationConnection
+			for _, c := range userConns {
+				if c.ID == connID && c.Status != db.ConnDeleted {
+					selConn = c
+					break
+				}
+			}
+			if selConn.ID != "" && selConn.Provider == "jira" {
+				var savedParams map[string]string
+				if origConnID == selConn.ID {
+					savedParams = n.Integration.Params
+				}
+				if jiraRefresh {
+					loadedConnID := strings.TrimSpace(q.Get("jira_loaded_connection_id"))
+					paramMode := q.Get("param_mode")
+					pk := q.Get("param_project_key")
+					sdID := q.Get("param_service_desk_id")
+					it := q.Get("param_issue_type")
+					rtID := q.Get("param_request_type_id")
+					renderedIDs := splitCSVTokens(q.Get("jsm_rendered_field_ids"))
+					fieldVals := extractJSMFieldFormValues(q)
+					if loadedConnID != "" && loadedConnID != selConn.ID {
+						paramMode = ""
+						pk = ""
+						sdID = ""
+						it = ""
+						rtID = ""
+						renderedIDs = nil
+						fieldVals = nil
+					}
+					if !s.allowJiraPickerRequest(user.ID) {
+						jiraEditor = preserveSubmittedJiraVM(string(editID), selConn.ID, paramMode, pk, sdID, it, rtID, renderedIDs, q.Get("jsm_has_unsupported_required") == "1", fieldVals, jiraRateLimitNoticeText)
+					} else {
+						jiraEditor = s.loadJiraEditorVM(ctx, jiraEditorInput{
+							NodeID:               string(editID),
+							Conn:                 selConn,
+							UserID:               user.ID,
+							SavedParams:          savedParams,
+							UseOverrides:         true,
+							ParamMode:            paramMode,
+							ProjectKey:           pk,
+							ServiceDeskID:        sdID,
+							IssueType:            it,
+							RequestTypeID:        rtID,
+							FieldValues:          fieldVals,
+							SubmittedRenderedIDs: tokenSet(renderedIDs),
+							FieldError:           opts.FieldErrors["params"],
+						})
+					}
+				} else {
+					jiraEditor = s.loadJiraEditorVM(ctx, jiraEditorInput{
+						NodeID:      string(editID),
+						Conn:        selConn,
+						UserID:      user.ID,
+						SavedParams: savedParams,
+						FieldError:  opts.FieldErrors["params"],
+					})
+				}
+			} else {
+				jiraEditor = &jiraEditorVM{NodeID: string(editID)}
+			}
+		}
+	}
+	rootVM := buildTreeVM(wf, editID, opts.FieldErrors, pending, galSummary, dr.Revision, csrfTok, s.integrationAllowBody, jiraEditor, userConns...)
 	return boardVM{
 		pageChrome: pageChrome{
 			ShowTopbar:     true,
@@ -629,17 +727,42 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 
 	case ir.TypeIntegration:
 		connID := strings.TrimSpace(r.FormValue("connection_id"))
+		loadedConnID := strings.TrimSpace(r.FormValue("jira_loaded_connection_id"))
 		titleTmpl := strings.TrimSpace(r.FormValue("title_template"))
 		msgTmpl := strings.TrimSpace(r.FormValue("message_template"))
 		incBody := r.FormValue("include_body") == "1" && s.integrationAllowBody
 		pk := strings.TrimSpace(r.FormValue("param_project_key"))
 		it := strings.TrimSpace(r.FormValue("param_issue_type"))
+		sdID := strings.TrimSpace(r.FormValue("param_service_desk_id"))
+		rtID := strings.TrimSpace(r.FormValue("param_request_type_id"))
+		paramMode := strings.ToLower(strings.TrimSpace(r.FormValue("param_mode")))
+		unsupportedFlag := r.FormValue("jsm_has_unsupported_required") == "1"
+		renderedIDs := splitCSVTokens(r.FormValue("jsm_rendered_field_ids"))
+		submittedFieldVals := extractJSMFieldFormValues(r.Form)
+
+		if loadedConnID != "" && loadedConnID != connID {
+			pk = ""
+			it = ""
+			sdID = ""
+			rtID = ""
+			paramMode = ""
+			unsupportedFlag = false
+			renderedIDs = nil
+			submittedFieldVals = nil
+		}
 
 		submittedParams := make(map[string]string)
 		if pk != "" {
 			submittedParams["project_key"] = pk
 		}
-		if it != "" {
+		if rtID != "" || paramMode == "jsm" || sdID != "" {
+			if sdID != "" {
+				submittedParams["service_desk_id"] = sdID
+			}
+			if rtID != "" {
+				submittedParams["request_type_id"] = rtID
+			}
+		} else if it != "" {
 			submittedParams["issue_type"] = it
 		}
 
@@ -657,6 +780,59 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 				n.Integration.Params = submittedParams
 			}
 			return ov
+		}
+
+		if r.FormValue("jira_refresh") == "1" {
+			var ovJira *jiraEditorVM
+			status := http.StatusOK
+			errMsg := ""
+			if connID != "" {
+				conn, cErr := s.db.ForUser(user.ID).GetConnection(r.Context(), connID)
+				if cErr != nil || conn.Status == db.ConnDeleted {
+					ovJira = &jiraEditorVM{
+						NodeID:      string(nodeID),
+						ErrorNotice: "Selected connection was not found or has been deleted.",
+					}
+					errMsg = ovJira.ErrorNotice
+				} else if conn.Provider == "jira" {
+					if !s.allowJiraPickerRequest(user.ID) {
+						status = http.StatusTooManyRequests
+						errMsg = jiraRateLimitNoticeText
+						ovJira = preserveSubmittedJiraVM(string(nodeID), conn.ID, paramMode, pk, sdID, it, rtID, renderedIDs, unsupportedFlag, submittedFieldVals, jiraRateLimitNoticeText)
+					} else {
+						var savedParams map[string]string
+						if node.Integration != nil && node.Integration.ConnectionID == conn.ID {
+							savedParams = node.Integration.Params
+						}
+						ovJira = s.loadJiraEditorVM(r.Context(), jiraEditorInput{
+							NodeID:               string(nodeID),
+							Conn:                 conn,
+							UserID:               user.ID,
+							SavedParams:          savedParams,
+							UseOverrides:         true,
+							ParamMode:            paramMode,
+							ProjectKey:           pk,
+							ServiceDeskID:        sdID,
+							IssueType:            it,
+							RequestTypeID:        rtID,
+							FieldValues:          submittedFieldVals,
+							SubmittedRenderedIDs: tokenSet(renderedIDs),
+						})
+					}
+				} else {
+					ovJira = &jiraEditorVM{NodeID: string(nodeID)}
+				}
+			} else {
+				ovJira = &jiraEditorVM{NodeID: string(nodeID)}
+			}
+			s.renderBoardView(w, r, user, sess, boardRenderOpts{
+				Status:     status,
+				ErrMsg:     errMsg,
+				EditID:     nodeID,
+				OverrideWF: makeOverride(),
+				JiraEditor: ovJira,
+			})
+			return
 		}
 
 		if connID == "" {
@@ -682,12 +858,97 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 		}
 
 		params := make(map[string]string)
-		if conn.Provider == "jira" {
-			if pk != "" {
-				params["project_key"] = pk
+		isJSMMode := rtID != "" || paramMode == "jsm" || sdID != "" || len(renderedIDs) > 0 || len(submittedFieldVals) > 0
+		var savedParams map[string]string
+		if conn.Provider == "jira" && node.Integration != nil && node.Integration.ConnectionID == conn.ID {
+			savedParams = node.Integration.Params
+		}
+		renderJiraErr := func(status int, msg string, invalidFields map[string]bool, skipUpstreamReload bool) {
+			var ovJira *jiraEditorVM
+			if conn.Provider == "jira" {
+				if skipUpstreamReload {
+					ovJira = preserveSubmittedJiraVM(string(nodeID), conn.ID, paramMode, pk, sdID, it, rtID, renderedIDs, unsupportedFlag, submittedFieldVals, msg)
+					ovJira.FieldError = msg
+					applyInvalidFields(ovJira, invalidFields)
+				} else {
+					ovJira = s.loadJiraEditorVM(r.Context(), jiraEditorInput{
+						NodeID:               string(nodeID),
+						Conn:                 conn,
+						UserID:               user.ID,
+						SavedParams:          savedParams,
+						UseOverrides:         true,
+						PreserveUnknownRT:    true,
+						ParamMode:            paramMode,
+						ProjectKey:           pk,
+						ServiceDeskID:        sdID,
+						IssueType:            it,
+						RequestTypeID:        rtID,
+						FieldValues:          submittedFieldVals,
+						SubmittedRenderedIDs: tokenSet(renderedIDs),
+						FieldError:           msg,
+						InvalidFields:        invalidFields,
+					})
+				}
 			}
-			if it != "" {
-				params["issue_type"] = it
+			s.renderBoardView(w, r, user, sess, boardRenderOpts{
+				Status:      status,
+				ErrMsg:      msg,
+				EditID:      nodeID,
+				OverrideWF:  makeOverride(),
+				JiraEditor:  ovJira,
+				FieldErrors: map[string]string{"params": msg},
+			})
+		}
+
+		if conn.Provider == "jira" {
+			if !s.allowJiraPickerRequest(user.ID) {
+				renderJiraErr(http.StatusTooManyRequests, jiraRateLimitNoticeText, nil, true)
+				return
+			}
+			if unsupportedFlag {
+				renderJiraErr(http.StatusUnprocessableEntity, "This JSM Request Type has required fields that Mailchute does not support yet.", map[string]bool{"request_type_id": true}, false)
+				return
+			}
+
+			if isJSMMode {
+				jsmParams, vErrMsg, invalidFields, rawErr := s.verifyAndBuildJSMParams(r.Context(), user.ID, conn, pk, sdID, rtID, unsupportedFlag, renderedIDs, submittedFieldVals)
+				if vErrMsg != "" {
+					if isTransientUpstreamErr(rawErr) &&
+						savedParams != nil &&
+						savedParams["request_type_id"] != "" &&
+						pk == savedParams["project_key"] &&
+						sdID == savedParams["service_desk_id"] &&
+						rtID == savedParams["request_type_id"] &&
+						jsmFieldValuesUnchanged(savedParams, renderedIDs, submittedFieldVals) {
+						for k, v := range savedParams {
+							params[k] = v
+						}
+					} else {
+						status := http.StatusUnprocessableEntity
+						if errors.Is(rawErr, errJiraMetaRateLimited) {
+							status = http.StatusTooManyRequests
+						}
+						renderJiraErr(status, vErrMsg, invalidFields, shouldSkipUpstreamReload(rawErr))
+						return
+					}
+				} else {
+					params = jsmParams
+				}
+			} else {
+				if pk != "" {
+					params["project_key"] = pk
+				}
+				if it != "" {
+					params["issue_type"] = it
+				}
+				if vErrMsg, invalidFields, rawErr := s.verifyJiraCreateFields(r.Context(), user.ID, conn, pk, it); vErrMsg != "" {
+					status := http.StatusUnprocessableEntity
+					if errors.Is(rawErr, errJiraMetaRateLimited) {
+						status = http.StatusTooManyRequests
+					}
+					renderJiraErr(status, vErrMsg, invalidFields, shouldSkipUpstreamReload(rawErr))
+					return
+				}
 			}
 		}
 		submittedParams = params
@@ -695,13 +956,17 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 		if s.integrationRegistry != nil {
 			if prov, ok := s.integrationRegistry.Get(conn.Provider); ok {
 				if pErr := prov.ValidateNodeParams(params); pErr != nil {
-					s.renderBoardView(w, r, user, sess, boardRenderOpts{
-						Status:      http.StatusUnprocessableEntity,
-						ErrMsg:      "Please check the integration parameters.",
-						EditID:      nodeID,
-						OverrideWF:  makeOverride(),
-						FieldErrors: map[string]string{"params": pErr.Error()},
-					})
+					msg := pErr.Error()
+					var invalidFields map[string]bool
+					if errors.Is(pErr, integration.ErrInvalidNodeParams) {
+						if conn.Provider == "jira" {
+							msg = "Select a valid Jira space and issue type or JSM Request Type."
+							invalidFields = jiraInvalidFieldsFromParams(isJSMMode, pk, rtID, it)
+						} else {
+							msg = "Please check the integration parameters."
+						}
+					}
+					renderJiraErr(http.StatusUnprocessableEntity, msg, invalidFields, false)
 					return
 				}
 			}
@@ -1103,7 +1368,7 @@ func (s *Server) handleWorkflowPublish(w http.ResponseWriter, r *http.Request, u
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", vErr.Error(), "")
 		return
 	}
-	if connErr := s.verifyWorkflowConnections(r.Context(), s.db.ForUser(user.ID), wf); connErr != nil {
+	if connErr := s.verifyWorkflowConnections(r.Context(), user.ID, s.db.ForUser(user.ID), wf); connErr != nil {
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", connErr.Error(), "")
 		return
 	}
@@ -1324,7 +1589,7 @@ func collectWorkflowConnectionIDs(wf *ir.Workflow) []string {
 	return ids
 }
 
-func (s *Server) verifyWorkflowConnections(ctx context.Context, repo *db.UserRepo, wf *ir.Workflow) error {
+func (s *Server) verifyWorkflowConnections(ctx context.Context, userID string, repo *db.UserRepo, wf *ir.Workflow) error {
 	if s.integrationRegistry == nil {
 		return nil
 	}
@@ -1351,8 +1616,158 @@ func (s *Server) verifyWorkflowConnections(ctx context.Context, repo *db.UserRep
 					if pErr := prov.ValidateNodeParams(n.Integration.Params); pErr != nil {
 						return fmt.Errorf("step %q: %w", n.Title, pErr)
 					}
+					if c.Provider == "jira" && s.keystore != nil && s.integrationClient != nil {
+						if n.Integration.Params["request_type_id"] != "" {
+							if jErr := s.verifyPublishedJSMNode(ctx, userID, c, n); jErr != nil {
+								return jErr
+							}
+						} else if vErrMsg, _, _ := s.verifyJiraCreateFields(ctx, userID, c, n.Integration.Params["project_key"], n.Integration.Params["issue_type"]); vErrMsg != "" {
+							return fmt.Errorf("step %q: %s", n.Title, vErrMsg)
+						}
+					}
 				}
 			}
+		}
+	}
+	return nil
+}
+
+func (s *Server) verifyPublishedJSMNode(ctx context.Context, userID string, conn db.IntegrationConnection, n *ir.Node) error {
+	pk := strings.TrimSpace(n.Integration.Params["project_key"])
+	sdID := strings.TrimSpace(n.Integration.Params["service_desk_id"])
+	rtID := strings.TrimSpace(n.Integration.Params["request_type_id"])
+	secrets, err := s.decryptConnectionSecrets(userID, conn)
+	if err != nil {
+		return nil
+	}
+	verifyCtx, cancel := context.WithTimeout(ctx, jiraMetaRequestTimeout)
+	defer cancel()
+
+	spacesRes, err := s.jiraMetaCache.getSpaces(verifyCtx, s.integrationClient, userID, conn, conn.ConfigJSON, secrets)
+	if err != nil || spacesRes.JSMScopeDenied || len(spacesRes.Spaces) == 0 {
+		return nil
+	}
+	var matchedSpace *integration.JiraSpace
+	for i := range spacesRes.Spaces {
+		if spacesRes.Spaces[i].Key == pk {
+			sp := spacesRes.Spaces[i]
+			matchedSpace = &sp
+			break
+		}
+	}
+	if matchedSpace != nil {
+		if !matchedSpace.IsJSM || matchedSpace.ServiceDeskID != sdID {
+			return fmt.Errorf("step %q: selected service desk does not match JSM space %s", n.Title, pk)
+		}
+	} else if !spacesRes.Truncated {
+		return fmt.Errorf("step %q: Jira space %s was not found", n.Title, pk)
+	} else {
+		for _, sp := range spacesRes.Spaces {
+			if sp.ServiceDeskID == sdID && sp.Key != pk {
+				return fmt.Errorf("step %q: selected service desk does not match JSM space %s", n.Title, pk)
+			}
+		}
+		if sdSpace, found, lErr := s.jiraMetaCache.getLookupJSMServiceDesk(verifyCtx, s.integrationClient, userID, conn, conn.ConfigJSON, secrets, sdID); lErr == nil {
+			if !found || sdSpace.Key != pk {
+				return fmt.Errorf("step %q: selected service desk does not match JSM space %s", n.Title, pk)
+			}
+		}
+	}
+
+	reqTypes, err := s.jiraMetaCache.getJSMRequestTypes(verifyCtx, s.integrationClient, userID, conn, conn.ConfigJSON, secrets, sdID)
+	if err != nil || len(reqTypes) == 0 {
+		return nil
+	}
+	matchedRT := false
+	for i := range reqTypes {
+		if reqTypes[i].ID == rtID {
+			matchedRT = true
+			break
+		}
+	}
+	if !matchedRT {
+		return fmt.Errorf("step %q: selected JSM Request Type does not belong to service desk %s", n.Title, sdID)
+	}
+
+	rtFields, err := s.jiraMetaCache.getJSMRequestTypeFields(verifyCtx, s.integrationClient, userID, conn, conn.ConfigJSON, secrets, sdID, rtID)
+	if err != nil {
+		return nil
+	}
+	var unsupportedNames []string
+	reqByID := make(map[string]integration.JSMRequiredField, len(rtFields.RequiredFields))
+	for _, rf := range rtFields.RequiredFields {
+		if rf.Unsupported {
+			name := strings.TrimSpace(rf.Name)
+			if name == "" {
+				name = rf.FieldID
+			}
+			unsupportedNames = append(unsupportedNames, name)
+			continue
+		}
+		reqByID[rf.FieldID] = rf
+	}
+	if len(unsupportedNames) > 0 {
+		return fmt.Errorf("step %q: JSM Request Type requires unsupported fields: %s", n.Title, strings.Join(unsupportedNames, ", "))
+	}
+
+	var payload integration.JSMFieldPayload
+	if rawFields := strings.TrimSpace(n.Integration.Params["jsm_fields"]); rawFields != "" {
+		parsed, pErr := integration.ParseJSMFieldPayload(rawFields)
+		if pErr != nil {
+			return fmt.Errorf("step %q: invalid JSM field configuration: %w", n.Title, pErr)
+		}
+		payload = parsed
+	}
+	byID := make(map[string]integration.JSMFieldEntry, len(payload.Fields))
+	for _, entry := range payload.Fields {
+		if _, ok := reqByID[entry.ID]; !ok {
+			return fmt.Errorf("step %q: JSM field %s does not belong to the selected Request Type", n.Title, entry.ID)
+		}
+		byID[entry.ID] = entry
+	}
+	for _, rf := range rtFields.RequiredFields {
+		label := strings.TrimSpace(rf.Name)
+		if label == "" {
+			label = rf.FieldID
+		}
+		entry, ok := byID[rf.FieldID]
+		if !ok {
+			return fmt.Errorf("step %q: required JSM field %s is missing", n.Title, label)
+		}
+		if entry.Kind != string(rf.Kind) {
+			return fmt.Errorf("step %q: JSM field %s kind does not match the Request Type", n.Title, label)
+		}
+		switch rf.Kind {
+		case integration.JSMFieldOption:
+			valid := false
+			for _, vv := range rf.ValidValues {
+				if entry.Value == vv.Value {
+					valid = true
+					break
+				}
+			}
+			if !valid {
+				return fmt.Errorf("step %q: invalid option selected for required JSM field %s", n.Title, label)
+			}
+		case integration.JSMFieldArrayID:
+			if len(entry.Values) == 0 {
+				return fmt.Errorf("step %q: required JSM field %s has no selected values", n.Title, label)
+			}
+			validSet := make(map[string]bool, len(rf.ValidValues))
+			for _, vv := range rf.ValidValues {
+				validSet[vv.Value] = true
+			}
+			for _, v := range entry.Values {
+				if !validSet[v] {
+					return fmt.Errorf("step %q: invalid option selected for required JSM field %s", n.Title, label)
+				}
+			}
+		case integration.JSMFieldTextField, integration.JSMFieldTextArea, integration.JSMFieldDate, integration.JSMFieldNumber:
+			if strings.TrimSpace(entry.Value) == "" {
+				return fmt.Errorf("step %q: required JSM field %s cannot be empty", n.Title, label)
+			}
+		default:
+			return fmt.Errorf("step %q: JSM Request Type requires unsupported field %s", n.Title, label)
 		}
 	}
 	return nil
@@ -1403,4 +1818,316 @@ func randHex(nBytes int) string {
 	b := make([]byte, nBytes)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+func jiraInvalidFieldsFromParams(isJSMMode bool, pk, rtID, it string) map[string]bool {
+	if !integration.IsValidJiraProjectKey(pk) {
+		return map[string]bool{"project_key": true}
+	}
+	if isJSMMode && !integration.IsValidJiraNumericID(rtID) {
+		return map[string]bool{"request_type_id": true}
+	}
+	if !isJSMMode && strings.TrimSpace(it) == "" {
+		return map[string]bool{"issue_type": true}
+	}
+	return map[string]bool{"project_key": true}
+}
+
+func jsmFieldValuesUnchanged(savedParams map[string]string, renderedIDs []string, submitted map[string][]string) bool {
+	if len(renderedIDs) == 0 && len(submitted) == 0 {
+		return true
+	}
+	savedVals := decodeSavedJSMFieldValues(savedParams)
+	if len(submitted) != len(savedVals) {
+		return false
+	}
+	for fid, wantRaw := range savedVals {
+		gotRaw, ok := submitted[fid]
+		if !ok {
+			return false
+		}
+		want := normalizeFieldSlice(wantRaw)
+		got := normalizeFieldSlice(gotRaw)
+		if len(want) != len(got) {
+			return false
+		}
+		for i := range want {
+			if want[i] != got[i] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func normalizeFieldSlice(vals []string) []string {
+	out := make([]string, 0, len(vals))
+	seen := make(map[string]bool, len(vals))
+	for _, raw := range vals {
+		v := strings.TrimSpace(strings.ReplaceAll(raw, "\r\n", "\n"))
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (s *Server) verifyAndBuildJSMParams(
+	ctx context.Context,
+	userID string,
+	conn db.IntegrationConnection,
+	projectKey, serviceDeskID, requestTypeID string,
+	unsupportedFlag bool,
+	renderedIDs []string,
+	submittedFieldVals map[string][]string,
+) (map[string]string, string, map[string]bool, error) {
+	if unsupportedFlag {
+		return nil, "This JSM Request Type has required fields that Mailchute does not support yet.", map[string]bool{"request_type_id": true}, nil
+	}
+	if !integration.IsValidJiraProjectKey(projectKey) {
+		return nil, "Select a valid Jira project key.", map[string]bool{"project_key": true}, nil
+	}
+	if !integration.IsValidJiraNumericID(serviceDeskID) {
+		return nil, "Select a valid JSM service desk.", map[string]bool{"request_type_id": true}, nil
+	}
+	if !integration.IsValidJiraNumericID(requestTypeID) {
+		return nil, "Select a valid JSM Request Type.", map[string]bool{"request_type_id": true}, nil
+	}
+	if s.keystore == nil || s.integrationClient == nil {
+		return nil, "Could not verify JSM metadata — service is temporarily unavailable.", nil, integration.ErrUpstreamUnavailable
+	}
+	secrets, err := s.decryptConnectionSecrets(userID, conn)
+	if err != nil {
+		return nil, "Could not read Jira connection credentials.", nil, err
+	}
+
+	verifyCtx, cancel := context.WithTimeout(ctx, jiraMetaRequestTimeout)
+	defer cancel()
+
+	spacesRes, err := s.jiraMetaCache.getSpaces(verifyCtx, s.integrationClient, userID, conn, conn.ConfigJSON, secrets)
+	if err != nil {
+		return nil, jiraMetaErrorNotice(err, false), nil, err
+	}
+	if spacesRes.JSMScopeDenied {
+		return nil, jiraJSMScopeNoticeText, nil, integration.ErrJSMScopeOrPermission
+	}
+	var matchedSpace *integration.JiraSpace
+	for i := range spacesRes.Spaces {
+		if spacesRes.Spaces[i].Key == projectKey {
+			sp := spacesRes.Spaces[i]
+			matchedSpace = &sp
+			break
+		}
+	}
+	if matchedSpace == nil && !spacesRes.Truncated {
+		return nil, "Selected Jira space was not found.", map[string]bool{"project_key": true}, nil
+	}
+	if matchedSpace != nil && (!matchedSpace.IsJSM || matchedSpace.ServiceDeskID != serviceDeskID) {
+		return nil, "Selected service desk ID does not match the chosen JSM space.", map[string]bool{"request_type_id": true}, nil
+	}
+	if matchedSpace == nil && spacesRes.Truncated {
+		for _, sp := range spacesRes.Spaces {
+			if sp.ServiceDeskID == serviceDeskID && sp.Key != projectKey {
+				return nil, "Selected service desk ID does not match the chosen JSM space.", map[string]bool{"request_type_id": true}, nil
+			}
+		}
+		sdSpace, found, sdErr := s.jiraMetaCache.getLookupJSMServiceDesk(verifyCtx, s.integrationClient, userID, conn, conn.ConfigJSON, secrets, serviceDeskID)
+		if sdErr != nil {
+			return nil, jiraMetaErrorNotice(sdErr, true), map[string]bool{"request_type_id": true}, sdErr
+		}
+		if !found || sdSpace.Key != projectKey {
+			return nil, "Selected service desk ID does not match the chosen JSM space.", map[string]bool{"request_type_id": true}, nil
+		}
+	}
+
+	reqTypes, err := s.jiraMetaCache.getJSMRequestTypes(verifyCtx, s.integrationClient, userID, conn, conn.ConfigJSON, secrets, serviceDeskID)
+	if err != nil {
+		return nil, jiraMetaErrorNotice(err, true), nil, err
+	}
+	var matchedRT *integration.JSMRequestType
+	for i := range reqTypes {
+		if reqTypes[i].ID == requestTypeID {
+			rt := reqTypes[i]
+			matchedRT = &rt
+			break
+		}
+	}
+	if matchedRT == nil {
+		return nil, "Selected Request Type does not belong to this service desk.", map[string]bool{"request_type_id": true}, nil
+	}
+
+	rtFields, err := s.jiraMetaCache.getJSMRequestTypeFields(verifyCtx, s.integrationClient, userID, conn, conn.ConfigJSON, secrets, serviceDeskID, requestTypeID)
+	if err != nil {
+		return nil, jiraMetaErrorNotice(err, true), nil, err
+	}
+
+	var unsupportedNames []string
+	reqByID := make(map[string]integration.JSMRequiredField, len(rtFields.RequiredFields))
+	for _, rf := range rtFields.RequiredFields {
+		if rf.Unsupported {
+			name := strings.TrimSpace(rf.Name)
+			if name == "" {
+				name = rf.FieldID
+			}
+			unsupportedNames = append(unsupportedNames, name)
+			continue
+		}
+		reqByID[rf.FieldID] = rf
+	}
+	if len(unsupportedNames) > 0 {
+		return nil, "Cannot save this Request Type because these required fields are not supported: " + strings.Join(unsupportedNames, ", ") + ".", map[string]bool{"request_type_id": true}, nil
+	}
+
+	submittedKeys := make([]string, 0, len(submittedFieldVals))
+	for fid := range submittedFieldVals {
+		submittedKeys = append(submittedKeys, fid)
+	}
+	sort.Strings(submittedKeys)
+	for _, fid := range submittedKeys {
+		if _, ok := reqByID[fid]; !ok {
+			return nil, "Submitted field " + fid + " does not match the selected Request Type. Reload options and try again.", map[string]bool{fid: true}, nil
+		}
+	}
+	for _, fid := range renderedIDs {
+		if _, ok := reqByID[fid]; !ok {
+			return nil, "Submitted field " + fid + " does not match the selected Request Type. Reload options and try again.", map[string]bool{"request_type_id": true}, nil
+		}
+	}
+
+	var entries []integration.JSMFieldEntry
+	for _, rf := range rtFields.RequiredFields {
+		vals := submittedFieldVals[rf.FieldID]
+		label := strings.TrimSpace(rf.Name)
+		if label == "" {
+			label = rf.FieldID
+		}
+		validSet := make(map[string]bool, len(rf.ValidValues))
+		for _, vv := range rf.ValidValues {
+			validSet[vv.Value] = true
+		}
+
+		switch rf.Kind {
+		case integration.JSMFieldOption:
+			if len(vals) != 1 || strings.TrimSpace(vals[0]) == "" {
+				return nil, "Required field " + label + " must be selected.", map[string]bool{rf.FieldID: true}, nil
+			}
+			v := strings.TrimSpace(vals[0])
+			if !validSet[v] {
+				return nil, "Invalid option selected for " + label + ".", map[string]bool{rf.FieldID: true}, nil
+			}
+			entries = append(entries, integration.JSMFieldEntry{ID: rf.FieldID, Kind: string(rf.Kind), Value: v})
+		case integration.JSMFieldArrayID:
+			if len(vals) == 0 {
+				return nil, "Select at least one value for required field " + label + ".", map[string]bool{rf.FieldID: true}, nil
+			}
+			seen := make(map[string]bool, len(vals))
+			clean := make([]string, 0, len(vals))
+			for _, raw := range vals {
+				v := strings.TrimSpace(raw)
+				if v == "" || !validSet[v] {
+					return nil, "Invalid option selected for " + label + ".", map[string]bool{rf.FieldID: true}, nil
+				}
+				if !seen[v] {
+					seen[v] = true
+					clean = append(clean, v)
+				}
+			}
+			entries = append(entries, integration.JSMFieldEntry{ID: rf.FieldID, Kind: string(rf.Kind), Values: clean})
+		case integration.JSMFieldTextField, integration.JSMFieldDate, integration.JSMFieldNumber:
+			if len(vals) != 1 || strings.TrimSpace(vals[0]) == "" {
+				return nil, "Required field " + label + " cannot be empty.", map[string]bool{rf.FieldID: true}, nil
+			}
+			entries = append(entries, integration.JSMFieldEntry{ID: rf.FieldID, Kind: string(rf.Kind), Value: strings.TrimSpace(vals[0])})
+		case integration.JSMFieldTextArea:
+			if len(vals) != 1 || strings.TrimSpace(vals[0]) == "" {
+				return nil, "Required field " + label + " cannot be empty.", map[string]bool{rf.FieldID: true}, nil
+			}
+			norm := strings.TrimSpace(strings.ReplaceAll(vals[0], "\r\n", "\n"))
+			entries = append(entries, integration.JSMFieldEntry{ID: rf.FieldID, Kind: string(rf.Kind), Value: norm})
+		default:
+			return nil, "Unsupported required field: " + label + ".", map[string]bool{"request_type_id": true}, nil
+		}
+	}
+
+	var omit []string
+	if !rtFields.HasSummary {
+		omit = append(omit, "summary")
+	}
+	if !rtFields.HasDescription {
+		omit = append(omit, "description")
+	}
+
+	params := map[string]string{
+		"project_key":     projectKey,
+		"service_desk_id": serviceDeskID,
+		"request_type_id": requestTypeID,
+	}
+	if rtName := sanitizeRequestTypeName(matchedRT.Name); rtName != "" {
+		params["request_type_name"] = rtName
+	}
+	if len(omit) > 0 || len(entries) > 0 {
+		encoded, encErr := integration.EncodeJSMFieldPayload(integration.JSMFieldPayload{
+			Omit:   omit,
+			Fields: entries,
+		})
+		if encErr != nil {
+			return nil, "One or more JSM field values are invalid.", nil, encErr
+		}
+		params["jsm_fields"] = encoded
+	}
+	return params, "", nil, nil
+}
+
+func (s *Server) verifyJiraCreateFields(
+	ctx context.Context,
+	userID string,
+	conn db.IntegrationConnection,
+	projectKey, issueType string,
+) (string, map[string]bool, error) {
+	if !integration.IsValidJiraProjectKey(projectKey) || issueType == "" {
+		return "", nil, nil
+	}
+	if s.keystore == nil || s.integrationClient == nil {
+		return "", nil, nil
+	}
+	secrets, err := s.decryptConnectionSecrets(userID, conn)
+	if err != nil {
+		return "", nil, nil
+	}
+	verifyCtx, cancel := context.WithTimeout(ctx, jiraMetaRequestTimeout)
+	defer cancel()
+
+	issueTypes, err := s.jiraMetaCache.getIssueTypes(verifyCtx, s.integrationClient, userID, conn, conn.ConfigJSON, secrets, projectKey)
+	if err != nil {
+		if errors.Is(err, errJiraMetaRateLimited) {
+			return jiraRateLimitNoticeText, nil, err
+		}
+		return "", nil, nil
+	}
+	if len(issueTypes) == 0 {
+		return "", nil, nil
+	}
+	var matchedID string
+	for _, it := range issueTypes {
+		if strings.EqualFold(it.Name, issueType) {
+			matchedID = strings.TrimSpace(it.ID)
+			break
+		}
+	}
+	if matchedID == "" || !integration.IsValidJiraNumericID(matchedID) {
+		return "", nil, nil
+	}
+	check, err := s.jiraMetaCache.getCreateFields(verifyCtx, s.integrationClient, userID, conn, conn.ConfigJSON, secrets, projectKey, matchedID)
+	if err != nil {
+		if errors.Is(err, errJiraMetaRateLimited) {
+			return jiraRateLimitNoticeText, nil, err
+		}
+		return "", nil, nil
+	}
+	if len(check.UnsupportedRequiredFields) == 0 {
+		return "", nil, nil
+	}
+	return "Issue type requires unsupported fields on the Create screen: " + strings.Join(check.UnsupportedRequiredFields, ", ") + ".", map[string]bool{"issue_type": true}, nil
 }

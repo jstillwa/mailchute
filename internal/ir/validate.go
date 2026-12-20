@@ -22,7 +22,7 @@ const (
 	MinAndBranches         = 2
 	MaxAndBranches         = 4
 	MaxIntegrationParams   = 6
-	MaxParamValueRunes     = 256
+	MaxParamValueRunes     = 4096
 	MinBuckets             = 2
 	MaxBuckets             = 20
 	MinScaleLevels         = 2

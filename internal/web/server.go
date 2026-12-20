@@ -67,9 +67,12 @@ type Server struct {
 	logger               *slog.Logger
 	now                  func() time.Time
 
-	intGuardMu  sync.Mutex
-	intRateHits map[string][]time.Time
-	intInFlight map[string]bool
+	intGuardMu     sync.Mutex
+	intRateHits    map[string][]time.Time
+	intInFlight    map[string]bool
+	jiraMetaCache  *jiraMetaCache
+	jiraPickerMu   sync.Mutex
+	jiraPickerHits map[string][]time.Time
 
 	uiHandler    http.Handler
 	hooksHandler http.Handler
@@ -119,7 +122,9 @@ func NewServer(cfg Config) (*Server, error) {
 		now:                  nowFn,
 		intRateHits:          make(map[string][]time.Time),
 		intInFlight:          make(map[string]bool),
+		jiraPickerHits:       make(map[string][]time.Time),
 	}
+	s.jiraMetaCache = newJiraMetaCache(func() time.Time { return s.now() })
 
 	s.uiHandler = s.withSecurityAndRecovery(s.buildUIMux())
 	s.hooksHandler = s.buildHooksMux()
@@ -258,6 +263,7 @@ func (s *Server) buildUIMux() *http.ServeMux {
 
 	// Integrations
 	mux.HandleFunc("GET /integrations", s.requireSession(s.handleIntegrationsGet))
+	mux.HandleFunc("GET /integrations/jira-editor", s.requireSession(s.handleJiraEditorFragment))
 	mux.HandleFunc("POST /integrations", s.requireSession(s.handleIntegrationCreate))
 	mux.HandleFunc("POST /integrations/{id}/update", s.requireSession(s.handleIntegrationUpdate))
 	mux.HandleFunc("POST /integrations/{id}/test", s.requireSession(s.handleIntegrationTest))
@@ -325,5 +331,5 @@ func normalizedHostOnly(raw string) string {
 	if host, _, err := net.SplitHostPort(trimmed); err == nil {
 		trimmed = host
 	}
-	return strings.TrimSuffix(strings.ToLower(trimmed), ".")
+	return strings.TrimRight(strings.ToLower(trimmed), ".")
 }

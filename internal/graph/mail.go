@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"strconv"
 	"strings"
@@ -108,6 +109,87 @@ func (m MessageSummary) HasUnsubscribeHeader() bool {
 		}
 	}
 	return false
+}
+
+// IsAtlassianNotification reports whether msg carries Jira/Atlassian automated-notification headers.
+func IsAtlassianNotification(msg MessageSummary) (reason string, ok bool) {
+	for _, v := range msg.HeaderValues("X-JIRA-FingerPrint") {
+		if strings.TrimSpace(v) != "" {
+			return "x-jira-fingerprint", true
+		}
+	}
+	autoSubmitted := false
+	for _, v := range msg.HeaderValues("Auto-Submitted") {
+		token := strings.TrimSpace(strings.SplitN(strings.TrimSpace(v), ";", 2)[0])
+		if token != "" && !strings.EqualFold(token, "no") {
+			autoSubmitted = true
+			break
+		}
+	}
+	if autoSubmitted {
+		if (msg.From != nil && isAtlassianDomain(msg.From.EmailAddress.Address)) ||
+			(msg.Sender != nil && isAtlassianDomain(msg.Sender.EmailAddress.Address)) {
+			return "auto-submitted-atlassian", true
+		}
+		for _, headerName := range []string{"Return-Path", "From", "Sender"} {
+			for _, v := range msg.HeaderValues(headerName) {
+				if isAtlassianDomain(v) {
+					return "auto-submitted-atlassian", true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func isAtlassianDomain(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	var addr string
+	var parsed bool
+	if a, err := mail.ParseAddress(trimmed); err == nil {
+		addr = strings.TrimSpace(a.Address)
+		parsed = true
+	} else {
+		addr = trimmed
+		if strings.HasPrefix(addr, "<") && strings.HasSuffix(addr, ">") {
+			addr = strings.TrimSpace(addr[1 : len(addr)-1])
+		}
+	}
+	at := strings.LastIndexByte(addr, '@')
+	if at <= 0 {
+		return false
+	}
+	if !parsed && strings.IndexByte(addr, '@') != at {
+		return false
+	}
+	d := strings.ToLower(strings.TrimSpace(addr[at+1:]))
+	if strings.HasSuffix(d, ".") && !strings.HasSuffix(d, "..") {
+		d = strings.TrimSuffix(d, ".")
+	}
+	return matchesBaseDomain(d, "atlassian.net") || matchesBaseDomain(d, "atlassian.com")
+}
+
+func matchesBaseDomain(d, base string) bool {
+	if d == base {
+		return true
+	}
+	suffix := "." + base
+	if !strings.HasSuffix(d, suffix) {
+		return false
+	}
+	prefix := strings.TrimSuffix(d, suffix)
+	if prefix == "" {
+		return false
+	}
+	for _, label := range strings.Split(prefix, ".") {
+		if label == "" {
+			return false
+		}
+	}
+	return true
 }
 
 type DeltaResult struct {

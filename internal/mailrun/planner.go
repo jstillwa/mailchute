@@ -178,6 +178,15 @@ func (e *Executor) ProcessMessage(
 		return ErrMoveRateExceeded
 	}
 
+	// Loop guard: drop Jira/JSM integrations for Atlassian notification emails before rate and cap checks.
+	if len(res.Effects.Integrations) > 0 {
+		kept, fErr := e.filterJiraLoopIntegrations(ctx, repo, user.ID, msg, res.Effects.Integrations)
+		if fErr != nil {
+			return fErr
+		}
+		res.Effects.Integrations = kept
+	}
+
 	// Integration-rate circuit breaker and per-user pending-delivery cap.
 	if len(res.Effects.Integrations) > 0 {
 		if e.intRates.wouldExceed(user.ID, len(res.Effects.Integrations)) {
@@ -254,6 +263,47 @@ func (e *Executor) ProcessMessage(
 		return e.handleMessageError(ctx, repo, msg.ID, err)
 	}
 	return nil
+}
+
+func (e *Executor) filterJiraLoopIntegrations(
+	ctx context.Context,
+	repo *db.UserRepo,
+	userID string,
+	msg graph.MessageSummary,
+	integrations []engine.PlannedIntegration,
+) ([]engine.PlannedIntegration, error) {
+	if len(integrations) == 0 {
+		return integrations, nil
+	}
+	reason, isLoop := graph.IsAtlassianNotification(msg)
+	if !isLoop {
+		return integrations, nil
+	}
+	kept := make([]engine.PlannedIntegration, 0, len(integrations))
+	for _, pi := range integrations {
+		conn, cErr := repo.GetConnection(ctx, pi.ConnectionID)
+		if cErr != nil {
+			if errors.Is(cErr, db.ErrNotFound) {
+				kept = append(kept, pi)
+				continue
+			}
+			return nil, cErr
+		}
+		if conn.Provider == "jira" {
+			e.jiraLoopSkipped.Add(1)
+			e.logger.Info("skipped jira integration for atlassian notification email",
+				"user_id", userID,
+				"msg_id", msg.ID,
+				"node_id", pi.NodeID,
+				"connection_id", pi.ConnectionID,
+				"provider", conn.Provider,
+				"reason", reason,
+			)
+			continue
+		}
+		kept = append(kept, pi)
+	}
+	return kept, nil
 }
 
 func (e *Executor) resolveDestinationFolder(

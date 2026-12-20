@@ -1,0 +1,192 @@
+{{define "jira_fields"}}
+<div id="jira-editor-{{.NodeID}}" class="jira-editor-slot">
+{{- if .Active}}
+  <input type="hidden" name="jira_loaded_connection_id" value="{{.ConnectionID}}">
+  {{if eq .EffectiveMode "jsm"}}
+  <input type="hidden" id="pm-{{.NodeID}}" name="param_mode" value="jsm">
+  {{end}}
+  {{if .ErrorNotice}}
+  <div class="jira-notice jira-notice--error" role="alert">{{.ErrorNotice}}</div>
+  {{end}}
+  {{if .ScopeNotice}}
+  <div class="jira-notice jira-notice--error" role="alert">{{.ScopeNotice}}</div>
+  {{end}}
+  {{if .MalformedNotice}}
+  <div id="err-malformed-{{.NodeID}}" class="jira-notice jira-notice--error" role="alert">{{.MalformedNotice}}</div>
+  {{end}}
+
+  <div class="field">
+    <label for="pk-{{.NodeID}}">Jira / JSM space</label>
+    {{if .SpacesTruncated}}
+    <p class="jira-notice jira-notice--warn" role="status">Showing the first 200 spaces (list truncated). Type a space key below if yours is not listed.</p>
+    <input id="pk-{{.NodeID}}" name="param_project_key" type="text" list="jira-spaces-list-{{.NodeID}}" value="{{.ProjectKey}}" placeholder="e.g., OPS"{{if .ProjectKeyError}} aria-invalid="true"{{if .ProjectKeyErrID}} aria-errormessage="{{.ProjectKeyErrID}}"{{end}}{{end}} hx-get="/integrations/jira-editor?node_id={{.NodeID}}" hx-trigger="change" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}" hx-sync="closest form:replace">
+    <datalist id="jira-spaces-list-{{.NodeID}}">
+      {{range .Spaces}}
+      <option value="{{.Key}}">{{.Label}}</option>
+      {{end}}
+    </datalist>
+    {{else if .SpacesLoaded}}
+    <select id="pk-{{.NodeID}}" name="param_project_key"{{if .ProjectKeyError}} aria-invalid="true"{{if .ProjectKeyErrID}} aria-errormessage="{{.ProjectKeyErrID}}"{{end}}{{end}} hx-get="/integrations/jira-editor?node_id={{.NodeID}}" hx-trigger="change" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}" hx-sync="closest form:replace">
+      <option value="">Select a space…</option>
+      {{range .Spaces}}
+      <option value="{{.Key}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>
+      {{end}}
+    </select>
+    {{else}}
+    <input id="pk-{{.NodeID}}" name="param_project_key" type="text" value="{{.ProjectKey}}" placeholder="e.g., OPS"{{if .ProjectKeyError}} aria-invalid="true"{{if .ProjectKeyErrID}} aria-errormessage="{{.ProjectKeyErrID}}"{{end}}{{end}} hx-get="/integrations/jira-editor?node_id={{.NodeID}}" hx-trigger="change" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}" hx-sync="closest form:replace">
+    {{end}}
+  </div>
+
+  {{if .ShowSwitchToJSM}}
+  <div class="jira-notice jira-notice--info" role="status">
+    <p>This step uses legacy Jira Issue mode on a JSM service desk.</p>
+    <a class="button button-quiet button-sm" href="/?edit={{.NodeID}}&amp;jira_refresh=1&amp;connection_id={{.ConnectionID}}&amp;param_project_key={{.ProjectKey}}&amp;param_mode=jsm" hx-get="/integrations/jira-editor?node_id={{.NodeID}}&amp;param_mode=jsm" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-sync="closest form:replace">Switch to JSM Request Type</a>
+  </div>
+  {{end}}
+
+  {{if eq .EffectiveMode "jsm"}}
+    <input type="hidden" id="sd-{{.NodeID}}" name="param_service_desk_id" value="{{.ServiceDeskID}}">
+    <input type="hidden" name="jsm_rendered_field_ids" value="{{.RenderedFieldIDsCSV}}">
+    <input type="hidden" name="jsm_omit_fields" value="{{.OmitFieldsCSV}}">
+    <input type="hidden" name="jsm_has_unsupported_required" value="{{if .HasUnsupportedRequired}}1{{else}}0{{end}}">
+
+    <div class="field">
+      <label for="rt-{{.NodeID}}">JSM Request Type</label>
+      {{if .RequestTypesLoaded}}
+      <select id="rt-{{.NodeID}}" name="param_request_type_id"{{if .RequestTypeError}} aria-invalid="true"{{if .RequestTypeErrID}} aria-errormessage="{{.RequestTypeErrID}}"{{end}}{{end}} hx-get="/integrations/jira-editor?node_id={{.NodeID}}" hx-trigger="change" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}, #sd-{{.NodeID}}, #rt-{{.NodeID}}, #pm-{{.NodeID}}" hx-sync="closest form:replace">
+        <option value="">Select a Request Type…</option>
+        {{range .RequestTypes}}
+        <option value="{{.ID}}"{{if .Selected}} selected{{end}}>{{.Name}}</option>
+        {{end}}
+      </select>
+      {{else}}
+      <input id="rt-{{.NodeID}}" name="param_request_type_id" type="text" value="{{.RequestTypeID}}" placeholder="Request Type ID"{{if .RequestTypeError}} aria-invalid="true"{{if .RequestTypeErrID}} aria-errormessage="{{.RequestTypeErrID}}"{{end}}{{end}}>
+      {{end}}
+    </div>
+
+    {{if .HasUnsupportedRequired}}
+    <div id="err-unsupported-{{.NodeID}}" class="jira-notice jira-notice--error" role="alert">Cannot save this selection because required fields are not supported yet: {{range $i, $name := .UnsupportedFieldNames}}{{if $i}}, {{end}}{{$name}}{{end}}.</div>
+    {{end}}
+
+    {{$nodeID := .NodeID}}
+    {{range .JSMFields}}
+      {{$fieldID := .FieldID}}
+      {{if eq .Kind "option"}}
+      <div class="field">
+        <label for="jsmf-{{$nodeID}}-{{$fieldID}}">{{.Name}} (required)</label>
+        <select id="jsmf-{{$nodeID}}-{{$fieldID}}" name="jsm_field_val_{{$fieldID}}"{{if .HasError}} aria-invalid="true"{{if $.FieldError}} aria-errormessage="err-params-{{$nodeID}}"{{end}}{{end}} required>
+          <option value="">Select…</option>
+          {{range .Options}}
+          <option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>
+          {{end}}
+        </select>
+      </div>
+      {{else if eq .Kind "array_id"}}
+      <fieldset class="jsm-fieldset"{{if .HasError}} aria-invalid="true"{{if $.FieldError}} aria-errormessage="err-params-{{$nodeID}}"{{end}}{{end}}>
+        <legend>{{.Name}} (required)</legend>
+        <div class="jsm-checkbox-list">
+          {{range .Options}}
+          <label class="check-row"><input type="checkbox" name="jsm_field_val_{{$fieldID}}" value="{{.Value}}"{{if .Selected}} checked{{end}}> {{.Label}}</label>
+          {{end}}
+        </div>
+      </fieldset>
+      {{else if eq .Kind "textfield"}}
+      <div class="field">
+        <label for="jsmf-{{$nodeID}}-{{$fieldID}}">{{.Name}} (required)</label>
+        <input id="jsmf-{{$nodeID}}-{{$fieldID}}" name="jsm_field_val_{{$fieldID}}" type="text" maxlength="255" value="{{.Value}}"{{if .HasError}} aria-invalid="true"{{if $.FieldError}} aria-errormessage="err-params-{{$nodeID}}"{{end}}{{end}} required>
+      </div>
+      {{else if eq .Kind "textarea"}}
+      <div class="field">
+        <label for="jsmf-{{$nodeID}}-{{$fieldID}}">{{.Name}} (required)</label>
+        <textarea id="jsmf-{{$nodeID}}-{{$fieldID}}" name="jsm_field_val_{{$fieldID}}" rows="3"{{if .HasError}} aria-invalid="true"{{if $.FieldError}} aria-errormessage="err-params-{{$nodeID}}"{{end}}{{end}} required>{{.Value}}</textarea>
+      </div>
+      {{else if eq .Kind "date"}}
+      <div class="field">
+        <label for="jsmf-{{$nodeID}}-{{$fieldID}}">{{.Name}} (required)</label>
+        <input id="jsmf-{{$nodeID}}-{{$fieldID}}" name="jsm_field_val_{{$fieldID}}" type="date" value="{{.Value}}"{{if .HasError}} aria-invalid="true"{{if $.FieldError}} aria-errormessage="err-params-{{$nodeID}}"{{end}}{{end}} required>
+      </div>
+      {{else if eq .Kind "number"}}
+      <div class="field">
+        <label for="jsmf-{{$nodeID}}-{{$fieldID}}">{{.Name}} (required)</label>
+        <input id="jsmf-{{$nodeID}}-{{$fieldID}}" name="jsm_field_val_{{$fieldID}}" type="number" step="any" value="{{.Value}}"{{if .HasError}} aria-invalid="true"{{if $.FieldError}} aria-errormessage="err-params-{{$nodeID}}"{{end}}{{end}} required>
+      </div>
+      {{end}}
+    {{end}}
+  {{else}}
+    <div class="field">
+      <label for="it-{{.NodeID}}">Jira issue type</label>
+      {{if .IssueTypesLoaded}}
+      <select id="it-{{.NodeID}}" name="param_issue_type"{{if .IssueTypeError}} aria-invalid="true"{{if .IssueTypeErrID}} aria-errormessage="{{.IssueTypeErrID}}"{{end}}{{end}} hx-get="/integrations/jira-editor?node_id={{.NodeID}}" hx-trigger="change" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}, #it-{{.NodeID}}, #pm-{{.NodeID}}" hx-sync="closest form:replace">
+        <option value="">Select an issue type…</option>
+        {{range .IssueTypes}}
+        <option value="{{.Name}}"{{if .Selected}} selected{{end}}>{{.Name}}</option>
+        {{end}}
+      </select>
+      {{else}}
+      <input id="it-{{.NodeID}}" name="param_issue_type" type="text" value="{{.IssueType}}" placeholder="e.g., Task"{{if .IssueTypeError}} aria-invalid="true"{{if .IssueTypeErrID}} aria-errormessage="{{.IssueTypeErrID}}"{{end}}{{end}}>
+      {{end}}
+    </div>
+
+    {{if .HasUnsupportedRequired}}
+    <div id="err-unsupported-{{.NodeID}}" class="jira-notice jira-notice--error" role="alert">Cannot save this issue type because required Create-screen fields are not supported yet: {{range $i, $name := .UnsupportedFieldNames}}{{if $i}}, {{end}}{{$name}}{{end}}.</div>
+    {{end}}
+  {{end}}
+
+  {{if and .ShowRetry (not .JSMFields)}}
+    {{range .PreservedFieldValues}}
+    <input type="hidden" name="jsm_field_val_{{.FieldID}}" value="{{.Value}}">
+    {{end}}
+  {{end}}
+  {{if .ShowRetry}}
+  <div>
+    <button type="button" class="button-quiet button-sm" hx-get="/integrations/jira-editor?node_id={{.NodeID}}" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}, #sd-{{.NodeID}}, #rt-{{.NodeID}}, #it-{{.NodeID}}, #pm-{{.NodeID}}, #jira-editor-{{.NodeID}} [name^='jsm_field_val_']" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-sync="closest form:replace">Retry loading Jira options</button>
+  </div>
+  {{end}}
+
+  {{if .FieldError}}
+  <p class="field-error" id="err-params-{{.NodeID}}">{{.FieldError}}</p>
+  {{end}}
+{{- else if .PreserveSubmitted}}
+  <input type="hidden" name="jira_loaded_connection_id" value="{{.ConnectionID}}">
+  {{if .ErrorNotice}}
+  <div class="jira-notice jira-notice--error" role="alert">{{.ErrorNotice}}</div>
+  {{end}}
+  {{if .ProjectKey}}
+  <input type="hidden" id="pk-{{.NodeID}}" name="param_project_key" value="{{.ProjectKey}}">
+  {{end}}
+  {{if or (eq .EffectiveMode "jsm") .RequestTypeID}}
+    <input type="hidden" id="pm-{{.NodeID}}" name="param_mode" value="jsm">
+    {{if .ServiceDeskID}}
+    <input type="hidden" id="sd-{{.NodeID}}" name="param_service_desk_id" value="{{.ServiceDeskID}}">
+    {{end}}
+    {{if .RequestTypeID}}
+    <input type="hidden" id="rt-{{.NodeID}}" name="param_request_type_id" value="{{.RequestTypeID}}">
+    {{end}}
+    {{if .RenderedFieldIDsCSV}}
+    <input type="hidden" name="jsm_rendered_field_ids" value="{{.RenderedFieldIDsCSV}}">
+    {{end}}
+    {{if .HasUnsupportedRequired}}
+    <input type="hidden" name="jsm_has_unsupported_required" value="1">
+    {{end}}
+  {{else}}
+    {{if eq .EffectiveMode "jira"}}
+    <input type="hidden" id="pm-{{.NodeID}}" name="param_mode" value="jira">
+    {{end}}
+    {{if .IssueType}}
+    <input type="hidden" id="it-{{.NodeID}}" name="param_issue_type" value="{{.IssueType}}">
+    {{end}}
+  {{end}}
+  {{range .PreservedFieldValues}}
+  <input type="hidden" name="jsm_field_val_{{.FieldID}}" value="{{.Value}}">
+  {{end}}
+  <div>
+    <button type="button" class="button-quiet button-sm" hx-get="/integrations/jira-editor?node_id={{.NodeID}}" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}, #sd-{{.NodeID}}, #rt-{{.NodeID}}, #it-{{.NodeID}}, #pm-{{.NodeID}}, #jira-editor-{{.NodeID}} [name^='jsm_field_val_']" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-sync="closest form:replace">Retry loading Jira options</button>
+  </div>
+  {{if .FieldError}}
+  <p class="field-error" id="err-params-{{.NodeID}}">{{.FieldError}}</p>
+  {{end}}
+{{- else if .ErrorNotice}}
+  <div class="jira-notice jira-notice--error" role="alert">{{.ErrorNotice}}</div>
+{{- end -}}
+</div>
+{{end}}

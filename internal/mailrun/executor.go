@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jstillwa/mailchute/internal/db"
@@ -97,8 +98,14 @@ type Executor struct {
 	now                   func() time.Time
 	deferredWait          time.Duration
 
-	moveRates *rateWindow
-	intRates  *rateWindow
+	moveRates       *rateWindow
+	intRates        *rateWindow
+	jiraLoopSkipped atomic.Int64
+}
+
+// JiraLoopGuardSkipped returns the count of Jira/JSM integration nodes skipped by the loop guard.
+func (e *Executor) JiraLoopGuardSkipped() int64 {
+	return e.jiraLoopSkipped.Load()
 }
 
 // ExecutorConfig configures an Executor.
@@ -396,6 +403,14 @@ func (e *Executor) finalizeIntentAndDecision(
 		finalID = msg.ID
 	}
 
+	if len(planned.Integrations) > 0 {
+		filtered, err := e.filterJiraLoopIntegrations(ctx, repo, repo.UserID(), msg, planned.Integrations)
+		if err != nil {
+			return err
+		}
+		planned.Integrations = filtered
+	}
+
 	var deliveries []db.NewIntegrationDelivery
 	if len(planned.Integrations) > 0 && e.keystore != nil {
 		webLink := strings.TrimSpace(applied.WebLink)
@@ -638,15 +653,16 @@ func (e *Executor) patchAndCompleteIntent(
 	}
 
 	msgSummary := graph.MessageSummary{
-		ID:                finalID,
-		InternetMessageID: intent.InternetMessageID,
-		ConversationID:    planned.ConversationID,
-		Subject:           planned.Subject,
-		From:              msg.From,
-		Sender:            msg.Sender,
-		BodyPreview:       msg.BodyPreview,
-		ReceivedDateTime:  intent.ReceivedAt,
-		Categories:        msg.Categories,
+		ID:                     finalID,
+		InternetMessageID:      intent.InternetMessageID,
+		ConversationID:         planned.ConversationID,
+		Subject:                planned.Subject,
+		From:                   msg.From,
+		Sender:                 msg.Sender,
+		BodyPreview:            msg.BodyPreview,
+		ReceivedDateTime:       intent.ReceivedAt,
+		Categories:             msg.Categories,
+		InternetMessageHeaders: msg.InternetMessageHeaders,
 	}
 	if err := e.applyPatchIfNeeded(ctx, mailboxID, msgSummary, planned); err != nil {
 		return err

@@ -221,7 +221,7 @@
     <details class="bucket"{{if eq .CreateForm.Provider "jira"}} open{{end}}>
       <summary>Jira Cloud</summary>
       <div class="bucket-fields">
-        <p class="hint">Scoped Atlassian API tokens are detected automatically. If using a scoped token, include the classic scopes <code>read:jira-work</code> and <code>write:jira-work</code>.</p>
+        <p class="hint">Scoped Atlassian API tokens are detected automatically. If using a scoped token, include the classic scopes <code>read:jira-work</code> and <code>write:jira-work</code> (plus <code>read:servicedesk-request</code> and <code>write:servicedesk-request</code> for Jira Service Management spaces).</p>
         <form class="editor-form" method="post" action="/integrations">
           <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
           <input type="hidden" name="provider" value="jira">
