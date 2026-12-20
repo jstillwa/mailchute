@@ -35,6 +35,7 @@ type Config struct {
 	IntegrationRegistry  *integration.Registry
 	IntegrationAllowBody bool
 	OnSortingChanged     func(userID string, enabled bool)
+	CanaryHalted         func() bool
 	OktaOrigin           string
 	HooksHost            string
 	OrgName              string
@@ -61,6 +62,7 @@ type Server struct {
 	integrationRegistry  *integration.Registry
 	integrationAllowBody bool
 	onSortingChanged     func(userID string, enabled bool)
+	canaryHalted         func() bool
 	templates            *templateSet
 	cspHeader            string
 	hooksHost            string
@@ -115,6 +117,7 @@ func NewServer(cfg Config) (*Server, error) {
 		integrationRegistry:  cfg.IntegrationRegistry,
 		integrationAllowBody: cfg.IntegrationAllowBody,
 		onSortingChanged:     cfg.OnSortingChanged,
+		canaryHalted:         cfg.CanaryHalted,
 		templates:            ts,
 		cspHeader:            buildCSPHeader(cfg.OktaOrigin),
 		hooksHost:            normalizedHostOnly(cfg.HooksHost),

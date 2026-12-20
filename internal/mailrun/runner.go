@@ -53,6 +53,7 @@ type RunnerConfig struct {
 	UserStagger           time.Duration
 	CanaryUPNs            []string
 	AllowEmptyCanaries    bool // strictly for unit tests without canary mailboxes
+	OnCanaryHalt          func(ctx context.Context, reason string)
 	Logger                *slog.Logger
 	Now                   func() time.Time
 }
@@ -76,6 +77,7 @@ type Runner struct {
 	userStagger           time.Duration
 	canaryUPNs            []string
 	allowEmptyCanaries    bool
+	onCanaryHalt          func(ctx context.Context, reason string)
 	logger                *slog.Logger
 	now                   func() time.Time
 
@@ -165,6 +167,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		userStagger:           stagger,
 		canaryUPNs:            append([]string(nil), cfg.CanaryUPNs...),
 		allowEmptyCanaries:    cfg.AllowEmptyCanaries,
+		onCanaryHalt:          cfg.OnCanaryHalt,
 		logger:                logger,
 		now:                   nowFn,
 		userFlight:            make(map[string]*userFlightState),
@@ -179,6 +182,13 @@ func (r *Runner) HasLease() bool {
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()
 	return r.leaseHeld
+}
+
+// CanaryHalted reports whether the RBAC canary failure latch has halted sorting.
+func (r *Runner) CanaryHalted() bool {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	return r.canaryHalted
 }
 
 // LeaseContext returns the active lease-scoped context while this runner holds
@@ -242,8 +252,23 @@ func (r *Runner) runWithLease(parentCtx context.Context) {
 				return
 			case <-ticker.C:
 				ok, err := r.db.RenewLease(leaseCtx, r.leaseKey, r.ownerID, r.leaseTTL)
-				if err != nil || !ok {
-					r.logger.Warn("mailrun: lost runner lease; cancelling active work", "owner_id", r.ownerID)
+				if err != nil {
+					if leaseCtx.Err() != nil {
+						return
+					}
+					r.logger.Warn("mailrun: renew runner lease failed; cancelling active work",
+						"lease_key", r.leaseKey,
+						"owner_id", r.ownerID,
+						"error", err.Error(),
+					)
+					cancelLease()
+					return
+				}
+				if !ok {
+					r.logger.Warn("mailrun: lost runner lease; cancelling active work",
+						"lease_key", r.leaseKey,
+						"owner_id", r.ownerID,
+					)
 					cancelLease()
 					return
 				}
@@ -261,7 +286,7 @@ func (r *Runner) runWithLease(parentCtx context.Context) {
 	}
 
 	// Initial startup cycle immediately upon acquiring lease.
-	_ = r.runHeldCycle(leaseCtx)
+	r.runLoggedCycle(leaseCtx)
 
 	sweepTicker := time.NewTicker(r.sweepInterval)
 	defer sweepTicker.Stop()
@@ -279,8 +304,18 @@ func (r *Runner) runWithLease(parentCtx context.Context) {
 			r.logger.Info("mailrun: released runner lease", "lease_key", r.leaseKey, "owner_id", r.ownerID)
 			return
 		case <-sweepTicker.C:
-			_ = r.runHeldCycle(leaseCtx)
+			r.runLoggedCycle(leaseCtx)
 		}
+	}
+}
+
+func (r *Runner) runLoggedCycle(ctx context.Context) {
+	if err := r.runHeldCycle(ctx); err != nil && ctx.Err() == nil {
+		r.logger.Warn("mailrun: sweep cycle failed",
+			"lease_key", r.leaseKey,
+			"owner_id", r.ownerID,
+			"error", err.Error(),
+		)
 	}
 }
 
@@ -480,36 +515,55 @@ func (r *Runner) ensureCanaryHealthy(ctx context.Context) bool {
 			r.stateMu.Unlock()
 			return true
 		}
-		r.logger.Error("mailrun: RBAC_CANARY_UPNS is empty; refusing to run sorting")
+		var latched bool
 		r.stateMu.Lock()
-		r.canaryHalted = true
+		if !r.canaryHalted {
+			r.canaryHalted = true
+			latched = true
+		}
 		r.canaryHealthy = false
 		r.stateMu.Unlock()
+		if latched {
+			const reason = "RBAC_CANARY_UPNS is empty"
+			r.logger.Error("mailrun: RBAC_CANARY_UPNS is empty; refusing to run sorting")
+			r.notifyCanaryHalt(ctx, reason)
+		}
 		return false
 	}
 
 	err := r.graph.RBACCanaryCheck(ctx, r.canaryUPNs)
 	r.stateMu.Lock()
-	defer r.stateMu.Unlock()
 	if r.canaryHalted {
 		r.canaryHealthy = false
+		r.stateMu.Unlock()
 		return false
 	}
 	if err == nil {
 		r.canaryHealthy = true
 		r.lastCanaryCheck = now
+		r.stateMu.Unlock()
 		return true
 	}
 	if errors.Is(err, graph.ErrCanaryFailed) {
 		r.canaryHalted = true
 		r.canaryHealthy = false
+		r.stateMu.Unlock()
 		r.logger.Error("mailrun: RBAC canary check FAILED; halting all sorting", "error", err.Error())
+		r.notifyCanaryHalt(ctx, err.Error())
 		return false
 	}
 	// Transient canary failure: skip this cycle without permanently halting.
 	r.canaryHealthy = false
+	r.stateMu.Unlock()
 	r.logger.Warn("mailrun: RBAC canary check transient failure; skipping sweep", "error", err.Error())
 	return false
+}
+
+func (r *Runner) notifyCanaryHalt(ctx context.Context, reason string) {
+	if r.onCanaryHalt == nil {
+		return
+	}
+	r.onCanaryHalt(ctx, reason)
 }
 
 func (r *Runner) maybePrune(ctx context.Context) {
@@ -621,9 +675,13 @@ func (r *Runner) TriggerUser(ctx context.Context, userID string) error {
 	st.refs++
 	r.flightMu.Unlock()
 
+	clearedRunning := false
 	releaseFlight := func() {
 		r.flightMu.Lock()
-		st.running = false
+		if !clearedRunning {
+			st.running = false
+			st.dirty = false
+		}
 		st.refs--
 		if st.refs <= 0 && !st.running && !st.dirty {
 			delete(r.userFlight, userID)
@@ -633,14 +691,7 @@ func (r *Runner) TriggerUser(ctx context.Context, userID string) error {
 
 	release, err := r.acquireUserLock(ctx, userID)
 	if err != nil {
-		r.flightMu.Lock()
-		st.running = false
-		st.dirty = false
-		st.refs--
-		if st.refs <= 0 && !st.running && !st.dirty {
-			delete(r.userFlight, userID)
-		}
-		r.flightMu.Unlock()
+		releaseFlight()
 		return err
 	}
 	defer release()
@@ -660,13 +711,18 @@ func (r *Runner) TriggerUser(ctx context.Context, userID string) error {
 			lastErr = err
 		}
 
+		// Atomically inspect dirty and clear running under flightMu so a wakeup
+		// arriving right at sweep exit either coalesces here or starts a new sweep.
 		r.flightMu.Lock()
-		dirty := st.dirty
-		st.dirty = false
-		r.flightMu.Unlock()
-		if !dirty {
-			break
+		if st.dirty {
+			st.dirty = false
+			r.flightMu.Unlock()
+			continue
 		}
+		st.running = false
+		clearedRunning = true
+		r.flightMu.Unlock()
+		break
 	}
 	return lastErr
 }

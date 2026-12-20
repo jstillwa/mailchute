@@ -62,12 +62,13 @@ func (c *Client) resolveWellKnownFolderID(ctx context.Context, mailboxID, escape
 	reqURL := c.endpointURL("/v1.0/users/" + escapedMailbox + "/mailFolders/" + wellKnownName + "?$select=id,displayName,parentFolderId")
 	var raw rawMailFolder
 	if err := c.doJSON(ctx, mailboxID, http.MethodGet, reqURL, nil, &raw); err != nil {
-		if IsNotFound(err) {
-			return "", nil
-		}
-		return "", err
+		return "", fmt.Errorf("graph: resolve well-known folder %q: %w", wellKnownName, err)
 	}
-	return strings.TrimSpace(raw.ID), nil
+	id := strings.TrimSpace(raw.ID)
+	if id == "" {
+		return "", fmt.Errorf("graph: well-known folder %q response missing folder id", wellKnownName)
+	}
+	return id, nil
 }
 
 func (c *Client) listFolderLevel(ctx context.Context, mailboxID, startURL string) ([]rawMailFolder, error) {
@@ -287,9 +288,13 @@ func (c *Client) findOrCreateChildFolder(
 	if depth == 0 && strings.EqualFold(segment, "Inbox") {
 		var raw rawMailFolder
 		inboxURL := c.endpointURL("/v1.0/users/" + escapedMailbox + "/mailFolders/inbox?$select=" + folderSelectFields)
-		if err := c.doJSON(ctx, mailboxID, http.MethodGet, inboxURL, nil, &raw); err == nil && strings.TrimSpace(raw.ID) != "" {
-			return rawToFolder(raw, depth, deletedItemsID), nil
+		if err := c.doJSON(ctx, mailboxID, http.MethodGet, inboxURL, nil, &raw); err != nil {
+			return Folder{}, fmt.Errorf("graph: resolve well-known Inbox folder: %w", err)
 		}
+		if strings.TrimSpace(raw.ID) == "" {
+			return Folder{}, errors.New("graph: well-known Inbox response missing folder id")
+		}
+		return rawToFolder(raw, depth, deletedItemsID), nil
 	}
 
 	payload := struct {

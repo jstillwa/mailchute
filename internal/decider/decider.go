@@ -4,6 +4,7 @@
 package decider
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -605,12 +606,14 @@ func (t *safeTransport) retryDelay(attempt int, retryAfterHeader string) time.Du
 		attempt = 1
 	}
 	if parsed, ok := parseRetryAfter(retryAfterHeader, t.now()); ok {
-		jitter := randomDuration(min(t.baseRetryDelay, 250*time.Millisecond))
-		delay := parsed + jitter
-		if delay > t.maxRetryDelay {
+		if parsed >= t.maxRetryDelay {
 			return t.maxRetryDelay
 		}
-		return delay
+		jitter := randomDuration(min(t.baseRetryDelay, 250*time.Millisecond))
+		if t.maxRetryDelay-parsed <= jitter {
+			return t.maxRetryDelay
+		}
+		return parsed + jitter
 	}
 	shift := min(attempt-1, 6)
 	exp := t.baseRetryDelay * time.Duration(1<<shift)
@@ -630,11 +633,20 @@ func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
 	if val == "" {
 		return 0, false
 	}
-	if secs, err := strconv.Atoi(val); err == nil {
+	const maxRetryAfterSeconds = int64(math.MaxInt64 / int64(time.Second))
+	if secs, err := strconv.ParseInt(val, 10, 64); err == nil {
 		if secs <= 0 {
 			return 0, true
 		}
+		if secs > maxRetryAfterSeconds {
+			return time.Duration(math.MaxInt64), true
+		}
 		return time.Duration(secs) * time.Second, true
+	} else if errors.Is(err, strconv.ErrRange) {
+		if strings.HasPrefix(val, "-") {
+			return 0, true
+		}
+		return time.Duration(math.MaxInt64), true
 	}
 	if t, err := http.ParseTime(val); err == nil {
 		diff := t.Sub(now)
@@ -644,6 +656,11 @@ func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
 		return diff, true
 	}
 	return 0, false
+}
+
+func isEmptyOrNullJSON(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
 }
 
 func randomDuration(maxExclusive time.Duration) time.Duration {

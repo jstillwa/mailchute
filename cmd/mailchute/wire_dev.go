@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jstillwa/mailchute/internal/auth"
@@ -23,15 +24,18 @@ import (
 )
 
 type devWiring struct {
-	integrationClient   *integration.SafeHTTPClient
-	integrationRegistry *integration.Registry
+	integrationClient    *integration.SafeHTTPClient
+	integrationRegistry  *integration.Registry
+	integrationTransport *devRoundTripper
 }
 
 func wireApp(ctx context.Context, cfg *config.Config, database *db.DB, logger *slog.Logger) (*appWiring, error) {
 	sessions, err := auth.NewSessionManager(auth.SessionConfig{
-		DB:      database,
-		BaseURL: cfg.BaseURL,
-		Secret:  []byte(cfg.SessionSecret.Reveal()),
+		DB:         database,
+		BaseURL:    cfg.BaseURL,
+		Secret:     []byte(cfg.SessionSecret.Reveal()),
+		CSRFSecret: []byte(cfg.CSRFSecret.Reveal()),
+		Logger:     logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init sessions: %w", err)
@@ -53,9 +57,10 @@ func wireApp(ctx context.Context, cfg *config.Config, database *db.DB, logger *s
 	if err != nil {
 		return nil, fmt.Errorf("init integration keystore: %w", err)
 	}
+	devRT := &devRoundTripper{}
 	intClient := integration.NewSafeHTTPClient(integration.SafeClientConfig{
 		BlockedCIDRs: cfg.IntegrationBlockedCIDRs,
-		Transport:    devRoundTripper{},
+		Transport:    devRT,
 	})
 	intRegistry := integration.NewDefaultRegistry(integration.DefaultRegistryConfig{
 		WebhookAllowedHosts: cfg.IntegrationWebhookAllowedHosts,
@@ -123,17 +128,34 @@ func wireApp(ctx context.Context, cfg *config.Config, database *db.DB, logger *s
 
 	return &appWiring{
 		devWiring: devWiring{
-			integrationClient:   intClient,
-			integrationRegistry: intRegistry,
+			integrationClient:    intClient,
+			integrationRegistry:  intRegistry,
+			integrationTransport: devRT,
 		},
-		server: srv,
-		runner: runner,
+		sessions: sessions,
+		server:   srv,
+		runner:   runner,
 	}, nil
 }
 
-type devRoundTripper struct{}
+type devRoundTripper struct {
+	mu       sync.Mutex
+	observer func(method, path string)
+}
 
-func (devRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+func (d *devRoundTripper) setObserver(fn func(method, path string)) {
+	d.mu.Lock()
+	d.observer = fn
+	d.mu.Unlock()
+}
+
+func (d *devRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	d.mu.Lock()
+	obs := d.observer
+	d.mu.Unlock()
+	if obs != nil {
+		obs(req.Method, req.URL.Path)
+	}
 	host := strings.ToLower(req.URL.Hostname())
 	path := req.URL.Path
 	status := http.StatusOK

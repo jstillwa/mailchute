@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -215,7 +216,10 @@ func (e *Executor) ReconcileOpenIntents(ctx context.Context, user db.User) error
 			return err
 		}
 		if err := e.reconcileOneIntent(ctx, user, repo, mailboxID, intent); err != nil {
-			if isOutageError(err) {
+			if isOutageError(err) ||
+				errors.Is(err, ErrMoveRateExceeded) ||
+				errors.Is(err, ErrIntegrationRateExceeded) ||
+				errors.Is(err, db.ErrPendingDeliveriesLimit) {
 				return err
 			}
 			e.logger.Warn("mailrun: reconcile intent failed",
@@ -229,7 +233,118 @@ func (e *Executor) ReconcileOpenIntents(ctx context.Context, user db.User) error
 	return nil
 }
 
+func (e *Executor) markIntentOutcomeUnknown(
+	ctx context.Context,
+	repo *db.UserRepo,
+	intent db.Intent,
+	reason string,
+) error {
+	err := repo.UpdateIntent(ctx, intent.ImmutableMsgID, intent.WorkflowVersionID, db.IntentOutcomeUnknown, intent.AppliedEffectsJSON)
+	attrs := []any{
+		"user_id", repo.UserID(),
+		"msg_id", intent.ImmutableMsgID,
+		"version_id", intent.WorkflowVersionID,
+		"from_status", string(intent.Status),
+		"reason", reason,
+	}
+	if err != nil {
+		attrs = append(attrs, "error", err.Error())
+	}
+	e.logger.Warn("mailrun: intent transitioned to outcome_unknown", attrs...)
+	return err
+}
+
+func (e *Executor) checkMoveRateLimit(ctx context.Context, repo *db.UserRepo, userID, msgID string) error {
+	if !e.moveRates.wouldExceed(userID, 1) {
+		return nil
+	}
+	if sErr := repo.SetSortingEnabled(ctx, false); sErr != nil {
+		e.logger.Error("mailrun: failed to auto-pause sorting on move-rate breach", "user_id", userID, "error", sErr.Error())
+	}
+	e.logger.Error("mailrun: move-rate circuit breaker tripped (>50 moves in 10m); paused user sorting",
+		"user_id", userID,
+		"msg_id", msgID,
+	)
+	return ErrMoveRateExceeded
+}
+
+func (e *Executor) checkIntegrationLimits(ctx context.Context, repo *db.UserRepo, userID, msgID string, count int) error {
+	if count <= 0 {
+		return nil
+	}
+	if e.intRates.wouldExceed(userID, count) {
+		if sErr := repo.SetSortingEnabled(ctx, false); sErr != nil {
+			e.logger.Error("mailrun: failed to auto-pause sorting on integration-rate breach", "user_id", userID, "error", sErr.Error())
+		}
+		e.logger.Error("mailrun: integration-rate circuit breaker tripped; paused user sorting",
+			"user_id", userID,
+			"msg_id", msgID,
+		)
+		return ErrIntegrationRateExceeded
+	}
+	pending, pErr := repo.CountPendingDeliveries(ctx)
+	if pErr != nil {
+		return pErr
+	}
+	if pending+int64(count) > int64(e.maxPendingDeliveries) {
+		return db.ErrPendingDeliveriesLimit
+	}
+	return nil
+}
+
+func isPermanentGraphClientError(err error) bool {
+	if err == nil || errors.Is(err, graph.ErrAmbiguousOutcome) {
+		return false
+	}
+	var ge *graph.GraphError
+	if !errors.As(err, &ge) {
+		return false
+	}
+	if ge.Status == http.StatusTooManyRequests || ge.Status == http.StatusUnauthorized || ge.IsAccessDenied() {
+		return false
+	}
+	return ge.Status >= 400 && ge.Status < 500
+}
+
+func humanChangedReadOrFlag(msg graph.MessageSummary, pre PreActionState) bool {
+	return (msg.IsRead && !pre.IsRead) || (msg.IsFlagged() && !strings.EqualFold(pre.FlagStatus, "flagged"))
+}
+
+func verifyMessageIdentity(msg graph.MessageSummary, intent db.Intent) (string, bool) {
+	if msg.IsDraft {
+		return "message_is_draft", false
+	}
+	if want := strings.TrimSpace(intent.InternetMessageID); want != "" {
+		if got := strings.TrimSpace(msg.InternetMessageID); got != "" && !strings.EqualFold(got, want) {
+			return "internet_message_id_mismatch", false
+		}
+	}
+	return "", true
+}
+
 func (e *Executor) reconcileOneIntent(
+	ctx context.Context,
+	user db.User,
+	repo *db.UserRepo,
+	mailboxID string,
+	intent db.Intent,
+) error {
+	err := e.reconcileOneIntentInner(ctx, user, repo, mailboxID, intent)
+	if err != nil && isPermanentGraphClientError(err) {
+		var ge *graph.GraphError
+		reason := "permanent_graph_4xx"
+		if errors.As(err, &ge) {
+			reason = fmt.Sprintf("permanent_graph_%d", ge.Status)
+		}
+		if mErr := e.markIntentOutcomeUnknown(ctx, repo, intent, reason); mErr != nil && !errors.Is(mErr, db.ErrInvalidTransition) {
+			return mErr
+		}
+		return nil
+	}
+	return err
+}
+
+func (e *Executor) reconcileOneIntentInner(
 	ctx context.Context,
 	user db.User,
 	repo *db.UserRepo,
@@ -238,7 +353,7 @@ func (e *Executor) reconcileOneIntent(
 ) error {
 	var planned PlannedEffects
 	if err := json.Unmarshal(intent.PlannedEffectsJSON, &planned); err != nil {
-		_ = repo.UpdateIntent(ctx, intent.ImmutableMsgID, intent.WorkflowVersionID, db.IntentOutcomeUnknown, intent.AppliedEffectsJSON)
+		_ = e.markIntentOutcomeUnknown(ctx, repo, intent, "decode_planned_effects_failed")
 		return fmt.Errorf("decode planned effects: %w", err)
 	}
 	var applied AppliedEffects
@@ -254,12 +369,18 @@ func (e *Executor) reconcileOneIntent(
 
 	switch intent.Status {
 	case db.IntentPlanned:
-		msg, found, err := e.lookupMessageWithFallback(ctx, mailboxID, intent.ImmutableMsgID, intent.InternetMessageID, "")
+		msg, found, err := e.lookupMessageWithFallback(ctx, mailboxID, intent.ImmutableMsgID, intent.InternetMessageID, pre.ParentFolderID)
 		if err != nil {
 			return err
 		}
 		if !found {
-			return repo.UpdateIntent(ctx, intent.ImmutableMsgID, intent.WorkflowVersionID, db.IntentOutcomeUnknown, intent.AppliedEffectsJSON)
+			return e.markIntentOutcomeUnknown(ctx, repo, intent, "message_not_found")
+		}
+		if reason, ok := verifyMessageIdentity(msg, intent); !ok {
+			return e.markIntentOutcomeUnknown(ctx, repo, intent, reason)
+		}
+		if msg.ID != intent.ImmutableMsgID {
+			return e.markIntentOutcomeUnknown(ctx, repo, intent, "fallback_copy_in_planned")
 		}
 		if hasCategory(msg.Categories, ProcessedCategory) {
 			applied.FinalImmutableID = msg.ID
@@ -267,33 +388,82 @@ func (e *Executor) reconcileOneIntent(
 			return e.finalizeIntentAndDecision(ctx, repo, mailboxID, intent, planned, applied, msg, false, "")
 		}
 		if pre.ParentFolderID != "" && msg.ParentFolderID != pre.ParentFolderID {
-			return repo.UpdateIntent(ctx, intent.ImmutableMsgID, intent.WorkflowVersionID, db.IntentOutcomeUnknown, intent.AppliedEffectsJSON)
+			return e.markIntentOutcomeUnknown(ctx, repo, intent, "parent_folder_changed")
 		}
-		if msg.IsRead && !pre.IsRead || msg.IsFlagged() && !strings.EqualFold(pre.FlagStatus, "flagged") {
-			return repo.UpdateIntent(ctx, intent.ImmutableMsgID, intent.WorkflowVersionID, db.IntentOutcomeUnknown, intent.AppliedEffectsJSON)
+		if humanChangedReadOrFlag(msg, pre) {
+			return e.markIntentOutcomeUnknown(ctx, repo, intent, "human_changed_read_or_flag")
+		}
+		if len(planned.Integrations) > 0 {
+			filtered, fErr := e.filterJiraLoopIntegrations(ctx, repo, user.ID, msg, planned.Integrations)
+			if fErr != nil {
+				return fErr
+			}
+			planned.Integrations = filtered
+			if err := e.checkIntegrationLimits(ctx, repo, user.ID, intent.ImmutableMsgID, len(planned.Integrations)); err != nil {
+				return err
+			}
 		}
 		return e.executeLiveIntent(ctx, user, repo, mailboxID, intent, planned, pre, msg, false, "")
 
 	case db.IntentMoving:
-		msg, found, err := e.lookupMessageWithFallback(ctx, mailboxID, intent.ImmutableMsgID, intent.InternetMessageID, planned.DestinationFolderID)
+		expectedDestID := ""
+		if needsMove {
+			expectedDestID = e.resolveKnownDestinationID(ctx, repo, mailboxID, planned)
+		}
+		msg, found, err := e.lookupMessageWithFallback(ctx, mailboxID, intent.ImmutableMsgID, intent.InternetMessageID, expectedDestID)
 		if err != nil {
 			return err
 		}
 		if !found {
-			return repo.UpdateIntent(ctx, intent.ImmutableMsgID, intent.WorkflowVersionID, db.IntentOutcomeUnknown, intent.AppliedEffectsJSON)
+			return e.markIntentOutcomeUnknown(ctx, repo, intent, "message_not_found")
+		}
+		if reason, ok := verifyMessageIdentity(msg, intent); !ok {
+			return e.markIntentOutcomeUnknown(ctx, repo, intent, reason)
 		}
 
 		// Determine if Move already took place by checking folder change or rotated ID.
 		movedAlready := !needsMove || msg.ID != intent.ImmutableMsgID || (pre.ParentFolderID != "" && msg.ParentFolderID != pre.ParentFolderID)
 		if !movedAlready {
 			// Crash happened after DB commit of IntentMoving and before Graph MoveMessage.
-			// Execute from IntentMoving without re-entering planned -> moving.
+			// Check for intervening human mutations before executing the move.
+			if hasCategory(msg.Categories, ProcessedCategory) {
+				return e.markIntentOutcomeUnknown(ctx, repo, intent, "already_processed_before_move")
+			}
+			if humanChangedReadOrFlag(msg, pre) {
+				return e.markIntentOutcomeUnknown(ctx, repo, intent, "human_changed_read_or_flag")
+			}
 			return e.executeMoveFromMovingState(ctx, user, repo, mailboxID, intent, planned, msg, false, "")
 		}
-		if needsMove && pre.ParentFolderID != "" && msg.ParentFolderID != pre.ParentFolderID && msg.ID == intent.ImmutableMsgID {
-			if destID := e.resolveKnownDestinationID(ctx, repo, planned); destID != "" && msg.ParentFolderID != destID {
-				return repo.UpdateIntent(ctx, intent.ImmutableMsgID, intent.WorkflowVersionID, db.IntentOutcomeUnknown, intent.AppliedEffectsJSON)
+
+		if needsMove {
+			if msg.ID != intent.ImmutableMsgID {
+				if want := strings.TrimSpace(intent.InternetMessageID); want != "" && !strings.EqualFold(strings.TrimSpace(msg.InternetMessageID), want) {
+					return e.markIntentOutcomeUnknown(ctx, repo, intent, "fallback_internet_message_id_mismatch")
+				}
+				if expectedDestID == "" {
+					return e.markIntentOutcomeUnknown(ctx, repo, intent, "unverified_fallback_destination")
+				}
 			}
+			if expectedDestID != "" && strings.TrimSpace(msg.ParentFolderID) != expectedDestID {
+				return e.markIntentOutcomeUnknown(ctx, repo, intent, "unexpected_parent_folder")
+			}
+		} else {
+			if msg.ID != intent.ImmutableMsgID {
+				return e.markIntentOutcomeUnknown(ctx, repo, intent, "unexpected_id_change_without_move")
+			}
+			if pre.ParentFolderID != "" && msg.ParentFolderID != pre.ParentFolderID {
+				return e.markIntentOutcomeUnknown(ctx, repo, intent, "parent_folder_changed")
+			}
+		}
+
+		if hasCategory(msg.Categories, ProcessedCategory) {
+			applied.Moved = needsMove
+			applied.FinalImmutableID = msg.ID
+			applied.Patched = true
+			return e.finalizeIntentAndDecision(ctx, repo, mailboxID, intent, planned, applied, msg, false, "")
+		}
+		if humanChangedReadOrFlag(msg, pre) {
+			return e.markIntentOutcomeUnknown(ctx, repo, intent, "human_changed_read_or_flag")
 		}
 
 		applied.Moved = needsMove
@@ -301,16 +471,42 @@ func (e *Executor) reconcileOneIntent(
 		return e.patchAndCompleteIntent(ctx, repo, mailboxID, intent, planned, applied, msg, false, "")
 
 	case db.IntentPatching:
-		targetID := applied.FinalImmutableID
-		if targetID == "" {
+		targetID := strings.TrimSpace(applied.FinalImmutableID)
+		hasFinalID := targetID != ""
+		if !hasFinalID {
 			targetID = intent.ImmutableMsgID
 		}
-		msg, found, err := e.lookupMessageWithFallback(ctx, mailboxID, targetID, intent.InternetMessageID, planned.DestinationFolderID)
+		expectedParentID := ""
+		if needsMove {
+			expectedParentID = e.resolveKnownDestinationID(ctx, repo, mailboxID, planned)
+		} else {
+			expectedParentID = strings.TrimSpace(pre.ParentFolderID)
+		}
+		msg, found, err := e.lookupMessageWithFallback(ctx, mailboxID, targetID, intent.InternetMessageID, expectedParentID)
 		if err != nil {
 			return err
 		}
 		if !found {
-			return repo.UpdateIntent(ctx, intent.ImmutableMsgID, intent.WorkflowVersionID, db.IntentOutcomeUnknown, intent.AppliedEffectsJSON)
+			return e.markIntentOutcomeUnknown(ctx, repo, intent, "message_not_found")
+		}
+		if reason, ok := verifyMessageIdentity(msg, intent); !ok {
+			return e.markIntentOutcomeUnknown(ctx, repo, intent, reason)
+		}
+		if msg.ID != targetID {
+			if hasFinalID || !needsMove {
+				return e.markIntentOutcomeUnknown(ctx, repo, intent, "fallback_copy_id_mismatch")
+			}
+			if want := strings.TrimSpace(intent.InternetMessageID); want != "" && !strings.EqualFold(strings.TrimSpace(msg.InternetMessageID), want) {
+				return e.markIntentOutcomeUnknown(ctx, repo, intent, "fallback_internet_message_id_mismatch")
+			}
+			if expectedParentID == "" || strings.TrimSpace(msg.ParentFolderID) != expectedParentID {
+				return e.markIntentOutcomeUnknown(ctx, repo, intent, "fallback_parent_mismatch")
+			}
+		} else if !hasCategory(msg.Categories, ProcessedCategory) && expectedParentID != "" && strings.TrimSpace(msg.ParentFolderID) != expectedParentID {
+			return e.markIntentOutcomeUnknown(ctx, repo, intent, "parent_folder_changed")
+		}
+		if !hasCategory(msg.Categories, ProcessedCategory) && humanChangedReadOrFlag(msg, pre) {
+			return e.markIntentOutcomeUnknown(ctx, repo, intent, "human_changed_read_or_flag")
 		}
 		applied.FinalImmutableID = msg.ID
 		if err := e.applyPatchIfNeeded(ctx, mailboxID, msg, planned); err != nil {
@@ -351,7 +547,12 @@ func (e *Executor) lookupMessageWithFallback(
 	}
 	if preferredDestFolderID != "" {
 		for _, m := range matches {
-			if strings.EqualFold(m.ParentFolderID, preferredDestFolderID) {
+			if !m.IsDraft && strings.EqualFold(strings.TrimSpace(m.ParentFolderID), preferredDestFolderID) {
+				return m, true, nil
+			}
+		}
+		for _, m := range matches {
+			if strings.EqualFold(strings.TrimSpace(m.ParentFolderID), preferredDestFolderID) {
 				return m, true, nil
 			}
 		}
@@ -409,6 +610,12 @@ func (e *Executor) finalizeIntentAndDecision(
 			return err
 		}
 		planned.Integrations = filtered
+	}
+
+	if len(planned.Integrations) > 0 {
+		if err := e.checkIntegrationLimits(ctx, repo, repo.UserID(), intent.ImmutableMsgID, len(planned.Integrations)); err != nil {
+			return err
+		}
 	}
 
 	var deliveries []db.NewIntegrationDelivery
@@ -579,6 +786,9 @@ func (e *Executor) executeLiveIntent(
 	cachedBody string,
 ) error {
 	if isMovePlacement(planned.Placement) {
+		if err := e.checkMoveRateLimit(ctx, repo, user.ID, intent.ImmutableMsgID); err != nil {
+			return err
+		}
 		if err := repo.UpdateIntent(ctx, intent.ImmutableMsgID, intent.WorkflowVersionID, db.IntentMoving, intent.AppliedEffectsJSON); err != nil {
 			return err
 		}
@@ -601,6 +811,9 @@ func (e *Executor) executeMoveFromMovingState(
 	hasCachedBody bool,
 	cachedBody string,
 ) error {
+	if err := e.checkMoveRateLimit(ctx, repo, user.ID, intent.ImmutableMsgID); err != nil {
+		return err
+	}
 	destID := planned.DestinationFolderID
 	if planned.Placement == ir.PlacementArchive {
 		destID = "archive"
@@ -616,10 +829,17 @@ func (e *Executor) executeMoveFromMovingState(
 				return rErr
 			}
 			if !safeOK {
-				_ = repo.UpdateIntent(ctx, intent.ImmutableMsgID, intent.WorkflowVersionID, db.IntentOutcomeUnknown, intent.AppliedEffectsJSON)
+				_ = e.markIntentOutcomeUnknown(ctx, repo, intent, "destination_under_deleted_items")
 				return fmt.Errorf("destination folder moved under Deleted Items")
 			}
 			planned.DestinationFolderID = refreshedID
+			plannedJSON, mErr := encodeJSON(planned)
+			if mErr != nil {
+				return mErr
+			}
+			if uErr := repo.UpdateIntentPlannedEffects(ctx, intent.ImmutableMsgID, intent.WorkflowVersionID, plannedJSON); uErr != nil {
+				return uErr
+			}
 			moved, err = e.graph.MoveMessage(ctx, mailboxID, intent.ImmutableMsgID, refreshedID)
 		}
 		if err != nil {
@@ -671,32 +891,37 @@ func (e *Executor) patchAndCompleteIntent(
 	return e.finalizeIntentAndDecision(ctx, repo, mailboxID, intent, planned, applied, msgSummary, hasCachedBody, cachedBody)
 }
 
-func (e *Executor) resolveKnownDestinationID(ctx context.Context, repo *db.UserRepo, planned PlannedEffects) string {
+func (e *Executor) resolveKnownDestinationID(ctx context.Context, repo *db.UserRepo, mailboxID string, planned PlannedEffects) string {
 	if planned.Placement == ir.PlacementMoveFolder {
 		if id := strings.TrimSpace(planned.DestinationFolderID); id != "" {
 			return id
 		}
-		folders, err := repo.FolderCache(ctx)
-		if err == nil {
-			if f, ok := findCachedFolder(folders, planned.Folder); ok {
-				return f.FolderID
-			}
-		}
-		return ""
-	}
-	folders, err := repo.FolderCache(ctx)
-	if err != nil {
-		return ""
+		return e.lookupCachedOrWalkedFolderID(ctx, repo, mailboxID, planned.Folder)
 	}
 	switch planned.Placement {
 	case ir.PlacementArchive:
-		if f, ok := findCachedFolder(folders, ir.BinArchive); ok {
-			return f.FolderID
-		}
+		return e.lookupCachedOrWalkedFolderID(ctx, repo, mailboxID, ir.BinArchive)
 	case ir.PlacementDelete:
-		if f, ok := findCachedFolder(folders, ir.BinDeletedItems); ok {
-			return f.FolderID
+		return e.lookupCachedOrWalkedFolderID(ctx, repo, mailboxID, ir.BinDeletedItems)
+	}
+	return ""
+}
+
+func (e *Executor) lookupCachedOrWalkedFolderID(ctx context.Context, repo *db.UserRepo, mailboxID, path string) string {
+	folders, err := repo.FolderCache(ctx)
+	if err == nil && len(folders) > 0 {
+		if f, ok := findCachedFolder(folders, path); ok && strings.TrimSpace(f.FolderID) != "" {
+			return strings.TrimSpace(f.FolderID)
 		}
+	}
+	walked, err := e.graph.WalkFolders(ctx, mailboxID)
+	if err != nil {
+		return ""
+	}
+	dbFolders := toDBFolders(walked)
+	_ = repo.ReplaceFolderCache(ctx, dbFolders)
+	if f, ok := findCachedFolder(dbFolders, path); ok && strings.TrimSpace(f.FolderID) != "" {
+		return strings.TrimSpace(f.FolderID)
 	}
 	return ""
 }

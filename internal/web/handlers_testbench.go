@@ -29,6 +29,7 @@ func (s *Server) handleTestGenerate(w http.ResponseWriter, r *http.Request, user
 	}
 	dr, wf, err := s.ensureDraft(r.Context(), user)
 	if err != nil {
+		logWarn(s.logger, "web: load draft for test generate failed", err)
 		http.Error(w, "load draft failed", http.StatusInternalServerError)
 		return
 	}
@@ -54,6 +55,7 @@ func (s *Server) handleTestGenerate(w http.ResponseWriter, r *http.Request, user
 		return
 	}
 	if err := s.db.ForUser(user.ID).SetDraftDeck(r.Context(), deckBytes); err != nil {
+		logWarn(s.logger, "web: save test deck failed", err)
 		http.Error(w, "save deck failed", http.StatusInternalServerError)
 		return
 	}
@@ -63,6 +65,7 @@ func (s *Server) handleTestGenerate(w http.ResponseWriter, r *http.Request, user
 			ChuteOpen: true,
 		})
 		if err != nil {
+			logWarn(s.logger, "web: load draft after test generate failed", err)
 			http.Error(w, "load draft failed", http.StatusInternalServerError)
 			return
 		}
@@ -91,6 +94,7 @@ func (s *Server) renderDropError(
 func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
 	dr, wf, err := s.ensureDraft(r.Context(), user)
 	if err != nil {
+		logWarn(s.logger, "web: load draft for test drop failed", err)
 		http.Error(w, "load draft failed", http.StatusInternalServerError)
 		return
 	}
@@ -123,6 +127,7 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 			IntegrationPreviews: s.buildIntegrationPreviews(r.Context(), user.ID, lastEmail, lastRes),
 		}
 		if err := s.saveDeckState(r.Context(), user.ID, st); err != nil {
+			logWarn(s.logger, "web: save test trace failed", err)
 			http.Error(w, "save test trace failed", http.StatusInternalServerError)
 			return
 		}
@@ -156,6 +161,7 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 			st.Emails = st.Emails[:coach.MaxSampleEmails]
 		}
 		st.Landings[em.ID] = res.Effects.Folder
+		pruneDeckLandings(&st)
 		st.LastDrop = &storedDropTrace{
 			Email:               em,
 			Steps:               res.Steps,
@@ -164,6 +170,7 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 			IntegrationPreviews: s.buildIntegrationPreviews(r.Context(), user.ID, em, res),
 		}
 		if err := s.saveDeckState(r.Context(), user.ID, st); err != nil {
+			logWarn(s.logger, "web: save test trace failed", err)
 			http.Error(w, "save test trace failed", http.StatusInternalServerError)
 			return
 		}
@@ -314,6 +321,21 @@ func (s *Server) buildIntegrationPreviews(ctx context.Context, userID string, em
 		})
 	}
 	return out
+}
+
+func pruneDeckLandings(st *storedDeckState) {
+	if len(st.Landings) == 0 {
+		return
+	}
+	active := make(map[string]struct{}, len(st.Emails))
+	for _, em := range st.Emails {
+		active[em.ID] = struct{}{}
+	}
+	for id := range st.Landings {
+		if _, ok := active[id]; !ok {
+			delete(st.Landings, id)
+		}
+	}
 }
 
 func (s *Server) saveDeckState(ctx context.Context, userID string, st storedDeckState) error {

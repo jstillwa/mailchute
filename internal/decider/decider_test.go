@@ -877,3 +877,243 @@ func TestNoulValidationMissingNullWrongTypeAndZero(t *testing.T) {
 		})
 	}
 }
+
+func TestParseRetryAfterGuardsAgainstDurationOverflow(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	for _, raw := range []string{"10000000000", "9223372037", "99999999999999999999999"} {
+		d, ok := parseRetryAfter(raw, now)
+		if !ok || d <= 0 {
+			t.Fatalf("parseRetryAfter(%q) = (%v, %v), want positive duration", raw, d, ok)
+		}
+	}
+	if d, ok := parseRetryAfter("-99999999999999999999999", now); !ok || d != 0 {
+		t.Fatalf("negative huge Retry-After = (%v, %v), want (0, true)", d, ok)
+	}
+
+	var recorded []time.Duration
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "10000000000")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"detail":"rate limited"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"jev-1.14.0","answers":{"folder":{"type":"choice","choice":"Invoices","confidence":0.95}}}`))
+	}))
+	defer srv.Close()
+
+	c, err := NewTypeSafeClient(TypeSafeConfig{
+		APIKey:         "k",
+		BaseURL:        srv.URL,
+		BaseRetryDelay: 100 * time.Millisecond,
+		MaxRetryDelay:  5 * time.Second,
+		Now:            func() time.Time { return now },
+		Sleep: func(_ context.Context, d time.Duration) error {
+			recorded = append(recorded, d)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := c.Decide(context.Background(), Request{
+		Email: sampleEmailState(),
+		Question: Question{
+			Key:     "folder",
+			Mode:    ir.ModeChoice,
+			Title:   "Folder?",
+			Buckets: sampleBuckets(),
+		},
+	})
+	if err != nil || resp.BucketID != "Invoices" {
+		t.Fatalf("Decide = (%+v, %v), want Invoices", resp, err)
+	}
+	if len(recorded) != 1 || recorded[0] != 5*time.Second {
+		t.Fatalf("expected huge Retry-After clamped to MaxRetryDelay (5s), got %v", recorded)
+	}
+}
+
+func TestGoogleSafetyBlockWithNullAnswerAndStatusPrecedence(t *testing.T) {
+	req := Request{
+		Email: sampleEmailState(),
+		Question: Question{
+			Key:     "folder",
+			Mode:    ir.ModeChoice,
+			Title:   "Folder?",
+			Buckets: sampleBuckets(),
+		},
+	}
+
+	cases := []struct {
+		name      string
+		status    int
+		body      string
+		wantErr   error
+		wantCalls int32
+	}{
+		{
+			name:      "http 200 null answer with prompt_feedback block_reason",
+			status:    http.StatusOK,
+			body:      `{"prompt_feedback":{"block_reason":"SAFETY"},"answers":{"folder":null}}`,
+			wantErr:   ErrSafetyBlocked,
+			wantCalls: 1,
+		},
+		{
+			name:      "http 200 null answer without block_reason",
+			status:    http.StatusOK,
+			body:      `{"answers":{"folder":null}}`,
+			wantErr:   ErrTransient,
+			wantCalls: 1,
+		},
+		{
+			name:      "http 401 with blocked text stays ErrAuth",
+			status:    http.StatusUnauthorized,
+			body:      `{"error":{"status":"UNAUTHENTICATED","message":"Access blocked due to invalid credentials"}}`,
+			wantErr:   ErrAuth,
+			wantCalls: 1,
+		},
+		{
+			name:      "http 403 API key restriction blocked stays ErrAuth",
+			status:    http.StatusForbidden,
+			body:      `{"error":{"status":"PERMISSION_DENIED","message":"Requests to this API are blocked."}}`,
+			wantErr:   ErrAuth,
+			wantCalls: 1,
+		},
+		{
+			name:      "http 429 with blocked text stays ErrRateLimited and retries",
+			status:    http.StatusTooManyRequests,
+			body:      `{"error":{"status":"RESOURCE_EXHAUSTED","message":"Requests temporarily blocked due to quota"}}`,
+			wantErr:   ErrRateLimited,
+			wantCalls: 2,
+		},
+		{
+			name:      "http 400 safety block remains ErrSafetyBlocked",
+			status:    http.StatusBadRequest,
+			body:      `{"error":{"code":"safety","message":"Input was blocked by safety filter"}}`,
+			wantErr:   ErrSafetyBlocked,
+			wantCalls: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			c, err := NewGoogleClient(GoogleConfig{
+				APIKey:      "k",
+				BaseURL:     srv.URL,
+				MaxAttempts: 2,
+				Sleep:       noSleep,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = c.Decide(context.Background(), req)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Decide err = %v, want %v", err, tc.wantErr)
+			}
+			if got := calls.Load(); got != tc.wantCalls {
+				t.Fatalf("HTTP attempts = %d, want %d", got, tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestScaleValidationWrongTypeAndAllZeroProbabilities(t *testing.T) {
+	req := Request{
+		Email: sampleEmailState(),
+		Question: Question{
+			Key:      "urgency",
+			Mode:     ir.ModeScale,
+			Question: "How urgent?",
+			Levels:   []string{"Low", "Medium", "High"},
+		},
+	}
+
+	cases := []struct {
+		name       string
+		body       string
+		wantErr    error
+		wantRating int
+	}{
+		{
+			name:    "wrong type choice rejected",
+			body:    `{"model":"jev-1.14.0","answers":{"urgency":{"type":"choice","score":1.0,"confidence":0.9}}}`,
+			wantErr: ErrBadRequest,
+		},
+		{
+			name:    "wrong type noul rejected",
+			body:    `{"model":"jev-1.14.0","answers":{"urgency":{"type":"noul","probabilities":{"0":0.1,"1":0.9}}}}`,
+			wantErr: ErrBadRequest,
+		},
+		{
+			name:    "all-zero probabilities rejected",
+			body:    `{"model":"jev-1.14.0","answers":{"urgency":{"type":"score","probabilities":{"0":0.0,"1":0.0,"2":0.0}}}}`,
+			wantErr: ErrTransient,
+		},
+		{
+			name:       "positive probability distribution accepted",
+			body:       `{"model":"jev-1.14.0","answers":{"urgency":{"type":"score","probabilities":{"0":0.0,"1":0.2,"2":0.8},"confidence":0.8}}}`,
+			wantRating: 3,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("typesafe/"+tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			c, err := NewTypeSafeClient(TypeSafeConfig{APIKey: "k", BaseURL: srv.URL, Sleep: noSleep})
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := c.Decide(context.Background(), req)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("expected %v, got resp=%+v err=%v", tc.wantErr, resp, err)
+				}
+				return
+			}
+			if err != nil || resp.Rating != tc.wantRating {
+				t.Fatalf("expected rating %d, got resp=%+v err=%v", tc.wantRating, resp, err)
+			}
+		})
+
+		t.Run("google/"+tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			c, err := NewGoogleClient(GoogleConfig{APIKey: "k", BaseURL: srv.URL, Sleep: noSleep})
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := c.Decide(context.Background(), req)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("expected %v, got resp=%+v err=%v", tc.wantErr, resp, err)
+				}
+				return
+			}
+			if err != nil || resp.Rating != tc.wantRating {
+				t.Fatalf("expected rating %d, got resp=%+v err=%v", tc.wantRating, resp, err)
+			}
+		})
+	}
+}

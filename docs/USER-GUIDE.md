@@ -19,16 +19,23 @@ The first matching card decides the result. Place top rules near the top, such a
 | **Practice mode** | Tests your active tree on real incoming mail and logs results in **Activity**. | No. Every email stays untouched in Outlook. |
 | **Sorting: On / Off** | Starts or pauses automatic background sorting for your mailbox. | Yes, when Sorting is **On** and Practice Mode is **Off**. |
 | **Fit to width / Zoom: 100%** | Scales wide branching trees to fit the board width without side scrolling. | No. Display setting only. |
+| **Mailchute brand mark** | Hover or focus the Pachinko Pegboard mark in the top bar to view the running version and release date. | No. Status tooltip only. |
 
 ### 3. Card Types
 
-- **Rule Check**: Matches exact email fields. Match a sender, team, group, domain, subject word, file, RSVP, or thread.
+- **Rule Check**: Matches exact email fields. Selecting a field under **Check what** updates the editor to show only the controls for that field: an Entra directory sender picker with removable chips for sender addresses, a department/group dropdown for **From team / group**, a numeric input for message age in days, a text input for domain/subject/preview rules, or a plain explanation with no value box for boolean flags (attachments, calendar replies, known threads).
 - **AI Pick One**: Files an email into one of your named folders. Unsure emails go to **Other / Unsure**.
 - **AI Yes / No**: Answers one plain question about the email and splits into **Yes** and **No**.
 - **AI Urgency Scale**: Sorts mail into ranked levels, such as High, Medium, or Low.
-- **Action**: Sets the final action for the email. Choose **Move to folder**, **Keep in Inbox**, **Archive**, or **Delete** (moves to `Deleted Items`). Choose **Modify only & continue** to tag, flag, or mark read, then move to the next card.
+- **Action**: Sets the mailbox result for the email. Choose **Move to folder**, **Keep in Inbox**, **Archive**, or **Delete** (moves to `Deleted Items`). The editor shows **Outlook folder** only for **Move to folder**. Choose **Modify only & continue** to tag, flag, or mark read; the editor hides folder and thread-tracking inputs and automatically continues to the next card.
+- **Do All (AND)**: Splits an email across 2 to 4 parallel lanes so one message can both file into a folder and trigger an external notification.
+- **Integration**: Sends a matched email to an encrypted destination configured on **Integrations** (Generic HTTPS Webhook, Slack Workflow Builder, Microsoft Teams Workflows, or Jira Cloud / Jira Service Management). For Jira Cloud connections, the editor discovers `(Jira)` and `(JSM)` spaces, issue types or JSM request types, and required portal fields dynamically. Check **Continue to next step** to trigger the integration and keep sorting down the tree, or leave it unchecked to stop the path there.
 
-### 4. Testing Before Going Live
+### 4. Safety Notices
+
+When your draft includes an AI step that can reach **Deleted Items**, an AI step that can trigger an external integration, or an integration configured to send the full email body externally, Mailchute displays a collapsible **Safety notices on your sorting tree** bar above the chute. Expand the bar to read each notice and click any step link to jump directly to that card and open its editor.
+
+### 5. Testing Before Going Live
 
 1. Open the **Incoming email chute & Drop trace** bar at the top of the board.
 2. Click **Generate test emails** to build sample emails for each branch, or open **Write custom email**.
@@ -36,14 +43,14 @@ The first matching card decides the result. Place top rules near the top, such a
 4. Inspect the lit path on the tree, the trace on the right, and the **Destination bins** counts at the bottom.
 5. Click **Read** on any test email to open the full text and see which card matched.
 
-### 5. Rule Assistant and Wording Coach
+### 6. Rule Assistant and Wording Coach
 
 1. Click **Ask Assistant** in the top bar to open the side panel.
 2. Type the rule you want in plain words. Example: If anyone from the software team sends me an urgent email, keep it in the inbox.
 3. Click any quick-reply button if the Assistant asks a short question. Review the proposed cards before you click **Apply to Draft**.
 4. Open any AI card and click **Make this better** to get clearer wording. Compare the old and new text before you click **Apply suggestions**.
 
-### 6. Undoing Mistakes
+### 7. Undoing Mistakes
 
 - **Undo a draft change**: Click **Undo** in the top bar to step back through recent draft edits. Click **Revert** to restore the prior active tree.
 - **Undo live Outlook moves**: Open **Activity** to inspect the last 14 days of results. Select any live rows and click **Undo selected moves & pause sorting**. Mailchute reverses only the fields it changed and pauses sorting until you fix the rule.
@@ -66,42 +73,49 @@ Create a dedicated app in Microsoft Entra ID for Mailchute.
 Scope mailbox access in Exchange Online RBAC so Mailchute reaches only opted-in user mailboxes.
 
 1. Create two out-of-scope **Shared Mailboxes** that stay out of your scope, such as `mailchute-canary-1@example.com` and `mailchute-canary-2@example.com`. Set `RBAC_CANARY_UPNS` to both addresses.
-2. Register the Entra service principal in Exchange Online with `New-ServicePrincipal`.
-3. Create a scope that covers your opted-in user mailboxes and leaves out the shared canary mailboxes.
+2. Create a mail-enabled security group for opted-in users (for example `Mailchute Enabled Users`), add only enrolled employees, and set `ENTRA_RBAC_GROUP_ID` to the same group's Entra ID so UI access and Exchange RBAC stay aligned.
+3. Register the Entra service principal in Exchange Online with `New-ServicePrincipal`.
+4. Create a scope restricted to `UserMailbox` members of that opt-in group so opted-out employees and shared canary mailboxes stay out of scope.
 
 ```powershell
-# Scope to all employee UserMailboxes while excluding SharedMailbox canaries:
+# Resolve the DistinguishedName of the opt-in mail-enabled security group:
+$groupDN = (Get-Group -Identity "Mailchute Enabled Users").DistinguishedName
+
+# Scope ONLY to opted-in UserMailboxes in that group (excludes opted-out employees and SharedMailbox canaries):
 New-ManagementScope -Name "Mailchute Enabled Users" `
-  -RecipientRestrictionFilter "((RecipientTypeDetails -eq 'UserMailbox') -and (UserPrincipalName -like '*@example.com'))"
+  -RecipientRestrictionFilter "((RecipientTypeDetails -eq 'UserMailbox') -and (MemberOfGroup -eq '$groupDN'))"
 
 New-ManagementRoleAssignment -Name "Mailchute-MailReadWrite" `
   -Role "Application Mail.ReadWrite" `
-  -App "<ENTERPRISE_APP_OBJECT_ID>" `
+  -App "[ENTERPRISE_APP_OBJECT_ID]" `
   -CustomResourceScope "Mailchute Enabled Users"
 ```
 
-4. Test the scope before starting the container.
+5. Test the scope against an opted-in user, an opted-out employee, and both canary mailboxes before starting the container.
 
 ```powershell
-# Must return InScope = True for an opted-in user:
-Test-ServicePrincipalAuthorization -Identity "<ENTERPRISE_APP_OBJECT_ID>" -Resource "alice@example.com"
+# Must return InScope = True for an opted-in user in "Mailchute Enabled Users":
+Test-ServicePrincipalAuthorization -Identity "[ENTERPRISE_APP_OBJECT_ID]" -Resource "alice@example.com"
 
-# Must return InScope = False for BOTH canaries:
-Test-ServicePrincipalAuthorization -Identity "<ENTERPRISE_APP_OBJECT_ID>" -Resource "mailchute-canary-1@example.com"
-Test-ServicePrincipalAuthorization -Identity "<ENTERPRISE_APP_OBJECT_ID>" -Resource "mailchute-canary-2@example.com"
+# Must return InScope = False for an opted-out employee who is NOT in the opt-in group:
+Test-ServicePrincipalAuthorization -Identity "[ENTERPRISE_APP_OBJECT_ID]" -Resource "bob-opted-out@example.com"
+
+# Must return InScope = False for BOTH shared canary mailboxes:
+Test-ServicePrincipalAuthorization -Identity "[ENTERPRISE_APP_OBJECT_ID]" -Resource "mailchute-canary-1@example.com"
+Test-ServicePrincipalAuthorization -Identity "[ENTERPRISE_APP_OBJECT_ID]" -Resource "mailchute-canary-2@example.com"
 ```
 
-Mailchute probes both canary mailboxes at start and every hour. If either canary fails to return `403`, Mailchute latches a halt and stops all sorting and intent recovery.
+Mailchute probes both canary mailboxes at start and every hour. If either canary fails to return `403`, Mailchute latches a halt, stops all sorting and intent recovery, and displays `Halted (RBAC canary)` in `/admin`.
 
 ### 3. OIDC Sign-In and Admin Group Claim
 
 Mailchute uses standard OpenID Connect with PKCE and requests the `openid profile email groups` scopes.
 
 - Point `OKTA_ISSUER` at the server that mints your app's `groups` claim.
-- On Okta, use the Org server (`https://<org>.okta.com`). Set an app-level **Groups claim expression** (not a filter) so AD-synced groups appear in the ID token.
+- On Okta, use the Org server (`https://[org].okta.com`). Set an app-level **Groups claim expression** (not a filter) so AD-synced groups appear in the ID token.
 
 ```text
-getFilteredGroups({"<ADMIN_GROUP_OKTA_ID>"}, "group.name", 40)
+getFilteredGroups({"[ADMIN_GROUP_OKTA_ID]"}, "group.name", 40)
 ```
 
 - Set `OKTA_ADMIN_GROUP` to the exact group name returned in `groups`.
@@ -113,7 +127,7 @@ Expose Mailchute on two HTTPS hosts that forward to container port `:8080`.
 
 | Host | Network Exposure | Allowed Routes |
 | --- | --- | --- |
-| `BASE_URL` (for example `mailchute.example.com`) | Internal VPN or private mesh only | `/`, `/activity`, `/admin`, `/help`, `/auth/*`, `/draft/*`, `/test/*`, `/assistant/*`, `/gal/search` |
+| `BASE_URL` (for example `mailchute.example.com`) | Internal VPN or private mesh only | `/`, `/login`, `/static/*`, `/readyz`, `/health`, `/auth/*`, `/templates/load`, `/draft/*`, `/workflow/*`, `/test/*`, `/assistant/*`, `/gal/search`, `/tutorial/*`, `/integrations`, `/integrations/*`, `/activity`, `/activity/*`, `/help`, `/admin`, `/admin/*` (`/webhooks/*` returns `404`) |
 | `HOOKS_BASE_URL` (for example `mailchute-hooks.example.com`) | Public HTTPS reverse proxy | `POST /webhooks/graph`, `POST /webhooks/graph/lifecycle`, `GET /readyz` (all other routes return `404`) |
 
 ### 5. SQLite Storage and Backups

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jstillwa/mailchute/internal/auth"
 	"github.com/jstillwa/mailchute/internal/config"
 	"github.com/jstillwa/mailchute/internal/db"
 	"github.com/jstillwa/mailchute/internal/mailrun"
@@ -52,14 +54,42 @@ func resolveBuildInfo(ver, relDate string) (string, string) {
 
 type appWiring struct {
 	devWiring
+	sessions *auth.SessionManager
 	server   *web.Server
 	runner   *mailrun.Runner
 	subs     *mailrun.SubscriptionManager
 	webhooks *mailrun.WebhookHandler
 }
 
+func initLogger(w io.Writer) *slog.Logger {
+	logger := slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(logger)
+	return logger
+}
+
+func newHTTPServer(addr string, handler http.Handler, baseCtx context.Context) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+}
+
+func drainHTTPServer(srv *http.Server, cancelReqs context.CancelFunc, timeout time.Duration, logger *slog.Logger) {
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), timeout)
+	defer shutdownCancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil && logger != nil {
+		logger.Warn("mailchute: http shutdown error", "error", err.Error())
+	}
+	cancelReqs()
+}
+
 func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger := initLogger(os.Stdout)
 	if err := run(logger); err != nil {
 		logger.Error("mailchute: fatal exit", "error", err.Error())
 		os.Exit(1)
@@ -88,15 +118,10 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 
-	srv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           wired.server.Handler(),
-		BaseContext:       func(net.Listener) context.Context { return rootCtx },
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
+	reqCtx, cancelReqs := context.WithCancel(context.Background())
+	defer cancelReqs()
+
+	srv := newHTTPServer(cfg.ListenAddr, wired.server.Handler(), reqCtx)
 
 	appVersion, appReleaseDate := resolveBuildInfo(version, releaseDate)
 
@@ -143,11 +168,7 @@ func run(logger *slog.Logger) error {
 	}
 
 	stop()
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 6*time.Second)
-	defer shutdownCancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		logger.Warn("mailchute: http shutdown error", "error", err.Error())
-	}
+	drainHTTPServer(srv, cancelReqs, 6*time.Second, logger)
 	if wired.webhooks != nil {
 		wired.webhooks.Wait()
 	}

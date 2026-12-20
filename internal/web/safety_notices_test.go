@@ -174,10 +174,18 @@ func TestSafetyNoticesCollapsibleTitlesDetailsAndLinks(t *testing.T) {
 		if summary == nil {
 			t.Fatalf("missing #safety-notices-summary")
 		}
-		if got := htmlNodeText(findElementsByClass(summary, "safety-notices-title")[0]); got != "Safety notice on your sorting tree" {
+		summaryTitles := findElementsByClass(summary, "safety-notices-title")
+		if len(summaryTitles) == 0 {
+			t.Fatalf("missing .safety-notices-title inside #safety-notices-summary")
+		}
+		if got := htmlNodeText(summaryTitles[0]); got != "Safety notice on your sorting tree" {
 			t.Errorf("summary title = %q, want singular phrasing", got)
 		}
-		if got := htmlNodeText(findElementsByClass(summary, "safety-notices-count")[0]); got != "1" {
+		summaryCounts := findElementsByClass(summary, "safety-notices-count")
+		if len(summaryCounts) == 0 {
+			t.Fatalf("missing .safety-notices-count inside #safety-notices-summary")
+		}
+		if got := htmlNodeText(summaryCounts[0]); got != "1" {
 			t.Errorf("summary count = %q, want 1", got)
 		}
 
@@ -227,11 +235,16 @@ func TestSafetyNoticesCollapsibleTitlesDetailsAndLinks(t *testing.T) {
 			t.Fatalf("POST /workflow/publish = %d: %s", pubRec.Code, pubRec.Body.String())
 		}
 		pubBody := pubRec.Body.String()
+		pubDoc := parseHTMLDoc(t, pubBody)
 		wantWarn := `AI step "Classify ERP Alerts" can trigger integration "Open ERP Incident" (ITSM Cloud · ITSM · ERP Support)`
-		if !strings.Contains(htmlNodeText(parseHTMLDoc(t, pubBody)), wantWarn) {
+		if !strings.Contains(htmlNodeText(pubDoc), wantWarn) {
 			t.Errorf("publish warning missing %q", wantWarn)
 		}
-		if strings.Contains(htmlNodeText(findElementsByClass(parseHTMLDoc(t, pubBody), "banner--warn")[0]), "erp_decider") {
+		warnBanners := findElementsByClass(pubDoc, "banner--warn")
+		if len(warnBanners) == 0 {
+			t.Fatalf("missing .banner--warn on publish response")
+		}
+		if strings.Contains(htmlNodeText(warnBanners[0]), "erp_decider") {
 			t.Errorf("publish warning banner leaked raw node ID erp_decider")
 		}
 	})
@@ -306,15 +319,30 @@ func TestSafetyNoticesCollapsibleTitlesDetailsAndLinks(t *testing.T) {
 			t.Fatalf("#safety-notices-details must start collapsed")
 		}
 		summary := findElementByID(doc, "safety-notices-summary")
-		if got := htmlNodeText(findElementsByClass(summary, "safety-notices-title")[0]); got != "Safety notices on your sorting tree" {
+		if summary == nil {
+			t.Fatalf("missing #safety-notices-summary")
+		}
+		summaryTitles := findElementsByClass(summary, "safety-notices-title")
+		if len(summaryTitles) == 0 {
+			t.Fatalf("missing .safety-notices-title inside #safety-notices-summary")
+		}
+		if got := htmlNodeText(summaryTitles[0]); got != "Safety notices on your sorting tree" {
 			t.Errorf("summary title = %q, want plural phrasing", got)
 		}
-		if got := htmlNodeText(findElementsByClass(summary, "safety-notices-count")[0]); got != "3" {
+		summaryCounts := findElementsByClass(summary, "safety-notices-count")
+		if len(summaryCounts) == 0 {
+			t.Fatalf("missing .safety-notices-count inside #safety-notices-summary")
+		}
+		if got := htmlNodeText(summaryCounts[0]); got != "3" {
 			t.Errorf("summary count = %q, want 3", got)
 		}
 
+		lists := findElementsByClass(details, "safety-notices-list")
+		if len(lists) != 1 {
+			t.Fatalf("expected 1 .safety-notices-list, got %d", len(lists))
+		}
 		items := []*html.Node{}
-		walkHTML(findElementsByClass(details, "safety-notices-list")[0], func(n *html.Node) {
+		walkHTML(lists[0], func(n *html.Node) {
 			if n.Type == html.ElementNode && n.Data == "li" {
 				items = append(items, n)
 			}
@@ -400,7 +428,11 @@ func TestSafetyNoticesCollapsibleTitlesDetailsAndLinks(t *testing.T) {
 			t.Fatalf("GET / = %d", rec.Code)
 		}
 		doc := parseHTMLDoc(t, rec.Body.String())
-		links := findElementsByClass(findElementByID(doc, "safety-notices-details"), "safety-notice-link")
+		details := findElementByID(doc, "safety-notices-details")
+		if details == nil {
+			t.Fatalf("missing #safety-notices-details")
+		}
+		links := findElementsByClass(details, "safety-notice-link")
 		if len(links) != 2 {
 			t.Fatalf("expected 2 fallback links, got %d", len(links))
 		}

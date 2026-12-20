@@ -73,6 +73,7 @@ type Config struct {
 	OrgName      string
 
 	SessionSecret Secret
+	CSRFSecret    Secret
 
 	OktaIssuer       *url.URL
 	OktaClientID     string
@@ -163,6 +164,10 @@ func Load(lookup LookupFunc) (*Config, error) {
 	if len(c.SessionSecret) < minSessionSecretBytes {
 		r.fail("SESSION_SECRET", fmt.Sprintf("must be at least %d bytes", minSessionSecretBytes))
 	}
+	c.CSRFSecret = Secret(r.str("CSRF_SECRET"))
+	if c.CSRFSecret != "" && len(c.CSRFSecret) < minSessionSecretBytes {
+		r.fail("CSRF_SECRET", fmt.Sprintf("must be at least %d bytes", minSessionSecretBytes))
+	}
 
 	// Production needs real identity, Graph, decider, and coach settings.
 	// Dev builds may leave them unset and fall back to dev stand-ins.
@@ -221,7 +226,7 @@ func Load(lookup LookupFunc) (*Config, error) {
 	}
 
 	if raw := r.str("SLACK_WEBHOOK_URL"); raw != "" {
-		if u, err := url.Parse(raw); err != nil || u.Scheme != "https" || u.Host == "" {
+		if u, err := url.Parse(raw); err != nil || u.Scheme != "https" || u.Hostname() == "" || u.Opaque != "" {
 			r.fail("SLACK_WEBHOOK_URL", "must be an https URL")
 		} else {
 			c.SlackWebhookURL = Secret(raw)
@@ -401,7 +406,7 @@ func (r *reader) url(key string, need, httpsOnly bool) *url.URL {
 	}
 	u, err := url.Parse(raw)
 	switch {
-	case err != nil || u.Host == "" || u.Opaque != "":
+	case err != nil || u.Hostname() == "" || u.Opaque != "":
 		r.fail(key, "must be an absolute URL")
 		return nil
 	case u.User != nil || u.RawQuery != "" || u.Fragment != "":

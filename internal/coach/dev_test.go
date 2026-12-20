@@ -5,8 +5,10 @@ package coach
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/jstillwa/mailchute/internal/db"
 	"github.com/jstillwa/mailchute/internal/ir"
@@ -288,4 +290,161 @@ func TestDevCoachGenerateSampleDeckWithAndAndIntegration(t *testing.T) {
 			t.Fatalf("ImproveNode(Integration) err = %v, want ErrNotDecider", err)
 		}
 	})
+}
+
+func TestDevCoachImproveScaleAllValidLevelCounts(t *testing.T) {
+	t.Parallel()
+
+	dc := NewDevCoach()
+	ctx := context.Background()
+
+	for n := ir.MinScaleLevels; n <= ir.MaxScaleLevels; n++ {
+		for _, splitAt := range []int{2, n} {
+			t.Run(fmt.Sprintf("levels_%d_split_%d", n, splitAt), func(t *testing.T) {
+				levels := make([]string, n)
+				for i := 0; i < n; i++ {
+					levels[i] = fmt.Sprintf("Level %d description", i+1)
+				}
+				wf := &ir.Workflow{
+					IRVersion: ir.Version,
+					RootID:    "n_scale",
+					Nodes: map[ir.NodeID]*ir.Node{
+						"n_scale": {
+							ID:    "n_scale",
+							Type:  ir.TypeDecider,
+							Title: "Priority Scale",
+							Decider: &ir.Decider{
+								Mode:       ir.ModeScale,
+								Question:   "How urgent is this email",
+								Levels:     levels,
+								SplitAt:    splitAt,
+								HighNextID: "n_high",
+								LowNextID:  "n_low",
+							},
+						},
+						"n_high": {
+							ID: "n_high", Type: ir.TypeAction, Title: "Keep",
+							Action: &ir.Action{Placement: ir.PlacementKeepInbox, Flag: true},
+						},
+						"n_low": {
+							ID: "n_low", Type: ir.TypeAction, Title: "Archive",
+							Action: &ir.Action{Placement: ir.PlacementArchive},
+						},
+					},
+				}
+				if err := ir.Validate(wf); err != nil {
+					t.Fatalf("fixture workflow invalid: %v", err)
+				}
+
+				prop, err := dc.ImproveNode(ctx, "dev-scale", wf, "n_scale")
+				if err != nil {
+					t.Fatalf("ImproveNode(%d levels, split %d): %v", n, splitAt, err)
+				}
+				if len(prop.After.Decider.Levels) != n {
+					t.Fatalf("len(Levels) = %d, want %d", len(prop.After.Decider.Levels), n)
+				}
+				if prop.After.Decider.SplitAt != splitAt {
+					t.Fatalf("SplitAt = %d, want %d", prop.After.Decider.SplitAt, splitAt)
+				}
+				if !strings.HasSuffix(prop.After.Decider.Question, "?") {
+					t.Fatalf("expected trailing '?' on question, got %q", prop.After.Decider.Question)
+				}
+				for i, lv := range prop.After.Decider.Levels {
+					if strings.TrimSpace(lv) == "" || !utf8.ValidString(lv) {
+						t.Fatalf("level %d invalid: %q", i+1, lv)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestDevCoachLowerFirstASCIIUTF8Safe(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"Urgent request", "urgent request"},
+		{"Über important update", "über important update"},
+		{"Équipe Finance needs sign-off", "équipe Finance needs sign-off"},
+		{"日本語の件名", "日本語の件名"},
+	}
+	for _, tc := range cases {
+		got := lowerFirstASCII(tc.in)
+		if !utf8.ValidString(got) || got != tc.want {
+			t.Fatalf("lowerFirstASCII(%q) = %q (valid=%v), want %q", tc.in, got, utf8.ValidString(got), tc.want)
+		}
+	}
+
+	if got := upperFirstASCII("émilie"); !utf8.ValidString(got) || got != "Émilie" {
+		t.Fatalf("upperFirstASCII(\"émilie\") = %q, want \"Émilie\"", got)
+	}
+
+	// End-to-end Yes/No improvement with a multi-byte non-ASCII first rune must produce valid UTF-8 and pass ir.Validate.
+	dc := NewDevCoach()
+	wf := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "n_yn",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"n_yn": {
+				ID:    "n_yn",
+				Type:  ir.TypeDecider,
+				Title: "UTF-8 Check",
+				Decider: &ir.Decider{
+					Mode:        ir.ModeYesNo,
+					Question:    "Über urgent vendor invoice",
+					YesCriteria: "Needs my approval",
+					NoCriteria:  "FYI only",
+					Threshold:   55,
+					YesNextID:   "n_keep",
+					NoNextID:    "n_arch",
+				},
+			},
+			"n_keep": {ID: "n_keep", Type: ir.TypeAction, Title: "Keep", Action: &ir.Action{Placement: ir.PlacementKeepInbox}},
+			"n_arch": {ID: "n_arch", Type: ir.TypeAction, Title: "Archive", Action: &ir.Action{Placement: ir.PlacementArchive}},
+		},
+	}
+	prop, err := dc.ImproveNode(context.Background(), "dev-utf8", wf, "n_yn")
+	if err != nil {
+		t.Fatalf("ImproveNode(UTF-8 yesno): %v", err)
+	}
+	if !utf8.ValidString(prop.After.Decider.Question) {
+		t.Fatalf("improved question is invalid UTF-8: %q", prop.After.Decider.Question)
+	}
+	if !strings.Contains(prop.After.Decider.Question, "über urgent vendor invoice?") {
+		t.Fatalf("unexpected improved question: %q", prop.After.Decider.Question)
+	}
+}
+
+func TestDevCoachSynonymFallbackDeterministic(t *testing.T) {
+	t.Parallel()
+
+	depts := []db.GALDepartment{
+		{Name: "Leadership", MemberCount: 4},
+		{Name: "Finance", MemberCount: 8},
+		{Name: "Clinical Ops", MemberCount: 12},
+		{Name: "Software Engineering", MemberCount: 15},
+	}
+
+	// Neither "Leadership" nor "Software Engineering" appears verbatim, so both
+	// "leader" and "software" are evaluated via the synonym fallback; sorted key
+	// order ("leader" < "software") picks "Leadership" deterministically every time.
+	for i := 0; i < 100; i++ {
+		gotName, gotCount := matchGALDepartment("emails from our software leader", depts)
+		if gotName != "Leadership" || gotCount != 4 {
+			t.Fatalf("iteration %d: matchGALDepartment = (%q, %d), want (\"Leadership\", 4)", i, gotName, gotCount)
+		}
+	}
+
+	// "clinical", "engineer", "leader", "software" all hit the synonym fallback;
+	// sorted key order picks "clinical" ("Clinical Ops") deterministically every time.
+	for i := 0; i < 100; i++ {
+		gotName, gotCount := matchGALDepartment("software engineer and clinical leader", depts)
+		if gotName != "Clinical Ops" || gotCount != 12 {
+			t.Fatalf("iteration %d: matchGALDepartment = (%q, %d), want (\"Clinical Ops\", 12)", i, gotName, gotCount)
+		}
+	}
 }

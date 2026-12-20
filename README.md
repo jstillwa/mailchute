@@ -2,27 +2,40 @@
 
 Mailchute sorts Microsoft 365 email through a visual branching tree. It runs as one Go binary with SQLite WAL, server-rendered HTML, and htmx 4.
 
-Every new email enters at the top of a user's tree. The email moves down through rule cards, AI cards, and actions until it reaches a destination bin.
+Every new email enters at the top of a user's tree. The email moves down through rule cards, AI cards, parallel **Do All (AND)** lanes, outbound **Integration** cards, and folder **Actions** until it reaches a destination bin.
 
 ## Capabilities
 
-- **Branching Sorting Tree**: Build top-to-bottom trees with exact rules and AI steps. Match a sender, team, domain, subject word, file, RSVP, or thread. Add **AI Pick One**, **AI Yes / No**, and **AI Urgency Scale** cards when exact rules are not enough.
-- **Fit-to-Width Canvas**: View wide trees with no side scrolling. Mailchute scales the tree to fit the board width and offers a **Fit to width** / **Zoom: 100%** button.
+- **Branching Sorting Tree and Dynamic Editors**: Build top-to-bottom trees with exact rules, AI steps (**AI Pick One**, **AI Yes / No**, **AI Urgency Scale**), parallel **Do All (AND)** lanes, outbound integrations, and folder actions. Dynamic rule and action editors show only the inputs that apply to the selected field or placement, with an Entra directory picker for senders and teams.
+- **Fit-to-Width Canvas and Collapsible Safety Notices**: Scale wide trees to fit the board width with **Fit to width** / **Zoom: 100%**. Collapsible **Safety notices** warn when an AI step can reach **Deleted Items** or an external integration, with clickable step links that jump straight to each card. The Pachinko Pegboard brand mark in the top bar shows the running version and release date on hover or focus.
+- **Outbound Integrations and Jira / JSM Dynamic Picker**: Send matched emails to Generic HTTPS Webhooks (HMAC or Bearer), Slack Workflow Builder, Microsoft Teams Workflows, or Jira Cloud and Jira Service Management (JSM). The Jira editor discovers spaces, issue types, JSM request types, and required portal fields dynamically. Check **Continue to next step** on an Integration card to notify an external tool and keep sorting down the tree.
 - **Safe Rehearsal Chute**: Open the **Incoming email chute** to build sample emails for each branch. Drop one email, step card by card, or drop the whole deck. Click **Read** to view the full email and see which card matched.
 - **Rule Assistant**: Open the **Rule Assistant** side panel and type a rule in plain words. The Assistant reads the cached Entra staff list (`User.Read.All`, `Group.Read.All`, `GroupMember.Read.All`) to find people, teams, titles, and countries. Review each proposed card before applying it to your draft.
 - **Prompt Coach (`Make this better`)**: Open any AI card and click **Make this better**. Compare the old and new wording before you save.
 - **Practice Mode and 14-Day Bulk Undo**: New users start in **Practice mode**. Practice mode logs decisions without moving mail in Outlook. You can undo live moves for 14 days in the **Activity Log**. Bulk Undo restores only fields Mailchute changed and pauses sorting at once.
 - **Soft Delete Only**: Delete actions move mail to `Deleted Items` through Graph `/move`. Mailchute never sends HTTP `DELETE`, and checks block custom folders under `Deleted Items`.
-- **Exchange RBAC and Canary Probes**: The Entra app holds zero `Mail.*` roles. Mailbox access comes only from an Exchange Online RBAC policy scoped to opted-in mailboxes. Mailchute checks two out-of-scope canary mailboxes at start and every hour. If either canary fails to return `403`, Mailchute halts all sorting and recovery.
-- **Split-Ingress Webhooks and Delta Sync**: Public Graph webhooks (`/webhooks/graph`, `/webhooks/graph/lifecycle`, `/readyz`) bind to one public host. The UI, Activity Log, Admin view, and OIDC callback stay on an internal host. A 2-minute delta sync catches any missed webhook event.
+- **Exchange RBAC and Canary Probes**: The Entra app holds zero `Mail.*` roles. Mailbox access comes only from an Exchange Online RBAC policy scoped to opted-in mailboxes. Mailchute checks two out-of-scope canary mailboxes at start and every hour. If either canary fails to return `403`, Mailchute halts all sorting and recovery and flags the halt in the **Admin** console.
+- **Split-Ingress Webhooks and Delta Sync**: Public Graph webhooks (`/webhooks/graph`, `/webhooks/graph/lifecycle`, `/readyz`) bind to one public host. The UI, Integrations, Activity Log, Admin view, and OIDC callback stay on an internal host. A 2-minute delta sync catches any missed webhook event.
 
 ## Screenshots
+
+### Sign-In Page
+
+![Mailchute sign-in card with the Pachinko Pegboard brand mark.](docs/images/login.png)
+
+*The sign-in page shows the Pachinko Pegboard mark, organization label, and SSO entry point.*
 
 ### Branching Sorting Board
 
 ![Mailchute sorting board with branching tree, closed chute, and bins.](docs/images/board.png)
 
 *The board opens with the chute closed so the full tree stays in view. Click any card to open its inline editor.*
+
+### Dynamic Rule Editor and Safety Notices
+
+![Expanded safety notice with clickable step links above the dynamic Rule Check editor.](docs/images/rule-editor.png)
+
+*Collapsible safety notices link directly to AI steps that can delete mail or call external tools. Dynamic rule and action editors show only the inputs needed for the selected field.*
 
 ### Incoming Email Chute and Drop Trace
 
@@ -69,13 +82,13 @@ See the [User and Operator Guide](docs/USER-GUIDE.md) for card types, Exchange R
 | Internal Network / VPN                                            |
 |                                                                   |
 |  Browser (HTML-first + htmx 4, strict CSP)                        |
-|      |  HTTPS (BASE_URL: /, /activity, /admin, /help, /auth/*)    |
+|      |  HTTPS (BASE_URL: /, /integrations, /activity, /admin)     |
 |      v                                                            |
 |  +-------------------------------------------------------------+  |
 |  | Mailchute Go Binary (cmd/mailchute, single container)       |  |
 |  |                                                             |  |
 |  |  Web UI & OIDC PKCE       SQLite WAL (/data/mailchute.db)   |  |
-|  |  Workflow IR & Engine     Durable Execution Intents         |  |
+|  |  Workflow IR & Engine     Durable Intents & Outbox          |  |
 |  |  Hourly GAL Cache         14-Day Activity & Undo Ledger     |  |
 |  +--------+---------------------+--------------------+---------+  |
 +-----------|---------------------|--------------------|------------+
@@ -135,7 +148,11 @@ Copy `config/deploy.example.yml` and `.kamal/secrets.example` to deploy with Kam
 | `HOOKS_BASE_URL` | No | none | Separate HTTPS origin for public Graph webhooks. |
 | `DB_PATH` | Yes | none | SQLite database file path (mode `0600`, WAL mode). |
 | `SESSION_SECRET` | Yes | none | Session HMAC secret (at least 32 bytes). |
-| `CSRF_SECRET` | No | derived | Dedicated CSRF secret (recommended in production). |
+| `CSRF_SECRET` | No | derived | Optional dedicated CSRF HMAC secret (at least 32 bytes when set; falls back to a domain-separated key derived from `SESSION_SECRET`). |
+| `INTEGRATION_ENCRYPTION_KEY` | Prod | ephemeral (dev) | Standard base64-encoded 32-byte key for AES-256-GCM encryption of integration credentials and delivery payloads. |
+| `INTEGRATION_WEBHOOK_ALLOWED_HOSTS` | No | `*` (dev) | Comma-separated HTTPS host allowlist (supports `*.example.com`) for generic webhook connections. |
+| `INTEGRATION_BLOCKED_CIDRS` | No | none | Additional comma-separated CIDR prefixes blocked by the outbound integration HTTP client. |
+| `INTEGRATION_ALLOW_BODY` | No | `false` (`true` in dev) | Allow integration steps to send the full email body externally (`true` or `false`). |
 | `ORG_NAME` | No | empty | Optional company label shown on the sign-in page. |
 | `OKTA_ISSUER` | Prod | none | OIDC issuer URL (use the Org server URL for app-level group claims). |
 | `OKTA_CLIENT_ID` | Prod | none | OIDC client ID. |
@@ -180,9 +197,10 @@ node --check web/static/js/pachinko-ui.js
 | `internal/coach/` | Rule Assistant, wording Coach, and test deck client over `/v1/chat/completions`. |
 | `internal/graph/` | Cert auth, folder cache, delta sync, staff sync, and canary probes. |
 | `internal/mailrun/` | Lease runner, durable intents, webhook handler, retry queue, and bulk undo. |
+| `internal/integration/` | Encrypted connection store, SSRF-hardened HTTP client, outbox dispatcher, and Webhook, Slack, Teams, and Jira/JSM providers. |
 | `internal/db/` | SQLite WAL store, expand-only schema updates, and `UserRepo`-scoped queries. |
 | `internal/auth/` | OIDC PKCE sign-in, Entra user binding, and CSRF sessions. |
-| `internal/web/` & `web/` | Go HTML templates, self-hosted `htmx 4.0.2`, self-hosted fonts, and CSS/JS. |
+| `internal/web/` & `web/` | Go HTML templates, Pachinko Pegboard SVG mark and favicon, self-hosted `htmx 4.0.2`, self-hosted fonts, and CSS/JS. |
 | `deploy/` | Multi-stage Dockerfile (`golang:1.27-alpine` to `alpine:3.24`) and SQLite backup script. |
 
 ## License

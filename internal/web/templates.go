@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html/template"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strconv"
@@ -18,7 +19,8 @@ import (
 )
 
 type templateSet struct {
-	pages map[string]*template.Template
+	pages  map[string]*template.Template
+	logger *slog.Logger
 }
 
 func formatBrandVersionTip(version, releaseDate string) string {
@@ -97,14 +99,23 @@ func (ts *templateSet) render(w http.ResponseWriter, status int, pageName string
 	ts.renderBlock(w, status, pageName, "base", data)
 }
 
+func (ts *templateSet) log() *slog.Logger {
+	if ts != nil && ts.logger != nil {
+		return ts.logger
+	}
+	return slog.Default()
+}
+
 func (ts *templateSet) renderBlock(w http.ResponseWriter, status int, pageName, blockName string, data any) {
 	tmpl, ok := ts.pages[pageName]
 	if !ok {
+		ts.log().Error("web: unknown template page", "page", pageName, "block", blockName)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
 	var buf bytes.Buffer
 	if err := tmpl.ExecuteTemplate(&buf, blockName, data); err != nil {
+		ts.log().Error("web: render template failed", "page", pageName, "block", blockName, "error", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}

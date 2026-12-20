@@ -59,6 +59,7 @@ var reservedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("::/96"),
 	netip.MustParsePrefix("::/128"),
 	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("::ffff:0:0/96"),
 	netip.MustParsePrefix("::ffff:0:0:0/96"),
 	netip.MustParsePrefix("64:ff9b::/96"),
 	netip.MustParsePrefix("64:ff9b:1::/48"),
@@ -206,10 +207,9 @@ func (c *SafeHTTPClient) ValidateAddress(network, address string) error {
 		return ErrBlockedAddress
 	}
 	addr, err := netip.ParseAddr(host)
-	if err != nil || addr.Zone() != "" {
+	if err != nil || addr.Zone() != "" || addr.Is4In6() {
 		return ErrBlockedAddress
 	}
-	addr = addr.Unmap()
 	if !addr.IsGlobalUnicast() || addr.IsLoopback() || addr.IsPrivate() ||
 		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
 		addr.IsMulticast() || addr.IsUnspecified() {
@@ -267,12 +267,12 @@ func (c *SafeHTTPClient) doRequest(req *http.Request, limit int64, failOnOverflo
 	limited := io.LimitReader(resp.Body, limit+1)
 	body, err := io.ReadAll(limited)
 	if err != nil {
-		return nil, scrubHTTPError(err)
+		return nil, &responseBodyError{status: resp.StatusCode, err: scrubHTTPError(err)}
 	}
 	truncated := false
 	if int64(len(body)) > limit {
 		if failOnOverflow {
-			return nil, ErrResponseTooLarge
+			return nil, &responseBodyError{status: resp.StatusCode, err: ErrResponseTooLarge}
 		}
 		body = body[:limit]
 		truncated = true
@@ -288,6 +288,14 @@ func (c *SafeHTTPClient) doRequest(req *http.Request, limit int64, failOnOverflo
 		Truncated:  truncated,
 	}, nil
 }
+
+type responseBodyError struct {
+	status int
+	err    error
+}
+
+func (e *responseBodyError) Error() string { return e.err.Error() }
+func (e *responseBodyError) Unwrap() error { return e.err }
 
 func normalizeHost(h string) string {
 	return strings.TrimRight(strings.ToLower(strings.TrimSpace(h)), ".")

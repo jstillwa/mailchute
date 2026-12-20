@@ -55,6 +55,7 @@ var (
 	ErrNotDecider      = errors.New("coach: target node is not a decider")
 	ErrNodeNotFound    = errors.New("coach: node not found in workflow")
 	ErrInvalidWorkflow = errors.New("coach: invalid workflow")
+	ErrPromptTooLarge  = errors.New("coach: assistant prompt exceeds size limit")
 )
 
 // Coach improves decider node definitions and synthesizes safe test emails
@@ -136,9 +137,14 @@ func NewBifrost(cfg BifrostConfig) (*Bifrost, error) {
 	if err != nil {
 		return nil, err
 	}
-	target := u.String()
-	if !strings.HasSuffix(u.Path, chatCompletionsSuffix) {
-		target = strings.TrimRight(target, "/") + chatCompletionsSuffix
+	target := strings.TrimRight(u.String(), "/")
+	cleanPath := strings.TrimRight(u.Path, "/")
+	switch {
+	case strings.HasSuffix(cleanPath, chatCompletionsSuffix):
+	case strings.HasSuffix(cleanPath, "/v1"):
+		target += "/chat/completions"
+	default:
+		target += chatCompletionsSuffix
 	}
 	finalURL, err := validateEndpointURL(target)
 	if err != nil {
@@ -256,17 +262,17 @@ func (f *userFlight) acquire(userID string) (func(), error) {
 const improveSystemPrompt = `You are a configuration coach for TypeSafe Jev / Gemini Decisions email classification steps.
 You receive ONLY a single decider node's JSON configuration (never real emails).
 Apply Jev/Decisions best practices:
-- Choice mode: sharpen mutually-exclusive neighbor boundaries, give concrete descriptions, add a realistic example per bucket (top accuracy lever), and add explicit not_here contrasts naming what belongs in sibling buckets. Preserve id, type, mode, caution, bucket ids, bucket next_ids, and other_next_id exactly.
-- Yes/No mode: write a literal, direct Yes/No question without double negatives; write concrete, non-overlapping yes_criteria and no_criteria; keep threshold in 30..90. Preserve id, type, mode, yes_next_id, and no_next_id exactly.
-- Scale mode: write a clear question and concrete, ordered, non-overlapping levels (2..10 levels) with valid split_at (2..len(levels)). Preserve id, type, mode, high_next_id, and low_next_id exactly.
+- Choice mode: sharpen mutually-exclusive neighbor boundaries, give concrete descriptions, add a realistic example per bucket (top accuracy lever), and add explicit not_here contrasts naming what belongs in sibling buckets. Preserve id, type, mode, caution, bucket count, bucket ids, bucket names, bucket next_ids, and other_next_id exactly.
+- Yes/No mode: write a literal, direct Yes/No question without double negatives; write concrete, non-overlapping yes_criteria and no_criteria. Preserve id, type, mode, threshold, yes_next_id, and no_next_id exactly — do NOT change threshold.
+- Scale mode: write a clear question and concrete, ordered, non-overlapping level descriptions keeping the exact same number of levels as the input node. Preserve id, type, mode, split_at, high_label, low_label, high_next_id, and low_next_id exactly — do NOT change split_at or the scale level count.
 Respond with STRICT JSON ONLY matching:
 {"improved_node": <decider node JSON object>, "notes": ["short plain-English change note", ...]}
-Do not change node id, type, mode, or lane wiring. Do not add unknown fields.`
+Do not change node id, type, mode, threshold, split_at, scale level count, bucket count, or lane wiring. Do not add unknown fields.`
 
 const sampleDeckSystemPrompt = `You generate synthetic test emails to validate an email sorting decision tree.
 You receive ONLY the Draft workflow IR topology JSON (never real user emails).
 Generate 1 to 2 realistic synthetic emails per reachable leaf/outcome path, capped at 12 emails total.
-Use completely fictional sender names, fictional .example domains, and realistic business/personal scenarios that exercise each branch cleanly.
+When a path takes the Yes branch of a "from" or "domain" rule, reuse the exact sender address or domain from that rule so the Yes branch matches; for all other senders, use completely fictional sender names and fictional .example domains, with realistic business/personal scenarios that exercise each branch cleanly.
 Respond with STRICT JSON ONLY matching:
 {"emails": [{"id": "sample_1", "from_name": "...", "from_email": "...", "subject": "...", "body": "...", "path_label": "...", "expected_bin": "..."}]}
 Do not add unknown fields.`

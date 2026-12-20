@@ -25,11 +25,14 @@ die() {
 }
 
 validate_positive_int() {
-  case "$1" in
+  local val="${1:-}"
+  case "$val" in
     '' | *[!0-9]*) return 1 ;;
-    0) return 1 ;;
-    *) return 0 ;;
   esac
+  if [[ "$val" =~ ^0+$ ]]; then
+    return 1
+  fi
+  (( 10#$val > 0 ))
 }
 
 validate_safe_path() {
@@ -44,6 +47,7 @@ command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 binary is required"
 validate_safe_path "$DB_PATH" || die "DB_PATH must be a clean absolute path"
 validate_safe_path "$BACKUP_DIR" || die "BACKUP_DIR must be a clean absolute path"
 validate_positive_int "$RETENTION_DAYS" || die "RETENTION_DAYS must be a positive integer"
+RETENTION_DAYS=$((10#$RETENTION_DAYS))
 
 [ -f "$DB_PATH" ] || die "database file not found: $DB_PATH"
 [ ! -L "$DB_PATH" ] || die "refusing symlinked database file: $DB_PATH"
@@ -51,14 +55,26 @@ validate_positive_int "$RETENTION_DAYS" || die "RETENTION_DAYS must be a positiv
 mkdir -p "$BACKUP_DIR"
 chmod 700 "$BACKUP_DIR"
 
+lock_file="${BACKUP_DIR}/.backup-sqlite.lock"
+if command -v flock >/dev/null 2>&1; then
+  exec 9>>"$lock_file"
+  flock -n 9 || die "another backup is already running (lock: $lock_file)"
+else
+  log "WARNING: flock not available; running without inter-process lock"
+fi
+
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-tmp_file="${BACKUP_DIR}/.mailchute-${timestamp}.sqlite3.tmp"
-dest_file="${BACKUP_DIR}/mailchute-${timestamp}.sqlite3"
+tmp_file="${BACKUP_DIR}/.mailchute-${timestamp}-$$.sqlite3.tmp"
+dest_file=""
 
 cleanup() {
-  rm -f -- "$tmp_file"
+  if [ -n "${tmp_file:-}" ]; then
+    rm -f -- "$tmp_file"
+  fi
 }
 trap cleanup EXIT
+
+[ ! -e "$tmp_file" ] || die "temporary snapshot file already exists: $tmp_file"
 
 # Prefer VACUUM INTO for a compact, WAL-free standalone snapshot; fall back to
 # .backup if the host sqlite3 build does not support VACUUM INTO.
@@ -77,7 +93,31 @@ if [ "$integrity" != "ok" ]; then
   die "snapshot failed PRAGMA quick_check: $integrity"
 fi
 
-mv -f -- "$tmp_file" "$dest_file"
+commit_snapshot() {
+  local src="$1"
+  local base="${BACKUP_DIR}/mailchute-${timestamp}"
+  local candidate="${base}.sqlite3"
+  local suffix=1
+  local ln_err=""
+
+  while true; do
+    if ln_err="$(ln -- "$src" "$candidate" 2>&1)"; then
+      rm -f -- "$src"
+      dest_file="$candidate"
+      return 0
+    fi
+    if [ ! -e "$candidate" ]; then
+      die "failed to move snapshot to $candidate: $ln_err"
+    fi
+    candidate="${base}-${$}-${suffix}.sqlite3"
+    suffix=$((suffix + 1))
+    if [ "$suffix" -gt 100 ]; then
+      die "could not allocate unique destination filename for timestamp $timestamp"
+    fi
+  done
+}
+
+commit_snapshot "$tmp_file"
 chmod 600 "$dest_file"
 log "verified snapshot: $dest_file"
 

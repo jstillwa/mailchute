@@ -14,10 +14,22 @@
     </form>
   </div>
 
-  <div class="banner">
-    <span><strong>System status:</strong> {{.HealthSummary}}</span>
+  {{if eq .HealthSummary "Halted (RBAC canary)"}}
+  <div class="banner banner--warn" role="alert">
+    <span><strong>System status:</strong> <span class="badge badge--danger">{{.HealthSummary}}</span> — background sorting is halted because the RBAC canary check failed.</span>
     <span><strong>Window:</strong> Last 30 days</span>
   </div>
+  {{else if eq .HealthSummary "Degraded"}}
+  <div class="banner banner--error" role="alert">
+    <span><strong>System status:</strong> <span class="badge badge--danger">{{.HealthSummary}}</span></span>
+    <span><strong>Window:</strong> Last 30 days</span>
+  </div>
+  {{else}}
+  <div class="banner">
+    <span><strong>System status:</strong> <span class="badge badge--live">{{.HealthSummary}}</span></span>
+    <span><strong>Window:</strong> Last 30 days</span>
+  </div>
+  {{end}}
 
   {{if .Metrics}}
   <div class="data-table-wrap">

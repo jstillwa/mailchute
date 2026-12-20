@@ -302,7 +302,13 @@ func (h *WebhookHandler) parseAndGateRequest(w http.ResponseWriter, r *http.Requ
 		return graphNotificationPayload{}, true
 	}
 
-	if !h.limiter.allow(h.clientIP(r)) {
+	clientIP := h.clientIP(r)
+	if !h.limiter.allow(clientIP) {
+		h.logger.Warn("mailrun: rejected webhook request",
+			"reason", "rate_limited",
+			"endpoint", sanitizeWebhookLogValue(r.URL.Path),
+			"client_ip", sanitizeWebhookLogValue(clientIP),
+		)
 		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 		return graphNotificationPayload{}, true
 	}
@@ -347,21 +353,62 @@ func (h *WebhookHandler) parseAndGateRequest(w http.ResponseWriter, r *http.Requ
 }
 
 func (h *WebhookHandler) verifyItem(item graphNotification) (string, bool) {
-	userID, expectedHash, ok := h.subs.Lookup(item.SubscriptionID)
+	subID := strings.TrimSpace(item.SubscriptionID)
+	safeSubID := sanitizeWebhookLogValue(subID)
+	userID, expectedHash, ok := h.subs.Lookup(subID)
 	if !ok {
+		h.logger.Debug("mailrun: rejected webhook notification",
+			"reason", "unknown_subscription",
+			"subscription_id", safeSubID,
+			"change_type", sanitizeWebhookLogValue(item.ChangeType),
+			"lifecycle_event", sanitizeWebhookLogValue(item.LifecycleEvent),
+		)
 		return "", false
 	}
-	if !strings.EqualFold(strings.TrimSpace(item.TenantID), h.tenantID) {
+	receivedTenant := strings.TrimSpace(item.TenantID)
+	if !strings.EqualFold(receivedTenant, h.tenantID) {
+		h.logger.Warn("mailrun: rejected webhook notification",
+			"reason", "tenant_mismatch",
+			"subscription_id", safeSubID,
+			"user_id", userID,
+			"received_tenant_id", sanitizeWebhookLogValue(receivedTenant),
+		)
 		return "", false
 	}
 	if item.ClientState == "" {
+		h.logger.Warn("mailrun: rejected webhook notification",
+			"reason", "client_state_missing",
+			"subscription_id", safeSubID,
+			"user_id", userID,
+		)
 		return "", false
 	}
 	sum := sha256.Sum256([]byte(item.ClientState))
 	if subtle.ConstantTimeCompare(sum[:], expectedHash[:]) != 1 {
+		h.logger.Warn("mailrun: rejected webhook notification",
+			"reason", "client_state_mismatch",
+			"subscription_id", safeSubID,
+			"user_id", userID,
+		)
 		return "", false
 	}
 	return userID, true
+}
+
+func sanitizeWebhookLogValue(raw string) string {
+	const maxLen = 128
+	trimmed := strings.TrimSpace(raw)
+	var b strings.Builder
+	b.Grow(min(len(trimmed), maxLen))
+	for _, r := range trimmed {
+		if b.Len() >= maxLen {
+			break
+		}
+		if r >= 0x20 && r != 0x7f {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func isValidValidationToken(token string) bool {

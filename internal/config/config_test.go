@@ -13,7 +13,8 @@ import (
 )
 
 const (
-	testSecret = "s3cr3t-session-value-0123456789abcdef"
+	testSecret     = "s3cr3t-session-value-0123456789abcdef"
+	testCSRFSecret = "c5rf-d3d1cat3d-s3cr3t-value-0123456789"
 )
 
 var (
@@ -86,6 +87,9 @@ func TestLoadProduction(t *testing.T) {
 	if c.SessionSecret.Reveal() != testSecret {
 		t.Fatal("Reveal must return the raw secret")
 	}
+	if c.CSRFSecret.Reveal() != "" {
+		t.Fatalf("unset CSRF_SECRET must remain empty, got %q", c.CSRFSecret.Reveal())
+	}
 	if c.GraphCertPath != "/secrets/graph.pem" || c.GraphNextCertPath != "" {
 		t.Fatalf("expected startup config valid with only GRAPH_CERT_PATH set, got cur=%q next=%q", c.GraphCertPath, c.GraphNextCertPath)
 	}
@@ -107,6 +111,40 @@ func TestLoadProduction(t *testing.T) {
 	}
 	if c.IntegrationAllowBody {
 		t.Fatal("prod IntegrationAllowBody default must be false")
+	}
+}
+
+func TestRejectsHostlessURLsAcrossAllURLFields(t *testing.T) {
+	urlFields := []string{
+		"BASE_URL",
+		"HOOKS_BASE_URL",
+		"OKTA_ISSUER",
+		"TYPESAFE_BASE_URL",
+		"LLM_BASE_URL",
+		"BIFROST_BASE_URL",
+		"SLACK_WEBHOOK_URL",
+	}
+	hostlessURLs := []string{
+		"https://:8080",
+		"https://:443/path",
+		"https://:",
+		"http://:8080",
+		"https://[]:8080",
+	}
+	for _, field := range urlFields {
+		for _, badURL := range hostlessURLs {
+			t.Run(field+"_"+badURL, func(t *testing.T) {
+				env := prodEnv()
+				if field == "BIFROST_BASE_URL" {
+					delete(env, "LLM_BASE_URL")
+				}
+				env[field] = badURL
+				_, err := load(t, env)
+				if err == nil || !strings.Contains(err.Error(), field) {
+					t.Fatalf("Load(%s=%q) err = %v, want validation error naming %s", field, badURL, err, field)
+				}
+			})
+		}
 	}
 }
 
@@ -179,10 +217,16 @@ func TestLoadValidationErrors(t *testing.T) {
 		{"base url query", func(e map[string]string) { e["BASE_URL"] = "https://x.y/?a=b" }, "BASE_URL must not carry"},
 		{"base url creds", func(e map[string]string) { e["BASE_URL"] = "https://u:p@x.y" }, "BASE_URL must not carry"},
 		{"relative url", func(e map[string]string) { e["OKTA_ISSUER"] = "/oauth2" }, "OKTA_ISSUER must be an absolute URL"},
+		{"base url port without host", func(e map[string]string) { e["BASE_URL"] = "https://:8080" }, "BASE_URL must be an absolute URL"},
+		{"base url bare colon", func(e map[string]string) { e["BASE_URL"] = "https://:" }, "BASE_URL must be an absolute URL"},
+		{"hooks url port without host", func(e map[string]string) { e["HOOKS_BASE_URL"] = "https://:8443" }, "HOOKS_BASE_URL must be an absolute URL"},
+		{"okta issuer port without host", func(e map[string]string) { e["OKTA_ISSUER"] = "https://:443/oauth2/default" }, "OKTA_ISSUER must be an absolute URL"},
+		{"slack webhook port without host", func(e map[string]string) { e["SLACK_WEBHOOK_URL"] = "https://:8080/services/T/B/X" }, "SLACK_WEBHOOK_URL must be an https URL"},
 		{"same hooks host", func(e map[string]string) { e["HOOKS_BASE_URL"] = "https://MAILCHUTE.example.com" }, "different host"},
 		{"same hooks host explicit 443", func(e map[string]string) { e["HOOKS_BASE_URL"] = "https://MAILCHUTE.example.com:443" }, "different host"},
 		{"same hooks host trailing dot", func(e map[string]string) { e["HOOKS_BASE_URL"] = "https://mailchute.example.com.:443" }, "different host"},
 		{"short session secret", func(e map[string]string) { e["SESSION_SECRET"] = "short" }, "SESSION_SECRET must be at least 32 bytes"},
+		{"short csrf secret", func(e map[string]string) { e["CSRF_SECRET"] = "short" }, "CSRF_SECRET must be at least 32 bytes"},
 		{"missing db path", func(e map[string]string) { delete(e, "DB_PATH") }, "DB_PATH is required"},
 		{"one canary", func(e map[string]string) { e["RBAC_CANARY_UPNS"] = "a@x, a@x" }, "RBAC_CANARY_UPNS needs at least 2"},
 		{"missing typesafe key", func(e map[string]string) { delete(e, "TYPESAFE_API_KEY") }, "TYPESAFE_API_KEY is required"},
@@ -225,6 +269,7 @@ func TestErrorsNeverEchoSecrets(t *testing.T) {
 	badShortKey := base64.StdEncoding.EncodeToString([]byte("leaky-16b-key!!!"))
 	env := prodEnv()
 	env["SESSION_SECRET"] = "tooshort-but-secret"
+	env["CSRF_SECRET"] = "short-leaky-csrf-secret"
 	env["SLACK_WEBHOOK_URL"] = "http://hooks.slack.com/services/leaky-token"
 	env["BASE_URL"] = "https://user:leaky-password@x.y"
 	env["INTEGRATION_ENCRYPTION_KEY"] = badShortKey
@@ -232,7 +277,7 @@ func TestErrorsNeverEchoSecrets(t *testing.T) {
 	if err == nil {
 		t.Fatal("want error")
 	}
-	for _, leak := range []string{"tooshort-but-secret", "leaky-token", "leaky-password", badShortKey, "leaky-16b-key!!!"} {
+	for _, leak := range []string{"tooshort-but-secret", "short-leaky-csrf-secret", "leaky-token", "leaky-password", badShortKey, "leaky-16b-key!!!"} {
 		if strings.Contains(err.Error(), leak) {
 			t.Fatalf("error leaks %q: %v", leak, err)
 		}
@@ -253,12 +298,14 @@ func TestSecretsRedactedEverywhere(t *testing.T) {
 	if IsDevBuild {
 		t.Skip("uses production config")
 	}
-	c, err := load(t, prodEnv())
+	env := prodEnv()
+	env["CSRF_SECRET"] = testCSRFSecret
+	c, err := load(t, env)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var logBuf bytes.Buffer
-	slog.New(slog.NewJSONHandler(&logBuf, nil)).Info("config", "cfg", c, "secret", c.OktaClientSecret, "int_key", c.IntegrationEncryptionKey)
+	slog.New(slog.NewJSONHandler(&logBuf, nil)).Info("config", "cfg", c, "secret", c.OktaClientSecret, "csrf", c.CSRFSecret, "int_key", c.IntegrationEncryptionKey)
 	js, err := json.Marshal(c)
 	if err != nil {
 		t.Fatal(err)
@@ -271,14 +318,16 @@ func TestSecretsRedactedEverywhere(t *testing.T) {
 		"%v":             fmt.Sprintf("%v", c),
 		"%+v":            fmt.Sprintf("%+v", c),
 		"%#v":            fmt.Sprintf("%#v", c.BifrostAPIKey),
+		"%#v_csrf":       fmt.Sprintf("%#v", c.CSRFSecret),
 		"%#v_int_key":    fmt.Sprintf("%#v", c.IntegrationEncryptionKey),
 		"%s":             fmt.Sprintf("%s", c.TypeSafeAPIKey),
+		"%s_csrf":        fmt.Sprintf("%s", c.CSRFSecret),
 		"%s_int_key":     fmt.Sprintf("%s", c.IntegrationEncryptionKey),
 		"marshal_intkey": string(textKey),
 		"json":           string(js),
 		"slog":           logBuf.String(),
 	}
-	secrets := []string{testSecret, testIntegrationKey, "okta-client-secret-value", "typesafe-api-key-value", "bifrost-api-key-value", "slack-token-value"}
+	secrets := []string{testSecret, testCSRFSecret, testIntegrationKey, "okta-client-secret-value", "typesafe-api-key-value", "bifrost-api-key-value", "slack-token-value"}
 	for name, out := range outputs {
 		for _, s := range secrets {
 			if strings.Contains(out, s) {
@@ -492,4 +541,70 @@ func TestIntegrationConfigDevModeDefaultsAndOverrides(t *testing.T) {
 	} else if strings.Contains(err.Error(), badSecret) {
 		t.Fatalf("error echoed key: %v", err)
 	}
+}
+
+func TestCSRFSecret(t *testing.T) {
+	baseEnv := func() map[string]string {
+		if IsDevBuild {
+			return map[string]string{
+				"ENV":            "development",
+				"DEV_MODE":       "1",
+				"BASE_URL":       "http://localhost:8080",
+				"DB_PATH":        "dev.db",
+				"SESSION_SECRET": testSecret,
+			}
+		}
+		return prodEnv()
+	}
+
+	t.Run("unset leaves CSRFSecret empty", func(t *testing.T) {
+		c, err := load(t, baseEnv())
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if c.CSRFSecret.Reveal() != "" {
+			t.Fatalf("CSRFSecret = %q, want empty", c.CSRFSecret.Reveal())
+		}
+	})
+
+	t.Run("whitespace-only leaves CSRFSecret empty", func(t *testing.T) {
+		env := baseEnv()
+		env["CSRF_SECRET"] = "   \t  "
+		c, err := load(t, env)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if c.CSRFSecret.Reveal() != "" {
+			t.Fatalf("CSRFSecret = %q, want empty", c.CSRFSecret.Reveal())
+		}
+	})
+
+	t.Run("31 bytes rejected without echoing secret", func(t *testing.T) {
+		env := baseEnv()
+		short31 := strings.Repeat("c", 31)
+		env["CSRF_SECRET"] = short31
+		_, err := load(t, env)
+		if err == nil || !strings.Contains(err.Error(), "CSRF_SECRET must be at least 32 bytes") {
+			t.Fatalf("err = %v, want CSRF_SECRET length error", err)
+		}
+		if strings.Contains(err.Error(), short31) {
+			t.Fatalf("error echoed CSRF_SECRET: %v", err)
+		}
+	})
+
+	t.Run("32 bytes accepted", func(t *testing.T) {
+		env := baseEnv()
+		exact32 := strings.Repeat("k", 32)
+		env["CSRF_SECRET"] = "  " + exact32 + "  "
+		c, err := load(t, env)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if c.CSRFSecret.Reveal() != exact32 {
+			t.Fatalf("CSRFSecret.Reveal() = %q, want %q", c.CSRFSecret.Reveal(), exact32)
+		}
+		if c.CSRFSecret.String() != redacted {
+			t.Fatalf("CSRFSecret.String() = %q, want %q", c.CSRFSecret.String(), redacted)
+		}
+	})
 }

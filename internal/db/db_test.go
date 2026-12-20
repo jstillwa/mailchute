@@ -3185,3 +3185,42 @@ func TestCountUserDeliveriesSinceQuotaLivelockAndDryRunClaimSkip(t *testing.T) {
 		t.Fatalf("Jira orphan reset = status:%s next_attempt_at:%v, want pending / %v", got.Status, got.NextAttemptAt, wantNext)
 	}
 }
+
+func TestSetDisplayName(t *testing.T) {
+	ctx := context.Background()
+	d, clk := openTest(t)
+
+	u1 := newUser(t, d)
+	u2 := newUser(t, d)
+
+	clk.Advance(time.Minute)
+	if err := d.ForUser(u1.ID).SetDisplayName(ctx, "Updated Alice"); err != nil {
+		t.Fatalf("SetDisplayName: %v", err)
+	}
+
+	got1, err := d.UserByID(ctx, u1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got1.DisplayName != "Updated Alice" {
+		t.Fatalf("u1.DisplayName = %q, want %q", got1.DisplayName, "Updated Alice")
+	}
+	if !got1.UpdatedAt.After(u1.UpdatedAt) {
+		t.Fatalf("u1.UpdatedAt = %v, want after %v", got1.UpdatedAt, u1.UpdatedAt)
+	}
+
+	got2, err := d.UserByID(ctx, u2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2.DisplayName != u2.DisplayName {
+		t.Fatalf("u2.DisplayName mutated to %q, want %q", got2.DisplayName, u2.DisplayName)
+	}
+
+	if err := d.ForUser("").SetDisplayName(ctx, "x"); !errors.Is(err, ErrEmptyUserID) {
+		t.Fatalf("empty userID err = %v, want ErrEmptyUserID", err)
+	}
+	if err := d.ForUser("nonexistent").SetDisplayName(ctx, "x"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("nonexistent userID err = %v, want ErrNotFound", err)
+	}
+}

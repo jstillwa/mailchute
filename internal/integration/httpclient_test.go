@@ -178,7 +178,9 @@ func TestSafeHTTPClientValidateAddress(t *testing.T) {
 		{"zoned_link_local", "tcp6", "[fe80::1%eth0]:443"},
 		{"zoned_global", "tcp6", "[2606:2800:220:1::1%eth0]:443"},
 
-		// IPv4-mapped IPv6 via Unmap().
+		// IPv4-mapped IPv6 addresses (both private and public) are rejected.
+		{"mapped_public_v4", "tcp6", "[::ffff:93.184.216.34]:443"},
+		{"mapped_public_v4_hex", "tcp6", "[::ffff:5db8:d822]:443"},
 		{"mapped_loopback", "tcp6", "[::ffff:127.0.0.1]:443"},
 		{"mapped_rfc1918_10", "tcp6", "[::ffff:10.0.0.1]:443"},
 		{"mapped_rfc1918_172", "tcp6", "[::ffff:172.16.0.1]:443"},
@@ -186,6 +188,7 @@ func TestSafeHTTPClientValidateAddress(t *testing.T) {
 		{"mapped_imds", "tcp6", "[::ffff:169.254.169.254]:443"},
 		{"mapped_cgnat", "tcp6", "[::ffff:100.64.0.1]:443"},
 		{"mapped_custom_blocked_cidr", "tcp6", "[::ffff:65.21.225.205]:443"},
+		{"ipv4_translated_public", "tcp6", "[::ffff:0:93.184.216.34]:443"},
 
 		// Loopback.
 		{"loopback_v4", "tcp4", "127.0.0.1:443"},

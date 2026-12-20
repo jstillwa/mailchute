@@ -23,7 +23,7 @@ func (c *Client) RBACCanaryCheck(ctx context.Context, canaryUPNs []string) error
 
 	token, err := c.tokens.Token(ctx)
 	if err != nil {
-		if errors.Is(err, ErrForbiddenEntraRole) {
+		if errors.Is(err, ErrForbiddenEntraRole) || errors.Is(err, ErrMalformedAccessToken) {
 			return fmt.Errorf("%w: %w", ErrCanaryFailed, err)
 		}
 		return fmt.Errorf("%w: acquire token: %w", ErrCanaryTransient, err)
@@ -42,18 +42,17 @@ func (c *Client) RBACCanaryCheck(ctx context.Context, canaryUPNs []string) error
 		}
 
 		reqURL := c.endpointURL("/v1.0/users/" + escapedCanary + "/mailFolders/Inbox/messages?$top=1&$select=id")
-		var probeResp struct {
-			Value []struct {
-				ID string `json:"id"`
-			} `json:"value"`
-		}
-		probeErr := c.doJSON(ctx, canary, http.MethodGet, reqURL, nil, &probeResp)
-		if probeErr == nil {
+		_, status, probeErr := c.doRaw(ctx, canary, http.MethodGet, reqURL, nil, maxErrorBodyBytes, true)
+		if probeErr == nil || (status >= 200 && status < 300) {
+			if status == 0 {
+				status = http.StatusOK
+			}
 			if fatalErr == nil {
 				fatalErr = fmt.Errorf(
-					"%w: canary %q returned HTTP 200 instead of 403 ErrorAccessDenied (RBAC scope breach)",
+					"%w: canary %q returned HTTP %d instead of 403 ErrorAccessDenied (RBAC scope breach)",
 					ErrCanaryFailed,
 					sanitizeIdentifier(canary),
+					status,
 				)
 			}
 			continue
@@ -90,7 +89,8 @@ func (c *Client) RBACCanaryCheck(ctx context.Context, canaryUPNs []string) error
 
 		if errors.Is(probeErr, ErrUnexpectedRedirect) ||
 			errors.Is(probeErr, ErrUntrustedGraphURL) ||
-			errors.Is(probeErr, ErrForbiddenEntraRole) {
+			errors.Is(probeErr, ErrForbiddenEntraRole) ||
+			errors.Is(probeErr, ErrMalformedAccessToken) {
 			if fatalErr == nil {
 				fatalErr = fmt.Errorf("%w: canary %q failed security check: %w", ErrCanaryFailed, sanitizeIdentifier(canary), probeErr)
 			}

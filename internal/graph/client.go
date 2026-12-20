@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -27,6 +28,7 @@ const (
 	DefaultHTTPTimeout           = 30 * time.Second
 	DefaultBaseRetryDelay        = 500 * time.Millisecond
 	DefaultMaxRetryDelay         = 30 * time.Second
+	DefaultMaxRetryAfter         = 5 * time.Minute
 
 	maxMetadataResponseBytes = 8 << 20
 	maxErrorBodyBytes        = 64 << 10
@@ -591,9 +593,16 @@ func (c *Client) doSingleAttempt(
 		req.Header.Set("Content-Type", "application/json")
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, 0, 0, false, err
+	}
+
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
+			if !retryAmbiguous {
+				return nil, 0, 0, false, fmt.Errorf("%w: %s %s canceled after dispatch: %w", ErrAmbiguousOutcome, method, scrubbedPath, ctxErr)
+			}
 			return nil, 0, 0, false, ctxErr
 		}
 		// Never return *url.Error directly because url.Error.URL contains raw query parameters.
@@ -635,6 +644,9 @@ func (c *Client) doSingleAttempt(
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
 		if readErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
+				if !retryAmbiguous {
+					return nil, status, 0, false, fmt.Errorf("%w: %s %s read canceled: %w", ErrAmbiguousOutcome, method, scrubbedPath, ctxErr)
+				}
 				return nil, status, 0, false, ctxErr
 			}
 			if !retryAmbiguous {
@@ -648,6 +660,9 @@ func (c *Client) doSingleAttempt(
 	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if readErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
+			if !retryAmbiguous {
+				return nil, status, 0, false, fmt.Errorf("%w: %s %s read canceled: %w", ErrAmbiguousOutcome, method, scrubbedPath, ctxErr)
+			}
 			return nil, status, 0, false, ctxErr
 		}
 		if !retryAmbiguous {
@@ -716,13 +731,16 @@ func (c *Client) retryDelay(attempt int, retryAfterHeader string) time.Duration 
 		attempt = 1
 	}
 
+	retryAfterCap := max(c.maxRetryDelay, DefaultMaxRetryAfter)
 	if parsed, ok := parseRetryAfter(retryAfterHeader, c.now()); ok {
-		jitter := randomDuration(min(c.baseRetryDelay, 250*time.Millisecond))
-		delay := parsed + jitter
-		if delay > c.maxRetryDelay {
-			return c.maxRetryDelay
+		if parsed >= retryAfterCap {
+			return retryAfterCap
 		}
-		return delay
+		jitter := randomDuration(min(c.baseRetryDelay, 250*time.Millisecond))
+		if retryAfterCap-parsed <= jitter {
+			return retryAfterCap
+		}
+		return parsed + jitter
 	}
 
 	shift := min(attempt-1, 6)
@@ -744,11 +762,20 @@ func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
 		return 0, false
 	}
 
-	if secs, err := strconv.Atoi(val); err == nil {
+	const maxRetryAfterSeconds = int64(math.MaxInt64 / int64(time.Second))
+	if secs, err := strconv.ParseInt(val, 10, 64); err == nil {
 		if secs <= 0 {
 			return 0, true
 		}
+		if secs > maxRetryAfterSeconds {
+			return time.Duration(math.MaxInt64), true
+		}
 		return time.Duration(secs) * time.Second, true
+	} else if errors.Is(err, strconv.ErrRange) {
+		if strings.HasPrefix(val, "-") {
+			return 0, true
+		}
+		return time.Duration(math.MaxInt64), true
 	}
 
 	if t, err := http.ParseTime(val); err == nil {

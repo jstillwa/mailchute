@@ -951,3 +951,183 @@ func TestWebhookLeaseGatingAndRenewProvisionsMissingUsers(t *testing.T) {
 	}
 	_ = u1
 }
+
+func TestWebhookLogsRejectedNotificationsSafely(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	d := openTestDB(t)
+	fg := newSubGraphFake()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	user := createUserForSubTest(t, d, "oid-log-test", true, true)
+	mgr, err := NewSubscriptionManager(SubscriptionManagerConfig{
+		DB:              d,
+		Graph:           fg,
+		NotificationURL: "https://mailchute-hooks.example.com/webhooks/graph",
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.ReconcileStartup(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	fg.mu.Lock()
+	var subID, validSecret string
+	for id, cs := range fg.clientState {
+		subID = id
+		validSecret = cs
+	}
+	fg.mu.Unlock()
+
+	logger, logBuf := newCaptureLogger()
+	waker := &recordingWaker{}
+	h, err := NewWebhookHandler(WebhookConfig{
+		TenantID:         "tenant-expected",
+		Subscriptions:    mgr,
+		Waker:            waker,
+		Logger:           logger,
+		Now:              func() time.Time { return now },
+		GlobalRatePerSec: 1,
+		GlobalBurst:      1,
+		PerIPRatePerSec:  1,
+		PerIPBurst:       1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+
+	const bogusSecret = "SUPER-SECRET-WRONG-CLIENT-STATE-9999"
+	body, _ := json.Marshal(graphNotificationPayload{
+		Value: []graphNotification{
+			{SubscriptionID: "sub-unknown-999", ClientState: bogusSecret, TenantID: "tenant-expected", ChangeType: "created"},
+			{SubscriptionID: subID, ClientState: validSecret, TenantID: "tenant-wrong", ChangeType: "created"},
+			{SubscriptionID: subID, ClientState: "", TenantID: "tenant-expected", ChangeType: "created"},
+			{SubscriptionID: subID, ClientState: bogusSecret, TenantID: "tenant-expected", ChangeType: "created"},
+		},
+	})
+
+	// Request 1: processed (all 4 notifications rejected & logged).
+	req1 := httptest.NewRequest(http.MethodPost, "/webhooks/graph", bytes.NewReader(body))
+	req1.RemoteAddr = "203.0.113.42:12345"
+	rec1 := httptest.NewRecorder()
+	mux.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", rec1.Code)
+	}
+	if len(waker.users()) != 0 {
+		t.Fatalf("expected 0 wakeups for rejected notifications, got %v", waker.users())
+	}
+
+	// Request 2 (same instant): rate-limited (429) & logged.
+	req2 := httptest.NewRequest(http.MethodPost, "/webhooks/graph", bytes.NewReader(body))
+	req2.RemoteAddr = "203.0.113.42:12346"
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429, got %d", rec2.Code)
+	}
+
+	rawLogs := logBuf.String()
+	if strings.Contains(rawLogs, bogusSecret) || strings.Contains(rawLogs, validSecret) {
+		t.Fatalf("webhook logs leaked raw clientState secret: %s", rawLogs)
+	}
+
+	recs := parseJSONLogRecords(t, rawLogs)
+	seenReasons := map[string]map[string]any{}
+	for _, rec := range recs {
+		if reason, ok := rec["reason"].(string); ok {
+			seenReasons[reason] = rec
+		}
+	}
+
+	for _, wantReason := range []string{
+		"unknown_subscription",
+		"tenant_mismatch",
+		"client_state_missing",
+		"client_state_mismatch",
+		"rate_limited",
+	} {
+		rec, ok := seenReasons[wantReason]
+		if !ok {
+			t.Fatalf("missing structured log for reason=%q; logs=%s", wantReason, rawLogs)
+		}
+		switch wantReason {
+		case "unknown_subscription":
+			if rec["level"] != "DEBUG" || rec["subscription_id"] != "sub-unknown-999" {
+				t.Fatalf("unexpected unknown_subscription log: %+v", rec)
+			}
+		case "tenant_mismatch":
+			if rec["level"] != "WARN" || rec["received_tenant_id"] != "tenant-wrong" || rec["user_id"] != user.ID {
+				t.Fatalf("unexpected tenant_mismatch log: %+v", rec)
+			}
+		case "client_state_missing", "client_state_mismatch":
+			if rec["level"] != "WARN" || rec["subscription_id"] != subID || rec["user_id"] != user.ID {
+				t.Fatalf("unexpected %s log: %+v", wantReason, rec)
+			}
+		case "rate_limited":
+			if rec["level"] != "WARN" || rec["client_ip"] != "203.0.113.42" || rec["endpoint"] != "/webhooks/graph" {
+				t.Fatalf("unexpected rate_limited log: %+v", rec)
+			}
+		}
+	}
+}
+
+func TestReconcileStartupOnlyDeletesOwnDeploymentOrphans(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	d := openTestDB(t)
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	fg := newSubGraphFake()
+	fg.subs["sub-own-orphan"] = graph.Subscription{
+		ID:                 "sub-own-orphan",
+		Resource:           "users/orphan/mailFolders('Inbox')/messages",
+		NotificationURL:    "https://prod-hooks.example.com/webhooks/graph",
+		ExpirationDateTime: now.Add(72 * time.Hour),
+	}
+	fg.subs["sub-other-env"] = graph.Subscription{
+		ID:                 "sub-other-env",
+		Resource:           "users/staging-u1/mailFolders('Inbox')/messages",
+		NotificationURL:    "https://staging-hooks.example.com/webhooks/graph",
+		ExpirationDateTime: now.Add(72 * time.Hour),
+	}
+	fg.subs["sub-empty-url"] = graph.Subscription{
+		ID:                 "sub-empty-url",
+		Resource:           "users/unknown-env/mailFolders('Inbox')/messages",
+		NotificationURL:    "",
+		ExpirationDateTime: now.Add(72 * time.Hour),
+	}
+
+	mgr, err := NewSubscriptionManager(SubscriptionManagerConfig{
+		DB:              d,
+		Graph:           fg,
+		NotificationURL: "https://prod-hooks.example.com/webhooks/graph",
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.ReconcileStartup(ctx); err != nil {
+		t.Fatalf("ReconcileStartup: %v", err)
+	}
+
+	fg.mu.Lock()
+	deleted := append([]string(nil), fg.deleteCalls...)
+	_, otherSurvives := fg.subs["sub-other-env"]
+	_, emptySurvives := fg.subs["sub-empty-url"]
+	fg.mu.Unlock()
+
+	if !slices.Equal(deleted, []string{"sub-own-orphan"}) {
+		t.Fatalf("expected only own-deployment orphan deleted, got %v", deleted)
+	}
+	if !otherSurvives || !emptySurvives {
+		t.Fatalf("expected foreign-deployment subscriptions preserved on Graph, got other=%v empty=%v", otherSurvives, emptySurvives)
+	}
+}

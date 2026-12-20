@@ -1376,3 +1376,314 @@ func (s *syncBuffer) Write(p []byte) (int, error) {
 	defer s.mu.Unlock()
 	return s.buf.Write(p)
 }
+
+func TestDispatcherQuotaDeferralWakesWorkersForOtherEligibleWork(t *testing.T) {
+	d, dbPath := openDispDB(t)
+	ks := newTestKeystore(t)
+	uA := createActiveSortingUser(t, d, "qwakeA")
+	uB := createActiveSortingUser(t, d, "qwakeB")
+	rA, rB := d.ForUser(uA.ID), d.ForUser(uB.ID)
+	vA, vB := publishMinimalVersion(t, rA), publishMinimalVersion(t, rB)
+
+	reg := NewDefaultRegistry(DefaultRegistryConfig{WebhookAllowedHosts: []string{"*"}})
+	wh, _ := reg.Get("webhook")
+	connA, _ := seedConnection(t, rA, ks, wh, ConnectionInput{Name: "A", URL: config.Secret("https://a.example.com/hook")}, nil)
+	connB, _ := seedConnection(t, rB, ks, wh, ConnectionInput{Name: "B", URL: config.Secret("https://b.example.com/hook")}, nil)
+
+	decA1 := enqueueDelivery(t, rA, ks, vA.ID, "msg_qw_a1", "del_qw_a1", "n1", connA.ID, DeliveryPayload{
+		Email: sampleEmailContext(),
+		Node:  NodeConfig{NodeID: "n1"},
+	})
+	decA2 := enqueueDelivery(t, rA, ks, vA.ID, "msg_qw_a2", "del_qw_a2", "n1", connA.ID, DeliveryPayload{
+		Email: sampleEmailContext(),
+		Node:  NodeConfig{NodeID: "n1"},
+	})
+	decB1 := enqueueDelivery(t, rB, ks, vB.ID, "msg_qw_b1", "del_qw_b1", "n1", connB.ID, DeliveryPayload{
+		Email: sampleEmailContext(),
+		Node:  NodeConfig{NodeID: "n1"},
+	})
+	// Ensure user A's two deliveries sort strictly before user B's delivery so
+	// the single worker hits user A's quota deferral before user B is claimed.
+	now := time.Now()
+	sqlBackdateCreatedAt(t, dbPath, "del_qw_a1", now.Add(-3*time.Minute))
+	sqlBackdateCreatedAt(t, dbPath, "del_qw_a2", now.Add(-2*time.Minute))
+	sqlBackdateCreatedAt(t, dbPath, "del_qw_b1", now.Add(-1*time.Minute))
+	if err := d.MarkDeliveryDeferred(context.Background(), "del_qw_a1", now.Add(-3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.MarkDeliveryDeferred(context.Background(), "del_qw_a2", now.Add(-2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.MarkDeliveryDeferred(context.Background(), "del_qw_b1", now.Add(-1*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	client := NewSafeHTTPClient(SafeClientConfig{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return makeHTTPResp(http.StatusOK, nil, nil), nil
+		}),
+	})
+
+	disp, err := NewDispatcher(DispatcherConfig{
+		DB:              d,
+		Keystore:        ks,
+		Client:          client,
+		Registry:        reg,
+		Workers:         1,
+		PollInterval:    30 * time.Second,
+		HourlyUserQuota: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := startDispatcher(t, disp)
+	defer stop()
+
+	// Must wake and deliver user B well before the 30s PollInterval expires.
+	waitUntil(t, 2*time.Second, "user B delivered immediately after user A quota deferral", func() bool {
+		return loadDelivery(t, rB, decB1, "del_qw_b1").Status == db.DeliveryDelivered
+	})
+
+	if dlA1 := loadDelivery(t, rA, decA1, "del_qw_a1"); dlA1.Status != db.DeliveryDelivered {
+		t.Fatalf("del_qw_a1 status = %s, want delivered", dlA1.Status)
+	}
+	dlA2 := loadDelivery(t, rA, decA2, "del_qw_a2")
+	if dlA2.Status != db.DeliveryPending || dlA2.Attempts != 0 || !dlA2.NextAttemptAt.After(time.Now().Add(time.Second)) {
+		t.Fatalf("del_qw_a2 = (status=%s attempts=%d next=%v), want deferred pending with 0 attempts", dlA2.Status, dlA2.Attempts, dlA2.NextAttemptAt)
+	}
+}
+
+func TestDispatcherLogsPermanentPreSendFailuresAndRealDBErrors(t *testing.T) {
+	t.Run("logs_credential_decrypt_payload_decrypt_and_unregistered_provider", func(t *testing.T) {
+		const secretCanary = "CANARY_PRESEND_SECRET_TOKEN_771"
+		d, _ := openDispDB(t)
+		ksSeed := newTestKeystore(t)
+		ksWrong, err := NewKeystore(testKey32(0x11))
+		if err != nil {
+			t.Fatal(err)
+		}
+		u := createActiveSortingUser(t, d, "presend")
+		r := d.ForUser(u.ID)
+		v := publishMinimalVersion(t, r)
+
+		fullReg := NewDefaultRegistry(DefaultRegistryConfig{WebhookAllowedHosts: []string{"*"}})
+		wh, _ := fullReg.Get("webhook")
+		slack, _ := fullReg.Get("slack")
+
+		// Connection 1: credentials encrypted with ksWrong so ksSeed fails decryption.
+		connBadCred, _ := seedConnection(t, r, ksWrong, wh, ConnectionInput{
+			Name:        "BadCred",
+			URL:         config.Secret("https://hooks.example.com/badcred"),
+			AuthMode:    "bearer",
+			BearerToken: config.Secret(secretCanary),
+		}, nil)
+		decBadCred := enqueueDelivery(t, r, ksSeed, v.ID, "msg_ps_cred", "del_ps_cred", "n1", connBadCred.ID, DeliveryPayload{
+			Email: sampleEmailContext(),
+			Node:  NodeConfig{NodeID: "n1"},
+		})
+
+		// Connection 2: credentials valid under ksSeed, payload encrypted with ksWrong.
+		connBadPayload, _ := seedConnection(t, r, ksSeed, wh, ConnectionInput{
+			Name: "BadPayload",
+			URL:  config.Secret("https://hooks.example.com/badpayload"),
+		}, nil)
+		decBadPayload := enqueueDelivery(t, r, ksWrong, v.ID, "msg_ps_payload", "del_ps_payload", "n1", connBadPayload.ID, DeliveryPayload{
+			Email: sampleEmailContext(),
+			Node:  NodeConfig{NodeID: "n1"},
+		})
+
+		// Connection 3: slack provider not registered in dispatcher registry.
+		connNoProv, _ := seedConnection(t, r, ksSeed, slack, ConnectionInput{
+			Name: "NoProv",
+			URL:  config.Secret("https://hooks.slack.com/triggers/T1/123/abc"),
+		}, nil)
+		decNoProv := enqueueDelivery(t, r, ksSeed, v.ID, "msg_ps_noprov", "del_ps_noprov", "n1", connNoProv.ID, DeliveryPayload{
+			Email: sampleEmailContext(),
+			Node:  NodeConfig{NodeID: "n1"},
+		})
+
+		var (
+			logMu  sync.Mutex
+			logBuf bytes.Buffer
+		)
+		logger := slog.New(slog.NewJSONHandler(&syncBuffer{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+		disp, err := NewDispatcher(DispatcherConfig{
+			DB:           d,
+			Keystore:     ksSeed,
+			Client:       NewSafeHTTPClient(SafeClientConfig{}),
+			Registry:     NewRegistry(wh), // slack intentionally omitted
+			Workers:      2,
+			PollInterval: 15 * time.Millisecond,
+			Logger:       logger,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop := startDispatcher(t, disp)
+		disp.Notify()
+
+		waitUntil(t, 5*time.Second, "all 3 pre-send failures marked failed", func() bool {
+			return loadDelivery(t, r, decBadCred, "del_ps_cred").Status == db.DeliveryFailed &&
+				loadDelivery(t, r, decBadPayload, "del_ps_payload").Status == db.DeliveryFailed &&
+				loadDelivery(t, r, decNoProv, "del_ps_noprov").Status == db.DeliveryFailed
+		})
+		stop()
+
+		logMu.Lock()
+		logs := logBuf.String()
+		logMu.Unlock()
+
+		assertNoCanary(t, "pre-send logs", logs, secretCanary)
+		for _, want := range []string{
+			"integration delivery failed before send",
+			"del_ps_cred",
+			"failed to decrypt connection credentials",
+			ErrDecryptFailed.Error(),
+			"del_ps_payload",
+			"failed to decrypt delivery payload",
+			"del_ps_noprov",
+			"provider not registered",
+		} {
+			if !strings.Contains(logs, want) {
+				t.Errorf("expected pre-send log output to contain %q, got:\n%s", want, logs)
+			}
+		}
+	})
+
+	t.Run("logs_real_db_error_instead_of_literal_placeholder", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "closed.db")
+		d, err := db.Open(context.Background(), dbPath)
+		if err != nil {
+			t.Fatalf("db.Open: %v", err)
+		}
+		// Close DB so every DB call returns a real underlying error.
+		if err := d.Close(); err != nil {
+			t.Fatalf("db.Close: %v", err)
+		}
+
+		var (
+			logMu  sync.Mutex
+			logBuf bytes.Buffer
+		)
+		logger := slog.New(slog.NewJSONHandler(&syncBuffer{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+		disp, err := NewDispatcher(DispatcherConfig{
+			DB:            d,
+			Keystore:      newTestKeystore(t),
+			Client:        NewSafeHTTPClient(SafeClientConfig{}),
+			Registry:      NewDefaultRegistry(DefaultRegistryConfig{}),
+			Workers:       1,
+			PollInterval:  15 * time.Millisecond,
+			ScrubInterval: 15 * time.Millisecond,
+			Logger:        logger,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		runCtx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel()
+		disp.Run(runCtx)
+
+		logMu.Lock()
+		logs := logBuf.String()
+		logMu.Unlock()
+
+		if strings.Contains(logs, `"error":"db error"`) {
+			t.Fatalf("logs still contain literal placeholder \"db error\":\n%s", logs)
+		}
+		if !strings.Contains(logs, "database is closed") {
+			t.Fatalf("expected real DB error details in logs, got:\n%s", logs)
+		}
+	})
+}
+
+func TestDispatcherStatusWriteRetryDoesNotDoubleIncrementCircuitBreaker(t *testing.T) {
+	d, _ := openDispDB(t)
+	ks := newTestKeystore(t)
+	u := createActiveSortingUser(t, d, "nodouble")
+	r := d.ForUser(u.ID)
+	v := publishMinimalVersion(t, r)
+
+	reg := NewDefaultRegistry(DefaultRegistryConfig{WebhookAllowedHosts: []string{"*"}})
+	wh, _ := reg.Get("webhook")
+	conn, _ := seedConnection(t, r, ks, wh, ConnectionInput{Name: "CB", URL: config.Secret("https://hooks.example.com/cb")}, nil)
+
+	decID := enqueueDelivery(t, r, ks, v.ID, "msg_nd", "del_nd", "n1", conn.ID, DeliveryPayload{
+		Email: sampleEmailContext(),
+		Node:  NodeConfig{NodeID: "n1"},
+	})
+	claimed, err := d.ClaimDueDeliveries(context.Background(), 1)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("ClaimDueDeliveries: claimed=%d err=%v", len(claimed), err)
+	}
+
+	var (
+		logMu  sync.Mutex
+		logBuf bytes.Buffer
+	)
+	logger := slog.New(slog.NewJSONHandler(&syncBuffer{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	disp, err := NewDispatcher(DispatcherConfig{
+		DB:       d,
+		Keystore: ks,
+		Client:   NewSafeHTTPClient(SafeClientConfig{}),
+		Registry: reg,
+		Logger:   logger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var recordCalls, markCalls atomic.Int32
+	disp.commitFailureOutcome(
+		claimed[0].Delivery,
+		claimed[0].Connection,
+		func(cctx context.Context) error {
+			recordCalls.Add(1)
+			_, err := d.RecordConnectionError(cctx, conn.ID, "webhook returned HTTP 500", transientPauseThreshold)
+			return err
+		},
+		func(cctx context.Context) error {
+			if markCalls.Add(1) == 1 {
+				return errors.New("database is locked (SQLITE_BUSY)")
+			}
+			return d.MarkDeliveryRetry(cctx, claimed[0].Delivery.ID, time.Now().Add(time.Minute), "webhook returned HTTP 500")
+		},
+	)
+
+	if markCalls.Load() != 2 {
+		t.Fatalf("markDelivery calls = %d, want 2 (1 SQLITE_BUSY retry + 1 success)", markCalls.Load())
+	}
+	if recordCalls.Load() != 1 {
+		t.Fatalf("recordConnErr calls = %d, want 1 (must not double-increment on status write retry)", recordCalls.Load())
+	}
+
+	gotConn, err := r.GetConnection(context.Background(), conn.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotConn.ConsecutiveErrors != 1 {
+		t.Fatalf("ConsecutiveErrors = %d, want 1", gotConn.ConsecutiveErrors)
+	}
+	gotDel := loadDelivery(t, r, decID, "del_nd")
+	if gotDel.Status != db.DeliveryPending || gotDel.Attempts != 1 {
+		t.Fatalf("delivery after retry = (status=%s attempts=%d), want pending / 1", gotDel.Status, gotDel.Attempts)
+	}
+
+	// Also verify commitFailureOutcome logs real error details when delivery status commit fails permanently.
+	disp.commitFailureOutcome(
+		claimed[0].Delivery,
+		claimed[0].Connection,
+		nil,
+		func(context.Context) error {
+			return errors.New("disk I/O error: real sqlite failure")
+		},
+	)
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+	if !strings.Contains(logs, "disk I/O error: real sqlite failure") {
+		t.Fatalf("expected commit failure log to include real error details, got:\n%s", logs)
+	}
+}

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -4181,5 +4184,234 @@ func TestAndNodeEditWithTwoPlacementLanesSavesDraftPublishRejects422(t *testing.
 	}
 	if _, aErr := repo.ActiveVersion(ctx); !errors.Is(aErr, db.ErrNotFound) {
 		t.Fatalf("rejected publish must not create an active workflow version, got err=%v", aErr)
+	}
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
+func (b *syncLogBuffer) Records(t *testing.T) []map[string]any {
+	t.Helper()
+	b.mu.Lock()
+	raw := b.buf.String()
+	b.mu.Unlock()
+	var out []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal slog JSON line %q: %v", line, err)
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+func TestAdminCanaryHaltedHealthAndBanner(t *testing.T) {
+	database, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "admin-canary.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	baseURL, err := url.Parse("https://mailchute.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := auth.NewSessionManager(auth.SessionConfig{
+		DB:      database,
+		BaseURL: baseURL,
+		Secret:  []byte("0123456789abcdef0123456789abcdef"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var halted atomic.Bool
+	srv, err := NewServer(Config{
+		DB:           database,
+		Sessions:     sessions,
+		Coach:        stubCoach{},
+		Decider:      stubDecider{},
+		StormLimiter: decider.NewStormLimiter(500, nil),
+		CanaryHalted: halted.Load,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, adminCookie, _ := seedNamedUser(t, database, sessions, "canary-admin", true)
+
+	// Healthy state when canary is not halted.
+	okRec := doUIRequest(srv, http.MethodGet, "/admin", adminCookie, "", nil)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("GET /admin healthy status = %d, want 200", okRec.Code)
+	}
+	okBody := okRec.Body.String()
+	if !strings.Contains(okBody, "Healthy") {
+		t.Fatalf("GET /admin expected Healthy status")
+	}
+	if strings.Contains(okBody, "Halted (RBAC canary)") || strings.Contains(okBody, "banner--warn") {
+		t.Fatalf("GET /admin unexpectedly rendered halted warning while healthy")
+	}
+
+	// Halted state renders HealthSummary = "Halted (RBAC canary)" with a warning banner & badge.
+	halted.Store(true)
+	haltRec := doUIRequest(srv, http.MethodGet, "/admin", adminCookie, "", nil)
+	if haltRec.Code != http.StatusOK {
+		t.Fatalf("GET /admin halted status = %d, want 200", haltRec.Code)
+	}
+	haltDoc := parseHTMLDoc(t, haltRec.Body.String())
+	warnBanners := findElementsByClass(haltDoc, "banner--warn")
+	if len(warnBanners) == 0 {
+		t.Fatalf("GET /admin halted missing .banner--warn warning banner")
+	}
+	if role, _ := htmlAttr(warnBanners[0], "role"); role != "alert" {
+		t.Errorf("GET /admin halted warning banner role = %q, want %q", role, "alert")
+	}
+	if !strings.Contains(htmlNodeText(warnBanners[0]), "Halted (RBAC canary)") {
+		t.Errorf("GET /admin halted warning banner text = %q, want %q", htmlNodeText(warnBanners[0]), "Halted (RBAC canary)")
+	}
+	dangerBadges := findElementsByClass(warnBanners[0], "badge--danger")
+	if len(dangerBadges) == 0 || htmlNodeText(dangerBadges[0]) != "Halted (RBAC canary)" {
+		t.Errorf("GET /admin halted missing .badge--danger with text %q", "Halted (RBAC canary)")
+	}
+}
+
+func TestAdminKillSwitchAuditLogs(t *testing.T) {
+	ctx := context.Background()
+	database, err := db.Open(ctx, filepath.Join(t.TempDir(), "admin-audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	baseURL, err := url.Parse("https://mailchute.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := auth.NewSessionManager(auth.SessionConfig{
+		DB:      database,
+		BaseURL: baseURL,
+		Secret:  []byte("0123456789abcdef0123456789abcdef"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ks, err := integration.NewKeystore([]byte("fedcba9876543210fedcba9876543210"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	intReg := integration.NewDefaultRegistry(integration.DefaultRegistryConfig{})
+
+	var logBuf syncLogBuffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	srv, err := NewServer(Config{
+		DB:                  database,
+		Sessions:            sessions,
+		Coach:               stubCoach{},
+		Decider:             stubDecider{},
+		StormLimiter:        decider.NewStormLimiter(500, nil),
+		Keystore:            ks,
+		IntegrationRegistry: intReg,
+		Logger:              logger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	admin, adminCookie, adminCSRF := seedNamedUser(t, database, sessions, "audit-admin", true)
+	userA, _, _ := seedNamedUser(t, database, sessions, "audit-user-a", false)
+	userB, _, _ := seedNamedUser(t, database, sessions, "audit-user-b", false)
+
+	if err := database.ForUser(userA.ID).SetSortingEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.ForUser(userB.ID).SetSortingEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	seedConnectionDirect(t, database, ks, intReg, userA.ID, "slack", "User A Slack", integration.ConnectionInput{
+		URL: config.Secret("https://hooks.slack.com/triggers/T1/B1/AUDITA"),
+	})
+	seedConnectionDirect(t, database, ks, intReg, userB.ID, "slack", "User B Slack", integration.ConnectionInput{
+		URL: config.Secret("https://hooks.slack.com/triggers/T1/B1/AUDITB"),
+	})
+
+	// 1. Per-user pause emits structured WARN audit log with actor_user_id, actor_email, target_user_id.
+	logBuf.Reset()
+	singleRec := doUIFormPost(srv, "/admin/kill-switch", adminCookie, adminCSRF, url.Values{
+		"user_id": {userA.ID},
+	}, false)
+	if singleRec.Code != http.StatusSeeOther {
+		t.Fatalf("per-user kill switch status = %d, want 303", singleRec.Code)
+	}
+	var foundSingle bool
+	for _, rec := range logBuf.Records(t) {
+		if rec["level"] == "WARN" &&
+			rec["actor_user_id"] == admin.ID &&
+			rec["actor_email"] == admin.Email &&
+			rec["target_user_id"] == userA.ID {
+			foundSingle = true
+			break
+		}
+	}
+	if !foundSingle {
+		t.Fatalf("expected WARN audit log for per-user pause with actor_user_id=%q actor_email=%q target_user_id=%q; got records=%v",
+			admin.ID, admin.Email, userA.ID, logBuf.Records(t))
+	}
+
+	// 2. Unconfirmed global kill switch must NOT emit a global audit log.
+	logBuf.Reset()
+	noConfirmRec := doUIFormPost(srv, "/admin/kill-switch", adminCookie, adminCSRF, nil, false)
+	if noConfirmRec.Code != http.StatusSeeOther {
+		t.Fatalf("unconfirmed global kill switch status = %d, want 303", noConfirmRec.Code)
+	}
+	for _, rec := range logBuf.Records(t) {
+		if rec["scope"] == "global" {
+			t.Fatalf("unexpected global kill switch audit log without confirm_kill=1: %v", rec)
+		}
+	}
+
+	// 3. Confirmed global kill switch emits structured WARN audit log with actor_user_id, actor_email, scope="global", paused_users, paused_connections.
+	logBuf.Reset()
+	globalRec := doUIFormPost(srv, "/admin/kill-switch", adminCookie, adminCSRF, url.Values{
+		"confirm_kill": {"1"},
+	}, false)
+	if globalRec.Code != http.StatusSeeOther {
+		t.Fatalf("global kill switch status = %d, want 303", globalRec.Code)
+	}
+	var foundGlobal bool
+	for _, rec := range logBuf.Records(t) {
+		if rec["level"] == "WARN" &&
+			rec["actor_user_id"] == admin.ID &&
+			rec["actor_email"] == admin.Email &&
+			rec["scope"] == "global" &&
+			rec["paused_users"] == float64(1) &&
+			rec["paused_connections"] == float64(1) {
+			foundGlobal = true
+			break
+		}
+	}
+	if !foundGlobal {
+		t.Fatalf("expected WARN audit log for global kill switch with actor_user_id=%q actor_email=%q scope=global paused_users=1 paused_connections=1; got records=%v",
+			admin.ID, admin.Email, logBuf.Records(t))
 	}
 }

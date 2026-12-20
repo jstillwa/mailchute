@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -38,10 +39,12 @@ var (
 
 // SessionConfig configures SessionManager.
 type SessionConfig struct {
-	DB      *db.DB
-	BaseURL *url.URL
-	Secret  []byte // >= 32 bytes (used for CSRF HMAC & signed OIDC state cookies)
-	Now     func() time.Time
+	DB         *db.DB
+	BaseURL    *url.URL
+	Secret     []byte // >= 32 bytes (used for signed OIDC state cookies and fallback CSRF HMAC)
+	CSRFSecret []byte // optional; when set, must be >= 32 bytes and keys CSRFToken HMAC
+	Logger     *slog.Logger
+	Now        func() time.Time
 }
 
 // SessionManager manages CSPRNG cookie sessions and per-session CSRF tokens.
@@ -50,6 +53,8 @@ type SessionManager struct {
 	isHTTPS        bool
 	expectedOrigin string
 	secret         []byte
+	csrfSecret     []byte
+	logger         *slog.Logger
 	now            func() time.Time
 }
 
@@ -64,18 +69,33 @@ func NewSessionManager(cfg SessionConfig) (*SessionManager, error) {
 	if len(cfg.Secret) < minSecretBytes {
 		return nil, fmt.Errorf("auth: session secret must be at least %d bytes", minSecretBytes)
 	}
+	if len(cfg.CSRFSecret) > 0 && len(cfg.CSRFSecret) < minSecretBytes {
+		return nil, fmt.Errorf("auth: CSRF secret must be at least %d bytes", minSecretBytes)
+	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
 	secretCopy := make([]byte, len(cfg.Secret))
 	copy(secretCopy, cfg.Secret)
+
+	csrfSecretCopy := secretCopy
+	if len(cfg.CSRFSecret) > 0 {
+		csrfSecretCopy = make([]byte, len(cfg.CSRFSecret))
+		copy(csrfSecretCopy, cfg.CSRFSecret)
+	}
 
 	return &SessionManager{
 		db:             cfg.DB,
 		isHTTPS:        strings.EqualFold(cfg.BaseURL.Scheme, "https"),
 		expectedOrigin: normalizedOrigin(cfg.BaseURL),
 		secret:         secretCopy,
+		csrfSecret:     csrfSecretCopy,
+		logger:         logger,
 		now:            nowFn,
 	}, nil
 }
@@ -124,7 +144,9 @@ func (m *SessionManager) CreateSession(ctx context.Context, w http.ResponseWrite
 func (m *SessionManager) RotateSession(ctx context.Context, w http.ResponseWriter, r *http.Request, userID string) (db.Session, error) {
 	if r != nil {
 		if c, err := r.Cookie(m.CookieName()); err == nil && strings.TrimSpace(c.Value) != "" {
-			_ = m.db.DeleteSession(ctx, hashSessionToken(c.Value))
+			if err := m.db.DeleteSession(ctx, hashSessionToken(c.Value)); err != nil {
+				return db.Session{}, fmt.Errorf("auth: delete prior session: %w", err)
+			}
 		}
 	}
 	return m.CreateSession(ctx, w, userID)
@@ -187,18 +209,32 @@ func (m *SessionManager) Logout(ctx context.Context, w http.ResponseWriter, r *h
 		return err
 	}
 
+	var deleteErr error
 	if c, err := r.Cookie(m.CookieName()); err == nil && strings.TrimSpace(c.Value) != "" {
 		tokenHash := hashSessionToken(c.Value)
-		if sess, sErr := m.db.SessionByTokenHash(ctx, tokenHash); sErr == nil {
+		sess, sErr := m.db.SessionByTokenHash(ctx, tokenHash)
+		switch {
+		case sErr == nil:
 			if csrfErr := m.VerifyCSRF(r, sess); csrfErr != nil {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return csrfErr
 			}
+		case !errors.Is(sErr, db.ErrNotFound):
+			deleteErr = fmt.Errorf("auth: lookup session: %w", sErr)
 		}
-		_ = m.db.DeleteSession(ctx, tokenHash)
+		if deleteErr == nil {
+			if err := m.db.DeleteSession(ctx, tokenHash); err != nil {
+				deleteErr = fmt.Errorf("auth: delete session: %w", err)
+			}
+		}
 	}
 
 	m.clearCookie(w, m.CookieName())
+	if deleteErr != nil {
+		m.logger.Error("auth: failed to revoke session on logout", "error", deleteErr.Error())
+		http.Error(w, "logout failed", http.StatusInternalServerError)
+		return deleteErr
+	}
 	return nil
 }
 
@@ -218,7 +254,7 @@ func (m *SessionManager) clearCookie(w http.ResponseWriter, name string) {
 // CSRFToken derives a per-session CSRF token via HMAC-SHA256 with a distinct
 // domain prefix ("mailchute-csrf-v1|") over the session token hash.
 func (m *SessionManager) CSRFToken(sess db.Session) string {
-	mac := hmac.New(sha256.New, m.secret)
+	mac := hmac.New(sha256.New, m.csrfSecret)
 	mac.Write([]byte(csrfDomainPrefix))
 	mac.Write(sess.TokenHash)
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))

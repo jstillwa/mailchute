@@ -5,8 +5,10 @@ package coach
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/jstillwa/mailchute/internal/db"
 	"github.com/jstillwa/mailchute/internal/ir"
@@ -159,16 +161,76 @@ func improveScaleDecider(d *ir.Decider) []string {
 		q += "?"
 	}
 	d.Question = q
-	d.Levels = []string{
-		"1 · Routine FYI, digest, or newsletter with no deadline",
-		"2 · Normal work message that can wait 1–3 business days",
-		"3 · Time-sensitive ask, approval, or deadline due today",
-		"4 · Active outage, declined payment, or urgent leadership escalation right now",
+
+	n := len(d.Levels)
+	if n < ir.MinScaleLevels || n > ir.MaxScaleLevels {
+		n = 4
 	}
-	if d.SplitAt < 2 || d.SplitAt > len(d.Levels) {
-		d.SplitAt = 3
+	if n == 4 {
+		d.Levels = []string{
+			"1 · Routine FYI, digest, or newsletter with no deadline",
+			"2 · Normal work message that can wait 1–3 business days",
+			"3 · Time-sensitive ask, approval, or deadline due today",
+			"4 · Active outage, declined payment, or urgent leadership escalation right now",
+		}
+		if d.SplitAt < 2 || d.SplitAt > len(d.Levels) {
+			d.SplitAt = 3
+		}
+		return []string{"Made all 4 scale levels concrete, standalone, and non-overlapping."}
 	}
-	return []string{"Made all 4 scale levels concrete, standalone, and non-overlapping."}
+
+	splitAt := d.SplitAt
+	if splitAt < 2 || splitAt > n {
+		splitAt = (n / 2) + 1
+	}
+	improved := make([]string, n)
+	for i := 0; i < n; i++ {
+		rank := i + 1
+		core := stripLeadingScalePrefix(d.Levels[i])
+		if idx := strings.Index(core, " — "); idx > 0 {
+			core = strings.TrimSpace(core[:idx])
+		}
+		var band string
+		switch {
+		case rank == 1:
+			band = "lowest priority: routine FYI, digest, or automated notice with no deadline"
+		case rank == n:
+			band = "highest priority: active outage, declined payment, or urgent escalation needing action right now"
+		case rank < splitAt:
+			band = "below split threshold: normal work message that can wait without immediate action"
+		case rank == splitAt:
+			band = "at split threshold: time-sensitive ask, approval, or deadline requiring prompt attention"
+		default:
+			band = "above split threshold: elevated priority issue requiring timely handling today"
+		}
+		var line string
+		if core == "" {
+			line = fmt.Sprintf("%d · %s", rank, upperFirstASCII(band))
+		} else {
+			line = fmt.Sprintf("%d · %s — %s", rank, core, band)
+		}
+		improved[i] = truncateRunes(line, ir.MaxTextRunes)
+	}
+	d.Levels = improved
+	return []string{fmt.Sprintf("Made all %d scale levels concrete, standalone, and non-overlapping.", n)}
+}
+
+func stripLeadingScalePrefix(s string) string {
+	trimmed := strings.TrimSpace(s)
+	i := 0
+	for i < len(trimmed) && trimmed[i] >= '0' && trimmed[i] <= '9' {
+		i++
+	}
+	if i == 0 {
+		return trimmed
+	}
+	rest := strings.TrimSpace(trimmed[i:])
+	for _, sep := range []string{"·", "-", "–", ":", "."} {
+		if strings.HasPrefix(rest, sep) {
+			return strings.TrimSpace(strings.TrimPrefix(rest, sep))
+		}
+	}
+	return trimmed
 }
 
 // GenerateSampleDeck deterministically synthesizes up to 12 test emails
@@ -422,14 +484,22 @@ func lowerFirstASCII(s string) string {
 	if s == "" {
 		return ""
 	}
-	return strings.ToLower(s[:1]) + s[1:]
+	r, size := utf8.DecodeRuneInString(s)
+	if r == utf8.RuneError && size <= 1 {
+		return s
+	}
+	return string(unicode.ToLower(r)) + s[size:]
 }
 
 func upperFirstASCII(s string) string {
 	if s == "" {
 		return "User"
 	}
-	return strings.ToUpper(s[:1]) + s[1:]
+	r, size := utf8.DecodeRuneInString(s)
+	if r == utf8.RuneError && size <= 1 {
+		return s
+	}
+	return string(unicode.ToUpper(r)) + s[size:]
 }
 
 func alphaNumLower(s string) string {
@@ -682,7 +752,7 @@ func matchGALDepartment(allText string, depts []db.GALDepartment) (string, int) 
 	if bestName != "" {
 		return bestName, bestCount
 	}
-	// Friendly team synonyms
+	// Friendly team synonyms (iterated in sorted key order for determinism).
 	synonyms := map[string]string{
 		"software": "Software Engineering",
 		"engineer": "Software Engineering",
@@ -690,7 +760,13 @@ func matchGALDepartment(allText string, depts []db.GALDepartment) (string, int) 
 		"finance":  "Finance",
 		"leader":   "Leadership",
 	}
-	for kw, target := range synonyms {
+	keys := make([]string, 0, len(synonyms))
+	for kw := range synonyms {
+		keys = append(keys, kw)
+	}
+	sort.Strings(keys)
+	for _, kw := range keys {
+		target := synonyms[kw]
 		if strings.Contains(allText, kw) {
 			for _, d := range depts {
 				if strings.EqualFold(d.Name, target) {

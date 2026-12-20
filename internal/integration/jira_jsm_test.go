@@ -2277,6 +2277,7 @@ func TestStandardJiraDeliverSupportsLabelsUsesPaginatedCreatemeta(t *testing.T) 
 	}
 
 	t.Run("omits_labels_when_paginated_createmeta_lacks_labels", func(t *testing.T) {
+		noLabelProvider := NewJiraProvider()
 		var noLabelIssueBody []byte
 		noLabelClient := NewSafeHTTPClient(SafeClientConfig{
 			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -2296,7 +2297,7 @@ func TestStandardJiraDeliverSupportsLabelsUsesPaginatedCreatemeta(t *testing.T) 
 				}
 			}),
 		})
-		if _, err := p.Deliver(context.Background(), noLabelClient, cfg, sec, DeliveryPayload{
+		if _, err := noLabelProvider.Deliver(context.Background(), noLabelClient, cfg, sec, DeliveryPayload{
 			Email: sampleEmailContext(),
 			Node: NodeConfig{
 				NodeID: "n_std_nolabel",
@@ -3605,8 +3606,8 @@ func TestJSMDeliverLarge100KiBResponseExtractsIssueKeyAndRunsPUT(t *testing.T) {
 				Params: map[string]string{"project_key": "ITHELP", "service_desk_id": "2", "request_type_id": "1"},
 			},
 		}, 0)
-		if err == nil || dr.ConnErrorClass != ConnErrTransient {
-			t.Fatalf("Deliver(>512 KiB 201 DTO) = (dr=%+v, err=%v), want transient error", dr, err)
+		if err == nil || !dr.Permanent || dr.ConnErrorClass != ConnErrTransient {
+			t.Fatalf("Deliver(>512 KiB 201 DTO) = (dr=%+v, err=%v), want permanent non-retryable transient-class error", dr, err)
 		}
 		if putCalls.Load() != 0 {
 			t.Fatalf("PUT calls after oversized response = %d, want 0", putCalls.Load())
@@ -4308,4 +4309,395 @@ func TestListJSMRequestTypeFieldsFlagsInvalidUpstreamFieldIDUnsupported(t *testi
 	if !ok || valid.Unsupported || valid.FieldID != "customfield_10217" || valid.Kind != JSMFieldOption {
 		t.Fatalf("valid field unexpectedly altered: %+v", valid)
 	}
+}
+
+func TestJiraSupportsLabelsScopedPerProjectIssueTypeAndRetriesTransientProbeErrors(t *testing.T) {
+	t.Run("test_connection_on_first_project_does_not_poison_other_projects_or_issue_types", func(t *testing.T) {
+		p := NewJiraProvider()
+		vc, err := p.ValidateConnection(ConnectionInput{
+			Name:     "Multi-Project Jira",
+			SiteHost: testNucleixHost,
+			Email:    testCanaryEmail,
+			APIToken: config.Secret(testCanaryToken),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Project FIRST/Task has NO labels; OPS/Task HAS labels; OPS/Bug has NO labels; SEC/Incident HAS labels.
+		var createmetaCalls atomic.Int32
+		var lastIssueBody []byte
+		client := NewSafeHTTPClient(SafeClientConfig{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.URL.Path == "/_edge/tenant_info":
+					return makeHTTPResp(http.StatusOK, []byte(`{"cloudId":"`+testNucleixCloudID+`"}`), nil), nil
+				case r.URL.Host == testNucleixHost && r.URL.Path == "/rest/api/3/project/search":
+					return makeHTTPResp(http.StatusOK, []byte(`{"values":[{"key":"FIRST"}]}`), nil), nil
+				case r.URL.Host == "api.atlassian.com":
+					return makeHTTPResp(http.StatusUnauthorized, nil, nil), nil
+				case r.URL.Path == "/rest/api/3/issue/createmeta/FIRST/issuetypes":
+					createmetaCalls.Add(1)
+					return makeHTTPResp(http.StatusOK, []byte(`{"isLast":true,"values":[{"id":"10001","name":"Task"}]}`), nil), nil
+				case r.URL.Path == "/rest/api/3/issue/createmeta/FIRST/issuetypes/10001":
+					createmetaCalls.Add(1)
+					return makeHTTPResp(http.StatusOK, []byte(`{"isLast":true,"values":[{"fieldId":"summary","key":"summary"}]}`), nil), nil
+				case r.URL.Path == "/rest/api/3/issue/createmeta/OPS/issuetypes":
+					createmetaCalls.Add(1)
+					return makeHTTPResp(http.StatusOK, []byte(`{"isLast":true,"values":[{"id":"20001","name":"Task"},{"id":"20002","name":"Bug"}]}`), nil), nil
+				case r.URL.Path == "/rest/api/3/issue/createmeta/OPS/issuetypes/20001":
+					createmetaCalls.Add(1)
+					return makeHTTPResp(http.StatusOK, []byte(`{"isLast":true,"values":[{"fieldId":"summary","key":"summary"},{"fieldId":"labels","key":"labels"}]}`), nil), nil
+				case r.URL.Path == "/rest/api/3/issue/createmeta/OPS/issuetypes/20002":
+					createmetaCalls.Add(1)
+					return makeHTTPResp(http.StatusOK, []byte(`{"isLast":true,"values":[{"fieldId":"summary","key":"summary"}]}`), nil), nil
+				case r.URL.Path == "/rest/api/3/issue/createmeta/SEC/issuetypes":
+					createmetaCalls.Add(1)
+					return makeHTTPResp(http.StatusOK, []byte(`{"isLast":true,"values":[{"id":"30001","name":"Incident"}]}`), nil), nil
+				case r.URL.Path == "/rest/api/3/issue/createmeta/SEC/issuetypes/30001":
+					createmetaCalls.Add(1)
+					return makeHTTPResp(http.StatusOK, []byte(`{"isLast":true,"values":[{"fieldId":"labels","key":"labels"}]}`), nil), nil
+				case r.URL.Path == "/rest/api/3/issue":
+					lastIssueBody, _ = io.ReadAll(r.Body)
+					return makeHTTPResp(http.StatusCreated, []byte(`{"id":"1","key":"OPS-1"}`), nil), nil
+				default:
+					return makeHTTPResp(http.StatusNotFound, nil, nil), nil
+				}
+			}),
+		})
+
+		tr, err := p.TestConnection(context.Background(), client, vc.ConfigJSON, vc.SecretsJSON)
+		if err != nil || !tr.OK {
+			t.Fatalf("TestConnection = (%+v, %v), want OK", tr, err)
+		}
+		if strings.Contains(string(tr.UpdatedConfigJSON), "labels_supported") {
+			t.Fatalf("TestConnection must not persist connection-wide labels_supported: %s", tr.UpdatedConfigJSON)
+		}
+
+		deliverAndCheck := func(projectKey, issueType string, wantLabels bool, wantMetaDelta int32) {
+			t.Helper()
+			before := createmetaCalls.Load()
+			lastIssueBody = nil
+			if _, err := p.Deliver(context.Background(), client, tr.UpdatedConfigJSON, vc.SecretsJSON, DeliveryPayload{
+				Email: sampleEmailContext(),
+				Node: NodeConfig{
+					NodeID: "n_" + projectKey + "_" + issueType,
+					Params: map[string]string{"project_key": projectKey, "issue_type": issueType},
+				},
+			}, 0); err != nil {
+				t.Fatalf("Deliver(%s/%s): %v", projectKey, issueType, err)
+			}
+			var doc struct {
+				Fields struct {
+					Labels []string `json:"labels"`
+				} `json:"fields"`
+			}
+			if err := json.Unmarshal(lastIssueBody, &doc); err != nil {
+				t.Fatalf("unmarshal issue body: %v", err)
+			}
+			gotLabels := len(doc.Fields.Labels) > 0
+			if gotLabels != wantLabels {
+				t.Fatalf("Deliver(%s/%s) labels=%v (present=%v), want present=%v", projectKey, issueType, doc.Fields.Labels, gotLabels, wantLabels)
+			}
+			if delta := createmetaCalls.Load() - before; delta != wantMetaDelta {
+				t.Fatalf("Deliver(%s/%s) createmeta calls delta=%d, want %d", projectKey, issueType, delta, wantMetaDelta)
+			}
+		}
+
+		// FIRST/Task was warmed by TestConnection -> false, 0 extra createmeta calls.
+		deliverAndCheck("FIRST", "Task", false, 0)
+		// OPS/Task probes independently -> true (NOT poisoned by FIRST/Task=false).
+		deliverAndCheck("OPS", "Task", true, 2)
+		// Second OPS/Task delivery uses scoped cache -> 0 createmeta calls.
+		deliverAndCheck("OPS", "Task", true, 0)
+		// OPS/Bug (different issue type in same project) probes independently -> false.
+		deliverAndCheck("OPS", "Bug", false, 2)
+		// SEC/Incident probes independently -> true.
+		deliverAndCheck("SEC", "Incident", true, 2)
+
+		// Even a legacy config with connection-wide labels_supported=false must not suppress OPS/Task labels.
+		f := false
+		legacyCfg, legacySec := makeJiraTestConfig(t, testNucleixHost, "https://"+testNucleixHost+"/rest/api/3", &f)
+		lastIssueBody = nil
+		if _, err := p.Deliver(context.Background(), client, legacyCfg, legacySec, DeliveryPayload{
+			Email: sampleEmailContext(),
+			Node:  NodeConfig{NodeID: "n_legacy", Params: map[string]string{"project_key": "OPS", "issue_type": "Task"}},
+		}, 0); err != nil {
+			t.Fatalf("Deliver(legacy config): %v", err)
+		}
+		if !strings.Contains(string(lastIssueBody), "mc-dedup-") {
+			t.Fatalf("legacy labels_supported=false must not poison OPS/Task: %s", lastIssueBody)
+		}
+	})
+
+	t.Run("transient_metadata_probe_error_is_not_cached_or_persisted_as_false", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			failResp func() (*http.Response, error)
+		}{
+			{
+				name: "http_500",
+				failResp: func() (*http.Response, error) {
+					return makeHTTPResp(http.StatusInternalServerError, []byte("upstream 500"), nil), nil
+				},
+			},
+			{
+				name: "timeout",
+				failResp: func() (*http.Response, error) {
+					return nil, context.DeadlineExceeded
+				},
+			},
+			{
+				name: "network_error",
+				failResp: func() (*http.Response, error) {
+					return nil, errors.New("connection reset by peer")
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p := NewJiraProvider()
+				vc, err := p.ValidateConnection(ConnectionInput{
+					Name:     "Flaky Meta Jira",
+					SiteHost: testNucleixHost,
+					Email:    testCanaryEmail,
+					APIToken: config.Secret(testCanaryToken),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				var metaFailing atomic.Bool
+				metaFailing.Store(true)
+				var metaCalls atomic.Int32
+				var lastIssueBody []byte
+
+				client := NewSafeHTTPClient(SafeClientConfig{
+					Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						switch {
+						case r.URL.Path == "/_edge/tenant_info":
+							return makeHTTPResp(http.StatusOK, []byte(`{"cloudId":"`+testNucleixCloudID+`"}`), nil), nil
+						case r.URL.Host == testNucleixHost && r.URL.Path == "/rest/api/3/project/search":
+							return makeHTTPResp(http.StatusOK, []byte(`{"values":[{"key":"OPS"}]}`), nil), nil
+						case r.URL.Host == "api.atlassian.com":
+							return makeHTTPResp(http.StatusUnauthorized, nil, nil), nil
+						case strings.Contains(r.URL.Path, "/createmeta/"):
+							metaCalls.Add(1)
+							if metaFailing.Load() {
+								return tc.failResp()
+							}
+							if strings.HasSuffix(r.URL.Path, "/issuetypes") {
+								return makeHTTPResp(http.StatusOK, []byte(`{"isLast":true,"values":[{"id":"10001","name":"Task"}]}`), nil), nil
+							}
+							return makeHTTPResp(http.StatusOK, []byte(`{"isLast":true,"values":[{"fieldId":"labels","key":"labels"}]}`), nil), nil
+						case r.URL.Path == "/rest/api/3/issue":
+							lastIssueBody, _ = io.ReadAll(r.Body)
+							return makeHTTPResp(http.StatusCreated, []byte(`{"id":"10","key":"OPS-10"}`), nil), nil
+						default:
+							return makeHTTPResp(http.StatusNotFound, nil, nil), nil
+						}
+					}),
+				})
+
+				// TestConnection succeeds even though createmeta probe fails transiently; must NOT persist labels_supported=false.
+				tr, err := p.TestConnection(context.Background(), client, vc.ConfigJSON, vc.SecretsJSON)
+				if err != nil || !tr.OK {
+					t.Fatalf("TestConnection(%s) = (%+v, %v), want OK", tc.name, tr, err)
+				}
+				if strings.Contains(string(tr.UpdatedConfigJSON), "labels_supported") {
+					t.Fatalf("TestConnection(%s) persisted labels_supported on transient error: %s", tc.name, tr.UpdatedConfigJSON)
+				}
+
+				// First Deliver while createmeta is still failing: safely omits labels, does NOT cache false.
+				if _, err := p.Deliver(context.Background(), client, tr.UpdatedConfigJSON, vc.SecretsJSON, DeliveryPayload{
+					Email: sampleEmailContext(),
+					Node:  NodeConfig{NodeID: "n1", Params: map[string]string{"project_key": "OPS", "issue_type": "Task"}},
+				}, 0); err != nil {
+					t.Fatalf("Deliver #1(%s): %v", tc.name, err)
+				}
+				if strings.Contains(string(lastIssueBody), "mc-dedup-") {
+					t.Fatalf("Deliver #1(%s) unexpectedly sent labels when createmeta failed: %s", tc.name, lastIssueBody)
+				}
+
+				// Once createmeta recovers, second Deliver retries the probe and includes labels.
+				metaFailing.Store(false)
+				callsBefore := metaCalls.Load()
+				if _, err := p.Deliver(context.Background(), client, tr.UpdatedConfigJSON, vc.SecretsJSON, DeliveryPayload{
+					Email: sampleEmailContext(),
+					Node:  NodeConfig{NodeID: "n2", Params: map[string]string{"project_key": "OPS", "issue_type": "Task"}},
+				}, 0); err != nil {
+					t.Fatalf("Deliver #2(%s): %v", tc.name, err)
+				}
+				if metaCalls.Load() <= callsBefore {
+					t.Fatalf("Deliver #2(%s) did not retry createmeta probe after transient failure", tc.name)
+				}
+				if !strings.Contains(string(lastIssueBody), "mc-dedup-") {
+					t.Fatalf("Deliver #2(%s) failed to include dedup label after createmeta recovered: %s", tc.name, lastIssueBody)
+				}
+			})
+		}
+	})
+
+	t.Run("labels_cap_cache_respects_ttl_cap_and_concurrent_access", func(t *testing.T) {
+		jp := NewJiraProvider().(*jiraProvider)
+		t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+		for i := 0; i < jiraLabelsCapMaxCap+16; i++ {
+			jp.cacheLabelsCap(fmt.Sprintf("k_%03d", i), i%2 == 0, t0.Add(time.Duration(i)*time.Second))
+		}
+		jp.labelsCapMu.Lock()
+		gotLen := len(jp.labelsCapCache)
+		jp.labelsCapMu.Unlock()
+		if gotLen != jiraLabelsCapMaxCap {
+			t.Fatalf("labelsCapCache len = %d, want %d", gotLen, jiraLabelsCapMaxCap)
+		}
+
+		if _, hit := jp.lookupLabelsCap("k_000", t0.Add(time.Minute)); hit {
+			t.Fatal("oldest key k_000 should have been evicted")
+		}
+		if sup, hit := jp.lookupLabelsCap(fmt.Sprintf("k_%03d", jiraLabelsCapMaxCap+15), t0.Add(time.Minute)); !hit || sup != ((jiraLabelsCapMaxCap+15)%2 == 0) {
+			t.Fatalf("newest key lookup = (sup=%v, hit=%v), want hit", sup, hit)
+		}
+		if _, hit := jp.lookupLabelsCap(fmt.Sprintf("k_%03d", jiraLabelsCapMaxCap+15), t0.Add(jiraLabelsCapTTL+time.Hour)); hit {
+			t.Fatal("expected expired entry to miss after TTL")
+		}
+
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < 64; i++ {
+					k := fmt.Sprintf("g%d_%d", id, i)
+					jp.cacheLabelsCap(k, i%2 == 0, t0.Add(time.Duration(i)*time.Second))
+					_, _ = jp.lookupLabelsCap(k, t0.Add(time.Duration(i)*time.Second))
+				}
+			}(g)
+		}
+		wg.Wait()
+	})
+}
+
+func TestJSMDeliver201ResponseReadOrParseFailureIsNonRetryable(t *testing.T) {
+	email, token, basic := testJiraAuthCanaries()
+	cfg, sec := makeJiraTestConfig(t, "jsm-201-err.atlassian.net", "https://jsm-201-err.atlassian.net/rest/api/3", nil)
+	payload := DeliveryPayload{
+		Email: sampleEmailContext(),
+		Node: NodeConfig{
+			NodeID: "n_jsm_201_err",
+			Params: map[string]string{"project_key": "ITHELP", "service_desk_id": "2", "request_type_id": "1"},
+		},
+	}
+
+	t.Run("201_malformed_json_is_permanent_non_retryable", func(t *testing.T) {
+		p := NewJiraProvider()
+		var putCalls atomic.Int32
+		client := NewSafeHTTPClient(SafeClientConfig{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodPut {
+					putCalls.Add(1)
+					return makeHTTPResp(http.StatusNoContent, nil, nil), nil
+				}
+				return makeHTTPResp(http.StatusCreated, []byte(`{"issueKey": truncated `+token), nil), nil
+			}),
+		})
+
+		dr, err := p.Deliver(context.Background(), client, cfg, sec, payload, 0)
+		if err == nil {
+			t.Fatal("expected error on 201 malformed JSON")
+		}
+		if !dr.Permanent {
+			t.Fatalf("201 malformed JSON must return Permanent=true to avoid duplicate tickets, got %+v", dr)
+		}
+		if putCalls.Load() != 0 {
+			t.Fatalf("PUT calls = %d, want 0", putCalls.Load())
+		}
+		assertNoCanary(t, "201 malformed json err", err.Error(), email, token, basic)
+		assertNoCanary(t, "201 malformed json ScrubbedError", dr.ScrubbedError, email, token, basic)
+	})
+
+	t.Run("201_body_read_error_is_permanent_non_retryable", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			readErr error
+		}{
+			{"io_reset", errors.New("connection reset reading body " + token)},
+			{"read_timeout", context.DeadlineExceeded},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p := NewJiraProvider()
+				var putCalls atomic.Int32
+				client := NewSafeHTTPClient(SafeClientConfig{
+					Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						if r.Method == http.MethodPut {
+							putCalls.Add(1)
+							return makeHTTPResp(http.StatusNoContent, nil, nil), nil
+						}
+						return &http.Response{
+							StatusCode: http.StatusCreated,
+							Header:     make(http.Header),
+							Body:       &errReadCloser{err: tc.readErr},
+						}, nil
+					}),
+				})
+
+				dr, err := p.Deliver(context.Background(), client, cfg, sec, payload, 0)
+				if err == nil {
+					t.Fatal("expected error on 201 body read failure")
+				}
+				if !dr.Permanent {
+					t.Fatalf("201 body read failure (%s) must return Permanent=true to avoid duplicate tickets, got %+v", tc.name, dr)
+				}
+				if putCalls.Load() != 0 {
+					t.Fatalf("PUT calls = %d, want 0", putCalls.Load())
+				}
+				assertNoCanary(t, "201 body read err", err.Error(), email, token, basic)
+				assertNoCanary(t, "201 body read ScrubbedError", dr.ScrubbedError, email, token, basic)
+			})
+		}
+	})
+
+	t.Run("500_body_read_error_and_pre_response_transport_error_remain_retryable", func(t *testing.T) {
+		p := NewJiraProvider()
+		for _, tc := range []struct {
+			name string
+			rt   roundTripFunc
+		}{
+			{
+				name: "500_body_read_error",
+				rt: func(r *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusInternalServerError,
+						Header:     make(http.Header),
+						Body:       &errReadCloser{err: errors.New("broken 500 body")},
+					}, nil
+				},
+			},
+			{
+				name: "500_oversized_body",
+				rt: func(r *http.Request) (*http.Response, error) {
+					return makeHTTPResp(http.StatusInternalServerError, makeOver512KiBJSONBody(), nil), nil
+				},
+			},
+			{
+				name: "pre_response_timeout",
+				rt: func(r *http.Request) (*http.Response, error) {
+					return nil, context.DeadlineExceeded
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				client := NewSafeHTTPClient(SafeClientConfig{Transport: tc.rt})
+				dr, err := p.Deliver(context.Background(), client, cfg, sec, payload, 0)
+				if err == nil {
+					t.Fatalf("expected error for %s", tc.name)
+				}
+				if dr.Permanent {
+					t.Fatalf("%s must remain retryable (Permanent=false), got %+v", tc.name, dr)
+				}
+				if dr.ConnErrorClass != ConnErrTransient {
+					t.Fatalf("%s ConnErrorClass = %v, want ConnErrTransient", tc.name, dr.ConnErrorClass)
+				}
+			})
+		}
+	})
 }

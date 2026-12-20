@@ -67,7 +67,8 @@ func RegisterDevRoutes(mux *http.ServeMux, database *db.DB, sessions *SessionMan
 
 		sub := "dev-" + email
 		user, err := database.UserByOkta(r.Context(), devOktaIssuer, sub)
-		if errors.Is(err, db.ErrNotFound) {
+		switch {
+		case errors.Is(err, db.ErrNotFound):
 			user, err = database.CreateUser(r.Context(), db.NewUser{
 				OktaIssuer:    devOktaIssuer,
 				OktaSub:       sub,
@@ -78,6 +79,11 @@ func RegisterDevRoutes(mux *http.ServeMux, database *db.DB, sessions *SessionMan
 				IsAdmin:       isAdmin,
 				InRBACGroup:   true,
 			})
+		case err == nil:
+			repo := database.ForUser(user.ID)
+			if err = repo.SetDisplayName(r.Context(), displayName); err == nil {
+				err = repo.SetIsAdmin(r.Context(), isAdmin)
+			}
 		}
 		if err != nil {
 			if logger != nil {

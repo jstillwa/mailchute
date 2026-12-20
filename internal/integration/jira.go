@@ -34,6 +34,8 @@ const (
 	jiraPUTTimeout       = 3 * time.Second
 	jiraPUTCapTTL        = 10 * time.Minute
 	jiraPUTCapMaxCap     = 256
+	jiraLabelsCapTTL     = 10 * time.Minute
+	jiraLabelsCapMaxCap  = 256
 )
 
 var (
@@ -76,9 +78,16 @@ type jiraSecrets struct {
 	APIToken string `json:"api_token"`
 }
 
+type jiraLabelsCapEntry struct {
+	supported bool
+	expiresAt time.Time
+}
+
 type jiraProvider struct {
 	putCapMu            sync.Mutex
 	putCapCache         map[string]time.Time
+	labelsCapMu         sync.Mutex
+	labelsCapCache      map[string]jiraLabelsCapEntry
 	jsmDedupPutFailures atomic.Int64
 }
 
@@ -214,7 +223,6 @@ func (p *jiraProvider) ValidateConnection(in ConnectionInput) (ValidatedConnecti
 
 	hostChanged := isUpdate && siteHost != prevCfg.SiteHost
 	rawToken := strings.TrimSpace(in.APIToken.Reveal())
-	tokenChanged := isUpdate && rawToken != "" && rawToken != prevSec.APIToken
 	token := rawToken
 	if hostChanged {
 		if token == "" {
@@ -236,9 +244,6 @@ func (p *jiraProvider) ValidateConnection(in ConnectionInput) (ValidatedConnecti
 	}
 	if !hostChanged && prevCfg.APIBaseURL != "" && validateJiraAPIBaseURL(prevCfg.APIBaseURL, origin) == nil {
 		cfg.APIBaseURL = prevCfg.APIBaseURL
-		if !tokenChanged {
-			cfg.LabelsSupported = prevCfg.LabelsSupported
-		}
 	}
 
 	cfgBytes, err := json.Marshal(cfg)
@@ -410,6 +415,7 @@ func (p *jiraProvider) TestConnection(ctx context.Context, client *SafeHTTPClien
 	cfg.BrowseBaseURL = browseBase
 	cfg.APIBaseURL = apiBase
 	cfg.LabelsSupported = nil
+	p.invalidateLabelsCapForCreds(apiBase, sec)
 	if len(probeBody) > 0 {
 		var ps struct {
 			Values []struct {
@@ -419,9 +425,11 @@ func (p *jiraProvider) TestConnection(ctx context.Context, client *SafeHTTPClien
 		if json.Unmarshal(probeBody, &ps) == nil && len(ps.Values) > 0 {
 			if pk := strings.TrimSpace(ps.Values[0].Key); pk != "" {
 				lctx, lcancel := context.WithTimeout(ctx, jiraProbeTimeout)
-				supported := p.supportsLabels(lctx, client, apiBase, auth, pk, "")
+				resolvedType, supported, known := p.probeSupportsLabels(lctx, client, apiBase, auth, pk, "")
 				lcancel()
-				cfg.LabelsSupported = &supported
+				if known {
+					p.cacheLabelsCap(p.labelsCapKey(apiBase, sec, pk, resolvedType), supported, time.Now())
+				}
 			}
 		}
 	}
@@ -441,16 +449,85 @@ func jiraDedupLabel(deliveryID, immutableMsgID, nodeID string) string {
 	return "mc-dedup-" + hex.EncodeToString(sum[:12])
 }
 
-func (p *jiraProvider) supportsLabels(ctx context.Context, client *SafeHTTPClient, apiBase, auth, projectKey, issueType string) bool {
+func (p *jiraProvider) labelsCapKey(apiBase string, sec jiraSecrets, projectKey, issueType string) string {
+	return credFingerprint(apiBase, sec.Email, sec.APIToken) + "|" + projectKey + "|" + issueType
+}
+
+func (p *jiraProvider) lookupLabelsCap(key string, now time.Time) (bool, bool) {
+	p.labelsCapMu.Lock()
+	defer p.labelsCapMu.Unlock()
+	if p.labelsCapCache == nil {
+		return false, false
+	}
+	entry, ok := p.labelsCapCache[key]
+	if !ok {
+		return false, false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(p.labelsCapCache, key)
+		return false, false
+	}
+	return entry.supported, true
+}
+
+func (p *jiraProvider) cacheLabelsCap(key string, supported bool, now time.Time) {
+	p.labelsCapMu.Lock()
+	defer p.labelsCapMu.Unlock()
+	if p.labelsCapCache == nil {
+		p.labelsCapCache = make(map[string]jiraLabelsCapEntry)
+	}
+	for k, entry := range p.labelsCapCache {
+		if !now.Before(entry.expiresAt) {
+			delete(p.labelsCapCache, k)
+		}
+	}
+	if _, exists := p.labelsCapCache[key]; !exists && len(p.labelsCapCache) >= jiraLabelsCapMaxCap {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, entry := range p.labelsCapCache {
+			if oldestKey == "" || entry.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = entry.expiresAt
+			}
+		}
+		if oldestKey != "" {
+			delete(p.labelsCapCache, oldestKey)
+		}
+	}
+	p.labelsCapCache[key] = jiraLabelsCapEntry{
+		supported: supported,
+		expiresAt: now.Add(jiraLabelsCapTTL),
+	}
+}
+
+func (p *jiraProvider) invalidateLabelsCapKey(key string) {
+	p.labelsCapMu.Lock()
+	defer p.labelsCapMu.Unlock()
+	delete(p.labelsCapCache, key)
+}
+
+func (p *jiraProvider) invalidateLabelsCapForCreds(apiBase string, sec jiraSecrets) {
+	prefix := credFingerprint(apiBase, sec.Email, sec.APIToken) + "|"
+	p.labelsCapMu.Lock()
+	defer p.labelsCapMu.Unlock()
+	for k := range p.labelsCapCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(p.labelsCapCache, k)
+		}
+	}
+}
+
+func (p *jiraProvider) probeSupportsLabels(ctx context.Context, client *SafeHTTPClient, apiBase, auth, projectKey, issueType string) (resolvedType string, supported bool, known bool) {
 	types, err := listJiraIssueTypesRaw(ctx, client, apiBase, auth, projectKey)
 	if err != nil || len(types) == 0 {
-		return false
+		return "", false, false
 	}
 	var targetID string
 	if issueType != "" {
 		for _, it := range types {
 			if it.Name == issueType {
 				targetID = strings.TrimSpace(it.ID)
+				resolvedType = it.Name
 				break
 			}
 		}
@@ -458,21 +535,37 @@ func (p *jiraProvider) supportsLabels(ctx context.Context, client *SafeHTTPClien
 		for _, it := range types {
 			if !it.Subtask && it.HierarchyLevel >= 0 {
 				targetID = strings.TrimSpace(it.ID)
+				resolvedType = it.Name
 				break
 			}
 		}
 		if targetID == "" {
 			targetID = strings.TrimSpace(types[0].ID)
+			resolvedType = types[0].Name
 		}
 	}
-	if !jiraNumericIDRe.MatchString(targetID) {
-		return false
+	if !jiraNumericIDRe.MatchString(targetID) || resolvedType == "" {
+		return "", false, false
 	}
 	check, err := inspectJiraIssueTypeCreateFieldsWithAuth(ctx, client, apiBase, auth, projectKey, targetID)
 	if err != nil {
-		return false
+		return "", false, false
 	}
-	return check.SupportsLabels
+	return resolvedType, check.SupportsLabels, true
+}
+
+func (p *jiraProvider) resolveSupportsLabels(ctx context.Context, client *SafeHTTPClient, resolved jiraResolvedConfig, projectKey, issueType string) bool {
+	now := time.Now()
+	key := p.labelsCapKey(resolved.jiraBase, resolved.sec, projectKey, issueType)
+	if supported, hit := p.lookupLabelsCap(key, now); hit {
+		return supported
+	}
+	_, supported, known := p.probeSupportsLabels(ctx, client, resolved.jiraBase, resolved.auth, projectKey, issueType)
+	if known {
+		p.cacheLabelsCap(key, supported, now)
+		return supported
+	}
+	return false
 }
 
 func (p *jiraProvider) searchExistingIssue(ctx context.Context, client *SafeHTTPClient, apiBase, auth, projectKey, label string) (string, bool, error) {
@@ -579,12 +672,7 @@ func (p *jiraProvider) Deliver(ctx context.Context, client *SafeHTTPClient, conf
 	}
 
 	summary, descText := expandJiraSummaryAndDesc(payload, em)
-	var includeLabels bool
-	if resolved.cfg.LabelsSupported != nil {
-		includeLabels = *resolved.cfg.LabelsSupported
-	} else {
-		includeLabels = p.supportsLabels(ctx, client, resolved.jiraBase, resolved.auth, projectKey, issueType)
-	}
+	includeLabels := p.resolveSupportsLabels(ctx, client, resolved, projectKey, issueType)
 
 	rawBody := buildJiraIssuePayload(projectKey, issueType, summary, descText, dedupLabel, includeLabels)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, resolved.jiraBase+"/issue", bytes.NewReader(rawBody))
@@ -600,6 +688,9 @@ func (p *jiraProvider) Deliver(ctx context.Context, client *SafeHTTPClient, conf
 		return scrubTransportResult(err, "jira")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		if resp.StatusCode == http.StatusBadRequest && includeLabels {
+			p.invalidateLabelsCapKey(p.labelsCapKey(resolved.jiraBase, resolved.sec, projectKey, issueType))
+		}
 		return classifyHTTPStatus(resp.StatusCode, resp.Header, "jira")
 	}
 	var created struct {
@@ -958,6 +1049,15 @@ func (p *jiraProvider) deliverJSM(
 
 	resp, err := client.DoWithMaxBody(req, maxAllowedResponseBodyBytes)
 	if err != nil {
+		var rbe *responseBodyError
+		if errors.As(err, &rbe) && rbe.status >= 200 && rbe.status <= 299 {
+			msg := "jira created request but reading response failed: " + rbe.err.Error()
+			return DeliverResult{
+				Permanent:      true,
+				ConnErrorClass: ConnErrTransient,
+				ScrubbedError:  msg,
+			}, errors.New(msg)
+		}
 		return scrubTransportResult(err, "jira")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
@@ -967,8 +1067,12 @@ func (p *jiraProvider) deliverJSM(
 		IssueKey string `json:"issueKey"`
 	}
 	if err := json.Unmarshal(resp.Body, &created); err != nil {
-		msg := "jira returned invalid response"
-		return DeliverResult{ConnErrorClass: ConnErrTransient, ScrubbedError: msg}, errors.New(msg)
+		msg := "jira created request but returned invalid response"
+		return DeliverResult{
+			Permanent:      true,
+			ConnErrorClass: ConnErrTransient,
+			ScrubbedError:  msg,
+		}, errors.New(msg)
 	}
 	issueKey := strings.TrimSpace(created.IssueKey)
 	if !jiraIssueKeyRe.MatchString(issueKey) {

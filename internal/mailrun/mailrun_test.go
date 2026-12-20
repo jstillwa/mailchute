@@ -47,6 +47,10 @@ type fakeGraph struct {
 	archiveMoveSeq         int
 	canaryErr              error
 	deltaErr               error
+	walkFoldersErr         error
+	patchErr               error
+	moveErrFn              func(mailboxID, messageID, destID string) error
+	onDelta                func()
 	getBodyErr             error
 	getWebLinkErr          error
 	getMsgErr              map[string]error
@@ -93,6 +97,9 @@ func (f *fakeGraph) CheckGroupMember(context.Context, string, string) (bool, err
 func (f *fakeGraph) WalkFolders(context.Context, string) ([]graph.Folder, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.walkFoldersErr != nil {
+		return nil, f.walkFoldersErr
+	}
 	out := make([]graph.Folder, len(f.folders))
 	copy(out, f.folders)
 	return out, nil
@@ -106,6 +113,13 @@ func (f *fakeGraph) CreateFolder(_ context.Context, _ string, path string) (grap
 	return fld, nil
 }
 func (f *fakeGraph) DeltaInbox(context.Context, string, string) (graph.DeltaResult, error) {
+	f.mu.Lock()
+	hook := f.onDelta
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.deltaErr != nil {
@@ -181,6 +195,11 @@ func (f *fakeGraph) MoveMessage(_ context.Context, mailboxID, messageID, destina
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.moveCalls = append(f.moveCalls, moveCall{MailboxID: mailboxID, MessageID: messageID, DestID: destinationFolderID})
+	if f.moveErrFn != nil {
+		if mErr := f.moveErrFn(mailboxID, messageID, destinationFolderID); mErr != nil {
+			return graph.MoveResult{}, mErr
+		}
+	}
 	msg, ok := f.messages[messageID]
 	if !ok {
 		return graph.MoveResult{}, &graph.GraphError{Method: http.MethodPost, Status: 404, Code: "ErrorItemNotFound"}
@@ -217,6 +236,9 @@ func (f *fakeGraph) PatchMessage(_ context.Context, mailboxID, messageID string,
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.patchCalls = append(f.patchCalls, patchCall{MailboxID: mailboxID, MessageID: messageID, Patch: patch})
+	if f.patchErr != nil {
+		return f.patchErr
+	}
 	msg, ok := f.messages[messageID]
 	if !ok {
 		return &graph.GraphError{Method: http.MethodPatch, Status: 404, Code: "ErrorItemNotFound"}
@@ -1032,41 +1054,77 @@ func TestTwoRunnerLeaseMutualExclusionAndCanaryGate(t *testing.T) {
 		t.Fatal("expected sweep-blocked not to be processed when canary failed")
 	}
 
-	// Test single-flight dirty-flag coalescer
+	// Test single-flight dirty-flag coalescer: block first sweep inside DeltaInbox
+	// while overlapping callers arrive so we assert at least one sweep ran,
+	// follow-up coalesced cleanly, and sweeps serialized strictly (maxConcurrent == 1).
 	fg.canaryErr = nil
-	var concurrent atomic.Int32
-	var maxConcurrent atomic.Int32
-	var sweeps atomic.Int32
 	fg.deltaMsgs = nil
+	var activeSweeps atomic.Int32
+	var maxConcurrentSweeps atomic.Int32
+	var actualSweeps atomic.Int32
+	firstSweepStarted := make(chan struct{})
+	releaseFirstSweep := make(chan struct{})
+	var firstOnce sync.Once
+	fg.onDelta = func() {
+		cur := activeSweeps.Add(1)
+		for {
+			prev := maxConcurrentSweeps.Load()
+			if cur <= prev || maxConcurrentSweeps.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		n := actualSweeps.Add(1)
+		if n == 1 {
+			firstOnce.Do(func() { close(firstSweepStarted) })
+			<-releaseFirstSweep
+		}
+		activeSweeps.Add(-1)
+	}
+	defer func() { fg.onDelta = nil }()
 
-	// Trigger concurrent calls while sweep runs.
-	r3, _ := NewRunner(RunnerConfig{
+	r3, err := NewRunner(RunnerConfig{
 		DB:                 d,
 		Graph:              fg,
 		Executor:           exec,
 		OwnerID:            "runner-3",
 		AllowEmptyCanaries: true,
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- r3.TriggerUser(context.Background(), user.ID)
+	}()
+	<-firstSweepStarted
+
 	var swg sync.WaitGroup
-	for i := 0; i < 5; i++ {
+	coalescedErrs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
 		swg.Add(1)
 		go func() {
 			defer swg.Done()
-			cur := concurrent.Add(1)
-			for {
-				prev := maxConcurrent.Load()
-				if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
-					break
-				}
-			}
-			_ = r3.TriggerUser(context.Background(), user.ID)
-			sweeps.Add(1)
-			concurrent.Add(-1)
+			coalescedErrs <- r3.TriggerUser(context.Background(), user.ID)
 		}()
 	}
 	swg.Wait()
-	if sweeps.Load() != 5 {
-		t.Fatalf("expected 5 TriggerUser calls to complete, got %d", sweeps.Load())
+	close(coalescedErrs)
+	for cErr := range coalescedErrs {
+		if cErr != nil {
+			t.Fatalf("coalesced TriggerUser failed: %v", cErr)
+		}
+	}
+
+	close(releaseFirstSweep)
+	if fErr := <-firstDone; fErr != nil {
+		t.Fatalf("primary TriggerUser failed: %v", fErr)
+	}
+	if got := actualSweeps.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 serialized sweeps (initial + coalesced dirty pass), got %d", got)
+	}
+	if got := maxConcurrentSweeps.Load(); got != 1 {
+		t.Fatalf("expected strict per-user serialization (maxConcurrentSweeps=1), got %d", got)
 	}
 }
 
@@ -3247,4 +3305,1019 @@ func TestShadowModeMissingFolderZeroCreateFolderCalls(t *testing.T) {
 	if len(decs) != 1 || !decs[0].DryRun || decs[0].DestinationFolder != missingFolder {
 		t.Fatalf("expected 1 dry-run decision targeting %q, got %+v", missingFolder, decs)
 	}
+}
+
+func TestRunnerCanaryHaltedLatchAndOnCanaryHaltOnce(t *testing.T) {
+	t.Parallel()
+
+	t.Run("transient_does_not_halt_fatal_latches_and_notifies_once", func(t *testing.T) {
+		d := openTestDB(t)
+		wf, _ := ir.Template("boss_jev")
+		_, _ = seedUserAndVersion(t, d, true, wf)
+		fg := newFakeGraph()
+		fg.canaryErr = graph.ErrCanaryTransient
+
+		exec, err := NewExecutor(ExecutorConfig{DB: d, Graph: fg})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var haltCalls atomic.Int32
+		var haltReasons []string
+		var mu sync.Mutex
+		r, err := NewRunner(RunnerConfig{
+			DB:         d,
+			Graph:      fg,
+			Executor:   exec,
+			CanaryUPNs: []string{"c1@example.com", "c2@example.com"},
+			OnCanaryHalt: func(_ context.Context, reason string) {
+				haltCalls.Add(1)
+				mu.Lock()
+				haltReasons = append(haltReasons, reason)
+				mu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.CanaryHalted() {
+			t.Fatal("expected CanaryHalted()=false initially")
+		}
+
+		// Transient failure skips cycle without latching halt or notifying.
+		if err := r.RunOnce(context.Background()); !errors.Is(err, graph.ErrCanaryFailed) {
+			t.Fatalf("expected ErrCanaryFailed on transient skip, got %v", err)
+		}
+		if r.CanaryHalted() {
+			t.Fatal("expected CanaryHalted()=false after transient canary failure")
+		}
+		if haltCalls.Load() != 0 {
+			t.Fatalf("expected 0 OnCanaryHalt calls on transient failure, got %d", haltCalls.Load())
+		}
+
+		// Fatal canary breach latches CanaryHalted()=true and fires OnCanaryHalt exactly once even across concurrent calls.
+		fg.mu.Lock()
+		fg.canaryErr = fmt.Errorf("%w: canary returned HTTP 200", graph.ErrCanaryFailed)
+		fg.mu.Unlock()
+
+		var wg sync.WaitGroup
+		for i := 0; i < 6; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = r.ensureCanaryHealthy(context.Background())
+			}()
+		}
+		wg.Wait()
+
+		if !r.CanaryHalted() {
+			t.Fatal("expected CanaryHalted()=true after fatal ErrCanaryFailed")
+		}
+		if got := haltCalls.Load(); got != 1 {
+			t.Fatalf("expected OnCanaryHalt called exactly once on latch, got %d", got)
+		}
+		mu.Lock()
+		reason := ""
+		if len(haltReasons) > 0 {
+			reason = haltReasons[0]
+		}
+		mu.Unlock()
+		if !strings.Contains(reason, "HTTP 200") {
+			t.Fatalf("unexpected OnCanaryHalt reason: %q", reason)
+		}
+	})
+
+	t.Run("empty_canary_upns_latches_and_notifies_once", func(t *testing.T) {
+		d := openTestDB(t)
+		fg := newFakeGraph()
+		exec, err := NewExecutor(ExecutorConfig{DB: d, Graph: fg})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var haltCalls atomic.Int32
+		r, err := NewRunner(RunnerConfig{
+			DB:       d,
+			Graph:    fg,
+			Executor: exec,
+			OnCanaryHalt: func(_ context.Context, _ string) {
+				haltCalls.Add(1)
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.ensureCanaryHealthy(context.Background())
+		_ = r.ensureCanaryHealthy(context.Background())
+		if !r.CanaryHalted() {
+			t.Fatal("expected CanaryHalted()=true when CanaryUPNs is empty")
+		}
+		if haltCalls.Load() != 1 {
+			t.Fatalf("expected OnCanaryHalt called once for empty canaries, got %d", haltCalls.Load())
+		}
+	})
+}
+
+func TestRunnerLogsCycleErrorsAndDistinguishesLeaseRenewalErrors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("logs_cycle_errors_from_runWithLease", func(t *testing.T) {
+		d := openTestDB(t)
+		fg := newFakeGraph()
+		fg.canaryErr = fmt.Errorf("%w: canary 200", graph.ErrCanaryFailed)
+		exec, err := NewExecutor(ExecutorConfig{DB: d, Graph: fg})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		logger, logBuf := newCaptureLogger()
+		r, err := NewRunner(RunnerConfig{
+			DB:                 d,
+			Graph:              fg,
+			Executor:           exec,
+			OwnerID:            "owner-cycle-err",
+			CanaryUPNs:         []string{"c1@example.com", "c2@example.com"},
+			LeaseTTL:           2 * time.Second,
+			LeaseRenewInterval: 200 * time.Millisecond,
+			SweepInterval:      25 * time.Millisecond,
+			Logger:             logger,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer cancel()
+		_ = r.Run(ctx)
+
+		recs := parseJSONLogRecords(t, logBuf.String())
+		foundCycleErr := false
+		for _, rec := range recs {
+			if rec["msg"] == "mailrun: sweep cycle failed" && rec["owner_id"] == "owner-cycle-err" {
+				if errStr, _ := rec["error"].(string); errStr != "" {
+					foundCycleErr = true
+				}
+			}
+		}
+		if !foundCycleErr {
+			t.Fatalf("expected structured sweep cycle error log, got logs:\n%s", logBuf.String())
+		}
+	})
+
+	t.Run("distinguishes_lease_renewal_db_error_from_genuine_lease_loss", func(t *testing.T) {
+		// Case A: Genuine lease loss/takeover (ok=false, err=nil) logs without "error".
+		dLoss := openTestDB(t)
+		fgLoss := newFakeGraph()
+		execLoss, err := NewExecutor(ExecutorConfig{DB: dLoss, Graph: fgLoss})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lossLogger, lossBuf := newCaptureLogger()
+		rLoss, err := NewRunner(RunnerConfig{
+			DB:                 dLoss,
+			Graph:              fgLoss,
+			Executor:           execLoss,
+			OwnerID:            "owner-a",
+			LeaseKey:           "lease:test-loss",
+			LeaseTTL:           20 * time.Millisecond,
+			LeaseRenewInterval: 15 * time.Millisecond,
+			SweepInterval:      time.Hour,
+			AllowEmptyCanaries: true,
+			Logger:             lossLogger,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctxA, cancelA := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelA()
+		// Pre-hold lease as another owner so owner-a's renewal immediately gets ok=false, err=nil (genuine takeover).
+		if ok, err := dLoss.AcquireLease(ctxA, "lease:test-loss", "owner-b", time.Minute); err != nil || !ok {
+			t.Fatalf("AcquireLease owner-b: ok=%v err=%v", ok, err)
+		}
+		doneA := make(chan struct{})
+		go func() {
+			defer close(doneA)
+			rLoss.runWithLease(ctxA)
+		}()
+		<-doneA
+
+		lossRecs := parseJSONLogRecords(t, lossBuf.String())
+		sawGenuineLoss := false
+		for _, rec := range lossRecs {
+			if rec["msg"] == "mailrun: lost runner lease; cancelling active work" {
+				if _, hasErr := rec["error"]; hasErr {
+					t.Fatalf("genuine lease loss should not include error field: %+v", rec)
+				}
+				sawGenuineLoss = true
+			}
+		}
+		if !sawGenuineLoss {
+			t.Fatalf("expected genuine lease loss log, got:\n%s", lossBuf.String())
+		}
+
+		// Case B: Lease renewal DB error (closed DB) logs with "error".
+		dErr := openTestDB(t)
+		fgErr := newFakeGraph()
+		execErr, err := NewExecutor(ExecutorConfig{DB: dErr, Graph: fgErr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		errLogger, errBuf := newCaptureLogger()
+		rErr, err := NewRunner(RunnerConfig{
+			DB:                 dErr,
+			Graph:              fgErr,
+			Executor:           execErr,
+			OwnerID:            "owner-db-err",
+			LeaseKey:           "lease:test-err",
+			LeaseTTL:           time.Minute,
+			LeaseRenewInterval: 15 * time.Millisecond,
+			SweepInterval:      time.Hour,
+			AllowEmptyCanaries: true,
+			Logger:             errLogger,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctxB, cancelB := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelB()
+		if ok, err := dErr.AcquireLease(ctxB, "lease:test-err", "owner-db-err", time.Minute); err != nil || !ok {
+			t.Fatalf("AcquireLease: ok=%v err=%v", ok, err)
+		}
+		doneB := make(chan struct{})
+		go func() {
+			defer close(doneB)
+			rErr.runWithLease(ctxB)
+		}()
+		// Wait until runner holds lease, then close DB so RenewLease returns a DB error.
+		for !rErr.HasLease() {
+			time.Sleep(2 * time.Millisecond)
+		}
+		_ = dErr.Close()
+		<-doneB
+
+		errRecs := parseJSONLogRecords(t, errBuf.String())
+		sawRenewErr := false
+		for _, rec := range errRecs {
+			if rec["msg"] == "mailrun: renew runner lease failed; cancelling active work" {
+				if errStr, _ := rec["error"].(string); errStr != "" {
+					sawRenewErr = true
+				}
+			}
+		}
+		if !sawRenewErr {
+			t.Fatalf("expected lease renewal DB error log with error field, got:\n%s", errBuf.String())
+		}
+	})
+}
+
+func TestTriggerUserCoalescedWakeupRace(t *testing.T) {
+	t.Parallel()
+
+	d := openTestDB(t)
+	wf, _ := ir.Template("boss_jev")
+	user, _ := seedUserAndVersion(t, d, true, wf)
+	fg := newFakeGraph()
+	exec, err := NewExecutor(ExecutorConfig{DB: d, Graph: fg})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var sweepSeq atomic.Int64
+	fg.onDelta = func() {
+		sweepSeq.Add(1)
+	}
+
+	r, err := NewRunner(RunnerConfig{
+		DB:                 d,
+		Graph:              fg,
+		Executor:           exec,
+		OwnerID:            "runner-race",
+		AllowEmptyCanaries: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Repeatedly race two TriggerUser calls around sweep exit; every round must
+	// observe at least one sweep that started AFTER the second caller was triggered.
+	ctx := context.Background()
+	for iter := 0; iter < 40; iter++ {
+		before := sweepSeq.Load()
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if err := r.TriggerUser(ctx, user.ID); err != nil {
+				t.Errorf("iter %d caller 1: %v", iter, err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if err := r.TriggerUser(ctx, user.ID); err != nil {
+				t.Errorf("iter %d caller 2: %v", iter, err)
+			}
+		}()
+		wg.Wait()
+		if sweepSeq.Load() <= before {
+			t.Fatalf("iter %d: expected at least 1 sweep to run", iter)
+		}
+		r.flightMu.Lock()
+		leaked := len(r.userFlight)
+		r.flightMu.Unlock()
+		if leaked != 0 {
+			t.Fatalf("iter %d: expected clean userFlight map (no orphaned dirty/running state), got %d entries", iter, leaked)
+		}
+	}
+}
+
+func TestDeferredReplayHardening(t *testing.T) {
+	t.Parallel()
+
+	t.Run("persistent_fetch_errors_backoff_and_expire_at_24h", func(t *testing.T) {
+		d := openTestDB(t)
+		wf, _ := ir.Template("boss_jev")
+		user, ver := seedUserAndVersion(t, d, false, wf)
+		repo := d.ForUser(user.ID)
+		ctx := context.Background()
+
+		var offset atomic.Int64
+		nowFn := func() time.Time { return time.Now().UTC().Add(time.Duration(offset.Load())) }
+
+		fg := newFakeGraph()
+		fg.getMsgErr["def-400"] = &graph.GraphError{Method: http.MethodGet, Status: 400, Code: "ErrorInvalidIdMalformed"}
+		fg.getMsgErr["def-500"] = &graph.GraphError{Method: http.MethodGet, Status: 500, Code: "ErrorInternalServerError"}
+
+		exec, err := NewExecutor(ExecutorConfig{
+			DB:           d,
+			Graph:        fg,
+			Now:          nowFn,
+			DeferredWait: 1 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, id := range []string{"def-400", "def-500"} {
+			if _, err := repo.RecordFailure(ctx, db.Failure{
+				Scope:          FailureScopeInbox,
+				ImmutableMsgID: id,
+				Kind:           db.FailureDeferred,
+				LastError:      "initial outage",
+				NextRetryAt:    time.Now().UTC().Add(-time.Second),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Before 24h: def-400 records backoff (attempts incremented, NextRetryAt pushed forward), def-500 returns outage error.
+		err = exec.ReplayDeferred(ctx, user, ver)
+		if err == nil {
+			t.Fatal("expected outage error from def-500 before expiry")
+		}
+		f400, err := repo.Failure(ctx, FailureScopeInbox, "def-400")
+		if err != nil || f400.Attempts < 2 || !f400.NextRetryAt.After(time.Now().UTC().Add(-time.Second)) {
+			t.Fatalf("expected def-400 to record backoff before expiry, got %+v err=%v", f400, err)
+		}
+
+		// Force both due again and advance clock past 24h DeferredExpiry: both must expire cleanly instead of retrying forever.
+		time.Sleep(15 * time.Millisecond)
+		offset.Store(int64(25 * time.Hour))
+		if err := exec.ReplayDeferred(ctx, user, ver); err != nil {
+			t.Fatalf("ReplayDeferred at 25h: %v", err)
+		}
+		for _, id := range []string{"def-400", "def-500"} {
+			if _, err := repo.Failure(ctx, FailureScopeInbox, id); !errors.Is(err, db.ErrNotFound) {
+				t.Fatalf("expected expired persistent-error failure %s cleared, got %v", id, err)
+			}
+		}
+		decs, err := repo.ListDecisions(ctx, db.DecisionQuery{Limit: 10})
+		if err != nil || len(decs) != 2 {
+			t.Fatalf("expected 2 deferred_expired decisions, got %+v err=%v", decs, err)
+		}
+		for _, dc := range decs {
+			if dc.Source != "deferred_expired" || dc.DestinationFolder != ir.BinInbox {
+				t.Fatalf("unexpected expired decision: %+v", dc)
+			}
+		}
+	})
+
+	t.Run("unknown_or_empty_inbox_location_not_confirmed_match", func(t *testing.T) {
+		d := openTestDB(t)
+		wf := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "a_arch",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"a_arch": {ID: "a_arch", Type: ir.TypeAction, Title: "Archive", Action: &ir.Action{Placement: ir.PlacementArchive}},
+			},
+		}
+		user, ver := seedUserAndVersion(t, d, false, wf)
+		repo := d.ForUser(user.ID)
+		ctx := context.Background()
+
+		fg := newFakeGraph()
+		fg.walkFoldersErr = &graph.GraphError{Method: http.MethodGet, Status: 503, Code: "ServiceUnavailable"}
+		fg.messages["def-moved-by-human"] = graph.MessageSummary{
+			ID:                "def-moved-by-human",
+			ParentFolderID:    "fld-receipts", // human already moved out of Inbox!
+			InternetMessageID: "<moved@ex>",
+			ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+		}
+		if _, err := repo.RecordFailure(ctx, db.Failure{
+			Scope:          FailureScopeInbox,
+			ImmutableMsgID: "def-moved-by-human",
+			Kind:           db.FailureDeferred,
+			NextRetryAt:    time.Now().UTC().Add(-time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		exec, err := NewExecutor(ExecutorConfig{DB: d, Graph: fg, DeferredWait: 1 * time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 1: WalkFolders fails -> Inbox ID is unknown -> must return error and NOT move message or clear failure.
+		if err := exec.ReplayDeferred(ctx, user, ver); err == nil {
+			t.Fatal("expected error when Inbox folder ID cannot be resolved")
+		}
+		if len(fg.moveCalls) != 0 || len(fg.patchCalls) != 0 {
+			t.Fatalf("must not mutate message when Inbox ID is unknown: moves=%d patches=%d", len(fg.moveCalls), len(fg.patchCalls))
+		}
+		if _, err := repo.Failure(ctx, FailureScopeInbox, "def-moved-by-human"); err != nil {
+			t.Fatalf("expected failure retained when Inbox lookup failed, got %v", err)
+		}
+
+		// Case 2: Inbox ID is known, but msg.ParentFolderID is empty -> must NOT treat as confirmed Inbox match.
+		fg.walkFoldersErr = nil
+		if err := repo.ClearFailure(ctx, FailureScopeInbox, "def-moved-by-human"); err != nil {
+			t.Fatal(err)
+		}
+		fg.messages["def-empty-parent"] = graph.MessageSummary{
+			ID:                "def-empty-parent",
+			ParentFolderID:    "",
+			InternetMessageID: "<empty-parent@ex>",
+			ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+		}
+		if _, err := repo.RecordFailure(ctx, db.Failure{
+			Scope:          FailureScopeInbox,
+			ImmutableMsgID: "def-empty-parent",
+			Kind:           db.FailureDeferred,
+			NextRetryAt:    time.Now().UTC().Add(-time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := exec.ReplayDeferred(ctx, user, ver); err != nil {
+			t.Fatalf("ReplayDeferred with empty ParentFolderID: %v", err)
+		}
+		if len(fg.moveCalls) != 0 || len(fg.patchCalls) != 0 {
+			t.Fatalf("must not mutate message with empty ParentFolderID: moves=%d patches=%d", len(fg.moveCalls), len(fg.patchCalls))
+		}
+		if _, err := repo.Failure(ctx, FailureScopeInbox, "def-empty-parent"); err != nil {
+			t.Fatalf("expected deferred failure retained with backoff for unknown parent, got %v", err)
+		}
+	})
+
+	t.Run("expired_message_not_finalized_when_patch_fails", func(t *testing.T) {
+		d := openTestDB(t)
+		wf, _ := ir.Template("boss_jev")
+		user, ver := seedUserAndVersion(t, d, false, wf)
+		repo := d.ForUser(user.ID)
+		ctx := context.Background()
+
+		fg := newFakeGraph()
+		fg.patchErr = &graph.GraphError{Method: http.MethodPatch, Status: 503, Code: "ServiceUnavailable"}
+		fg.messages["def-patch-fail"] = graph.MessageSummary{
+			ID:                "def-patch-fail",
+			ParentFolderID:    "fld-inbox",
+			InternetMessageID: "<patch-fail@ex>",
+			ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+		}
+		if _, err := repo.RecordFailure(ctx, db.Failure{
+			Scope:          FailureScopeInbox,
+			ImmutableMsgID: "def-patch-fail",
+			Kind:           db.FailureDeferred,
+			NextRetryAt:    time.Now().UTC().Add(-time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		exec, err := NewExecutor(ExecutorConfig{
+			DB:    d,
+			Graph: fg,
+			Now:   func() time.Time { return time.Now().UTC().Add(25 * time.Hour) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := exec.ReplayDeferred(ctx, user, ver); err == nil {
+			t.Fatal("expected error when expiry PatchMessage fails")
+		}
+		if _, err := repo.Failure(ctx, FailureScopeInbox, "def-patch-fail"); err != nil {
+			t.Fatalf("expected deferred failure preserved after PatchMessage failure, got %v", err)
+		}
+		if decs, _ := repo.ListDecisions(ctx, db.DecisionQuery{Limit: 10}); len(decs) != 0 {
+			t.Fatalf("expected 0 decisions when expiry PatchMessage fails, got %+v", decs)
+		}
+	})
+
+	t.Run("deferred_state_not_cleared_when_insert_decision_fails", func(t *testing.T) {
+		d := openTestDB(t)
+		wf, _ := ir.Template("boss_jev")
+		user, _ := seedUserAndVersion(t, d, false, wf)
+		repo := d.ForUser(user.ID)
+		ctx := context.Background()
+
+		fg := newFakeGraph()
+		fg.messages["def-db-fail"] = graph.MessageSummary{
+			ID:                "def-db-fail",
+			ParentFolderID:    "fld-inbox",
+			InternetMessageID: "<db-fail@ex>",
+			ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+		}
+		if _, err := repo.RecordFailure(ctx, db.Failure{
+			Scope:          FailureScopeInbox,
+			ImmutableMsgID: "def-db-fail",
+			Kind:           db.FailureDeferred,
+			NextRetryAt:    time.Now().UTC().Add(-time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		exec, err := NewExecutor(ExecutorConfig{
+			DB:    d,
+			Graph: fg,
+			Now:   func() time.Time { return time.Now().UTC().Add(25 * time.Hour) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Passing a non-existent workflow version ID triggers an FK failure in InsertDecision.
+		badVer := db.WorkflowVersion{ID: 999999}
+		if err := exec.ReplayDeferred(ctx, user, badVer); err == nil {
+			t.Fatal("expected error when InsertDecision fails")
+		}
+		if _, err := repo.Failure(ctx, FailureScopeInbox, "def-db-fail"); err != nil {
+			t.Fatalf("expected deferred failure NOT cleared when InsertDecision fails, got %v", err)
+		}
+	})
+}
+
+func TestExecutorRecoveryHardening(t *testing.T) {
+	t.Parallel()
+
+	t.Run("intent_moving_checks_human_read_and_flag_and_logs_outcome_unknown", func(t *testing.T) {
+		d := openTestDB(t)
+		wf := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "a_arch",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"a_arch": {ID: "a_arch", Type: ir.TypeAction, Title: "Archive", Action: &ir.Action{Placement: ir.PlacementArchive}},
+			},
+		}
+		user, ver := seedUserAndVersion(t, d, false, wf)
+		repo := d.ForUser(user.ID)
+		ctx := context.Background()
+
+		plannedJSON, _ := json.Marshal(PlannedEffects{
+			Placement:           ir.PlacementArchive,
+			Folder:              ir.BinArchive,
+			DestinationFolderID: "archive",
+			Sender:              "vendor@example.com",
+			Subject:             "Human intervened",
+		})
+		preJSON, _ := json.Marshal(PreActionState{ParentFolderID: "fld-inbox"})
+
+		// Case 1: Pre-move crash where human read message before recovery.
+		// Case 2: Post-move crash where human flagged message before recovery patch.
+		fg := newFakeGraph()
+		fg.messages["mov-human-read"] = graph.MessageSummary{
+			ID:                "mov-human-read",
+			ParentFolderID:    "fld-inbox",
+			InternetMessageID: "<mov-human-read@ex>",
+			IsRead:            true,
+		}
+		fg.messages["mov-post-flagged-arch"] = graph.MessageSummary{
+			ID:                "mov-post-flagged-arch",
+			ParentFolderID:    "fld-archive",
+			InternetMessageID: "<mov-post-flagged@ex>",
+			Flag:              graph.FollowupFlag{FlagStatus: "flagged"},
+		}
+		for _, tc := range []struct {
+			id   string
+			imid string
+		}{
+			{"mov-human-read", "<mov-human-read@ex>"},
+			{"mov-post-flagged", "<mov-post-flagged@ex>"},
+		} {
+			if _, err := repo.CreateIntent(ctx, db.Intent{
+				ImmutableMsgID:     tc.id,
+				WorkflowVersionID:  ver.ID,
+				InternetMessageID:  tc.imid,
+				PlannedEffectsJSON: plannedJSON,
+				PreActionJSON:      preJSON,
+				Status:             db.IntentMoving,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		logger, logBuf := newCaptureLogger()
+		exec, err := NewExecutor(ExecutorConfig{DB: d, Graph: fg, Logger: logger})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := exec.ReconcileOpenIntents(ctx, user); err != nil {
+			t.Fatalf("ReconcileOpenIntents: %v", err)
+		}
+		if len(fg.moveCalls) != 0 || len(fg.patchCalls) != 0 {
+			t.Fatalf("expected 0 Graph mutations after human read/flag, got moves=%d patches=%d", len(fg.moveCalls), len(fg.patchCalls))
+		}
+		for _, id := range []string{"mov-human-read", "mov-post-flagged"} {
+			in, err := repo.Intent(ctx, id, ver.ID)
+			if err != nil || in.Status != db.IntentOutcomeUnknown {
+				t.Fatalf("expected %s -> outcome_unknown, got %+v err=%v", id, in, err)
+			}
+		}
+
+		// C-264: verify outcome_unknown transitions were logged with reason and IDs.
+		recs := parseJSONLogRecords(t, logBuf.String())
+		unknownLogs := 0
+		for _, rec := range recs {
+			if rec["msg"] == "mailrun: intent transitioned to outcome_unknown" &&
+				rec["reason"] == "human_changed_read_or_flag" &&
+				rec["user_id"] == user.ID {
+				unknownLogs++
+			}
+		}
+		if unknownLogs != 2 {
+			t.Fatalf("expected 2 structured outcome_unknown logs, got %d; logs:\n%s", unknownLogs, logBuf.String())
+		}
+	})
+
+	t.Run("recovery_verifies_identity_and_parent_before_patching", func(t *testing.T) {
+		d := openTestDB(t)
+		wf := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "a_move",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"a_move": {ID: "a_move", Type: ir.TypeAction, Title: "Move", Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Receipts & Bills"}},
+			},
+		}
+		user, ver := seedUserAndVersion(t, d, false, wf)
+		repo := d.ForUser(user.ID)
+		ctx := context.Background()
+
+		plannedJSON, _ := json.Marshal(PlannedEffects{
+			Placement:           ir.PlacementMoveFolder,
+			Folder:              "Receipts & Bills",
+			DestinationFolderID: "fld-receipts",
+			Sender:              "vendor@example.com",
+			Subject:             "Copy guard",
+		})
+		preJSON, _ := json.Marshal(PreActionState{ParentFolderID: "fld-inbox"})
+
+		fg := newFakeGraph()
+		// Case 1 (IntentMoving): original ID gone; only an unrelated Sent Items copy shares the InternetMessageID.
+		fg.messages["sent-copy-1"] = graph.MessageSummary{
+			ID:                "sent-copy-1",
+			ParentFolderID:    "fld-sent",
+			InternetMessageID: "<shared-mov@ex>",
+		}
+		// Case 2 (IntentPatching): FinalImmutableID gone; another copy exists even in the target folder with a different ID.
+		fg.messages["dup-copy-2"] = graph.MessageSummary{
+			ID:                "dup-copy-2",
+			ParentFolderID:    "fld-receipts",
+			InternetMessageID: "<shared-patch@ex>",
+		}
+		// Case 3 (IntentPatching): message found by ID, but user moved it to another folder before patch.
+		fg.messages["moved-away-3"] = graph.MessageSummary{
+			ID:                "moved-away-3",
+			ParentFolderID:    "fld-archive",
+			InternetMessageID: "<moved-away-3@ex>",
+		}
+
+		if _, err := repo.CreateIntent(ctx, db.Intent{
+			ImmutableMsgID:     "orig-mov-missing",
+			WorkflowVersionID:  ver.ID,
+			InternetMessageID:  "<shared-mov@ex>",
+			PlannedEffectsJSON: plannedJSON,
+			PreActionJSON:      preJSON,
+			Status:             db.IntentMoving,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		applied2, _ := json.Marshal(AppliedEffects{Moved: true, FinalImmutableID: "orig-patch-missing"})
+		if _, err := repo.CreateIntent(ctx, db.Intent{
+			ImmutableMsgID:     "orig-patch-missing",
+			WorkflowVersionID:  ver.ID,
+			InternetMessageID:  "<shared-patch@ex>",
+			PlannedEffectsJSON: plannedJSON,
+			AppliedEffectsJSON: applied2,
+			PreActionJSON:      preJSON,
+			Status:             db.IntentPatching,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		applied3, _ := json.Marshal(AppliedEffects{Moved: true, FinalImmutableID: "moved-away-3"})
+		if _, err := repo.CreateIntent(ctx, db.Intent{
+			ImmutableMsgID:     "moved-away-3",
+			WorkflowVersionID:  ver.ID,
+			InternetMessageID:  "<moved-away-3@ex>",
+			PlannedEffectsJSON: plannedJSON,
+			AppliedEffectsJSON: applied3,
+			PreActionJSON:      preJSON,
+			Status:             db.IntentPatching,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		exec, err := NewExecutor(ExecutorConfig{DB: d, Graph: fg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := exec.ReconcileOpenIntents(ctx, user); err != nil {
+			t.Fatalf("ReconcileOpenIntents: %v", err)
+		}
+		if len(fg.patchCalls) != 0 || len(fg.moveCalls) != 0 {
+			t.Fatalf("must not mutate unrelated copies or moved messages: moves=%d patches=%d", len(fg.moveCalls), len(fg.patchCalls))
+		}
+		for _, id := range []string{"orig-mov-missing", "orig-patch-missing", "moved-away-3"} {
+			in, err := repo.Intent(ctx, id, ver.ID)
+			if err != nil || in.Status != db.IntentOutcomeUnknown {
+				t.Fatalf("expected %s -> outcome_unknown, got %+v err=%v", id, in, err)
+			}
+		}
+	})
+
+	t.Run("move_and_integration_rate_limits_enforced_during_recovery", func(t *testing.T) {
+		// Part A: Move circuit breaker during ReconcileOpenIntents (F-069).
+		dMove := openTestDB(t)
+		wfMove := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "a_arch",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"a_arch": {ID: "a_arch", Type: ir.TypeAction, Title: "Archive", Action: &ir.Action{Placement: ir.PlacementArchive}},
+			},
+		}
+		userMove, verMove := seedUserAndVersion(t, dMove, false, wfMove)
+		repoMove := dMove.ForUser(userMove.ID)
+		ctx := context.Background()
+
+		plannedMoveJSON, _ := json.Marshal(PlannedEffects{
+			Placement:           ir.PlacementArchive,
+			Folder:              ir.BinArchive,
+			DestinationFolderID: "archive",
+			Sender:              "vendor@example.com",
+			Subject:             "Burst recovery move",
+		})
+		preJSON, _ := json.Marshal(PreActionState{ParentFolderID: "fld-inbox"})
+		fgMove := newFakeGraph()
+		for i := 0; i < MoveRateLimit+2; i++ {
+			id := fmt.Sprintf("rec-mov-%03d", i)
+			fgMove.messages[id] = graph.MessageSummary{
+				ID:                id,
+				ParentFolderID:    "fld-inbox",
+				InternetMessageID: "<" + id + "@ex>",
+			}
+			if _, err := repoMove.CreateIntent(ctx, db.Intent{
+				ImmutableMsgID:     id,
+				WorkflowVersionID:  verMove.ID,
+				InternetMessageID:  "<" + id + "@ex>",
+				PlannedEffectsJSON: plannedMoveJSON,
+				PreActionJSON:      preJSON,
+				Status:             db.IntentMoving,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		execMove, err := NewExecutor(ExecutorConfig{DB: dMove, Graph: fgMove})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := execMove.ReconcileOpenIntents(ctx, userMove); !errors.Is(err, ErrMoveRateExceeded) {
+			t.Fatalf("expected ErrMoveRateExceeded during recovery, got %v", err)
+		}
+		if len(fgMove.moveCalls) != MoveRateLimit {
+			t.Fatalf("expected exactly %d moves before circuit breaker tripped, got %d", MoveRateLimit, len(fgMove.moveCalls))
+		}
+		reloadedMove, _ := dMove.UserByID(ctx, userMove.ID)
+		if reloadedMove.SortingEnabled {
+			t.Fatal("expected SortingEnabled=false after move breaker tripped in recovery")
+		}
+
+		// Part B: Integration rate limit during ReconcileOpenIntents (F-071).
+		dInt := openTestDB(t)
+		ks := newTestKeystore(t)
+		userInt, verInt, conns := seedUserWithConnections(t, dInt, false, []db.CreateConnectionInput{
+			{Provider: "webhook", Name: "Rec Hook", ConfigJSON: []byte(`{"origin":"https://rec.example.com","auth_mode":"hmac"}`), SecretsCiphertext: []byte("enc")},
+		}, func(connIDs []string) *ir.Workflow {
+			return &ir.Workflow{
+				IRVersion: ir.Version,
+				RootID:    "n_int",
+				Nodes: map[ir.NodeID]*ir.Node{
+					"n_int": {ID: "n_int", Type: ir.TypeIntegration, Title: "Hook", Integration: &ir.Integration{ConnectionID: connIDs[0]}},
+				},
+			}
+		})
+		repoInt := dInt.ForUser(userInt.ID)
+		fgInt := newFakeGraph()
+		plannedIntJSON, _ := json.Marshal(PlannedEffects{
+			Placement: ir.PlacementKeepInbox,
+			Folder:    ir.BinInbox,
+			Sender:    "vendor@example.com",
+			Subject:   "Burst recovery int",
+			Integrations: []engine.PlannedIntegration{
+				{NodeID: "n_int", Title: "Hook", ConnectionID: conns[0].ID},
+			},
+		})
+		for i := 0; i < 4; i++ {
+			id := fmt.Sprintf("rec-int-%02d", i)
+			fgInt.messages[id] = graph.MessageSummary{
+				ID:                id,
+				ParentFolderID:    "fld-inbox",
+				InternetMessageID: "<" + id + "@ex>",
+			}
+			appliedIntJSON, _ := json.Marshal(AppliedEffects{FinalImmutableID: id})
+			if _, err := repoInt.CreateIntent(ctx, db.Intent{
+				ImmutableMsgID:     id,
+				WorkflowVersionID:  verInt.ID,
+				InternetMessageID:  "<" + id + "@ex>",
+				PlannedEffectsJSON: plannedIntJSON,
+				AppliedEffectsJSON: appliedIntJSON,
+				PreActionJSON:      preJSON,
+				Status:             db.IntentPatching,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		execInt, err := NewExecutor(ExecutorConfig{
+			DB:                   dInt,
+			Graph:                fgInt,
+			Keystore:             ks,
+			IntegrationRateLimit: 2,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := execInt.ReconcileOpenIntents(ctx, userInt); !errors.Is(err, ErrIntegrationRateExceeded) {
+			t.Fatalf("expected ErrIntegrationRateExceeded during recovery, got %v", err)
+		}
+		if pending, _ := repoInt.CountPendingDeliveries(ctx); pending != 2 {
+			t.Fatalf("expected exactly 2 deliveries before integration breaker tripped, got %d", pending)
+		}
+		reloadedInt, _ := dInt.UserByID(ctx, userInt.ID)
+		if reloadedInt.SortingEnabled {
+			t.Fatal("expected SortingEnabled=false after integration breaker tripped in recovery")
+		}
+	})
+
+	t.Run("persists_refreshed_move_destination_id_before_retrying_move", func(t *testing.T) {
+		d := openTestDB(t)
+		wf := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "a_move",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"a_move": {ID: "a_move", Type: ir.TypeAction, Title: "Move", Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Receipts & Bills"}},
+			},
+		}
+		user, ver := seedUserAndVersion(t, d, false, wf)
+		repo := d.ForUser(user.ID)
+		ctx := context.Background()
+
+		// Seed stale destination ID in folder cache and on initial intent.
+		if err := repo.ReplaceFolderCache(ctx, []db.Folder{
+			{Path: "Inbox", FolderID: "fld-inbox"},
+			{Path: "Receipts & Bills", FolderID: "fld-receipts-stale"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		fg := newFakeGraph()
+		// Live Graph now has a NEW folder ID for "Receipts & Bills".
+		fg.folders = []graph.Folder{
+			{ID: "fld-inbox", DisplayName: "Inbox", Path: "Inbox"},
+			{ID: "fld-receipts-new", DisplayName: "Receipts & Bills", Path: "Receipts & Bills"},
+			{ID: "fld-deleted", DisplayName: "Deleted Items", Path: "Deleted Items", IsDeletedItemsRoot: true, IsUnderDeletedItems: true},
+		}
+		fg.messages["stale-dest-1"] = graph.MessageSummary{
+			ID:                "stale-dest-1",
+			ParentFolderID:    "fld-inbox",
+			InternetMessageID: "<stale-dest-1@ex>",
+			ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+		}
+
+		var persistedBeforeSecondMove string
+		fg.onMove = func(_, msgID, destID string) {
+			if destID == "fld-receipts-new" {
+				if in, err := repo.Intent(ctx, msgID, ver.ID); err == nil {
+					var pe PlannedEffects
+					if json.Unmarshal(in.PlannedEffectsJSON, &pe) == nil {
+						persistedBeforeSecondMove = pe.DestinationFolderID
+					}
+				}
+			}
+		}
+		fg.moveErrFn = func(_, _, destID string) error {
+			if destID == "fld-receipts-stale" {
+				return &graph.GraphError{Method: http.MethodPost, Path: "/move", Status: 404, Code: "ErrorFolderNotFound"}
+			}
+			return nil
+		}
+		// Simulate crash / ambiguous outcome AFTER the second move to fld-receipts-new completes remotely!
+		fg.ambiguousOnceAfterMove = true
+
+		exec, err := NewExecutor(ExecutorConfig{DB: d, Graph: fg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := exec.ProcessMessage(ctx, user, ver, fg.messages["stale-dest-1"], ProcessOptions{Source: "delta"}); err != nil {
+			t.Fatalf("ProcessMessage stale dest + ambiguous: %v", err)
+		}
+		if persistedBeforeSecondMove != "fld-receipts-new" {
+			t.Fatalf("expected refreshed destination ID persisted BEFORE second MoveMessage, got %q", persistedBeforeSecondMove)
+		}
+
+		// Recovery must read persisted fld-receipts-new, recognize message is already in destination, and finish cleanly.
+		if err := exec.ReconcileOpenIntents(ctx, user); err != nil {
+			t.Fatalf("ReconcileOpenIntents after stale-dest crash: %v", err)
+		}
+		in, err := repo.Intent(ctx, "stale-dest-1", ver.ID)
+		if err != nil || in.Status != db.IntentDone {
+			t.Fatalf("expected IntentDone using persisted refreshed destination, got %+v err=%v", in, err)
+		}
+		if !hasCategory(fg.messages["stale-dest-1"].Categories, ProcessedCategory) {
+			t.Fatal("expected recovered message stamped Triage:Processed")
+		}
+	})
+
+	t.Run("closes_open_intent_on_permanent_graph_4xx_keeps_open_on_transient", func(t *testing.T) {
+		d := openTestDB(t)
+		wf := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "a_arch",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"a_arch": {ID: "a_arch", Type: ir.TypeAction, Title: "Archive", Action: &ir.Action{Placement: ir.PlacementArchive}},
+			},
+		}
+		user, ver := seedUserAndVersion(t, d, false, wf)
+		repo := d.ForUser(user.ID)
+		ctx := context.Background()
+
+		plannedJSON, _ := json.Marshal(PlannedEffects{
+			Placement:           ir.PlacementArchive,
+			Folder:              ir.BinArchive,
+			DestinationFolderID: "archive",
+			Sender:              "vendor@example.com",
+			Subject:             "4xx vs 5xx",
+		})
+		preJSON, _ := json.Marshal(PreActionState{ParentFolderID: "fld-inbox"})
+
+		fg := newFakeGraph()
+		fg.messages["perm-400"] = graph.MessageSummary{ID: "perm-400", ParentFolderID: "fld-inbox", InternetMessageID: "<perm-400@ex>"}
+		fg.messages["trans-401"] = graph.MessageSummary{ID: "trans-401", ParentFolderID: "fld-inbox", InternetMessageID: "<trans-401@ex>"}
+		fg.moveErrFn = func(_, msgID, _ string) error {
+			if msgID == "perm-400" {
+				return &graph.GraphError{Method: http.MethodPost, Path: "/messages/perm-400/move", Status: 400, Code: "ErrorInvalidRequest"}
+			}
+			return &graph.GraphError{Method: http.MethodPost, Path: "/messages/trans-401/move", Status: 401, Code: "InvalidAuthenticationToken"}
+		}
+
+		for _, id := range []string{"perm-400", "trans-401"} {
+			if _, err := repo.CreateIntent(ctx, db.Intent{
+				ImmutableMsgID:     id,
+				WorkflowVersionID:  ver.ID,
+				InternetMessageID:  "<" + id + "@ex>",
+				PlannedEffectsJSON: plannedJSON,
+				PreActionJSON:      preJSON,
+				Status:             db.IntentMoving,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		logger, logBuf := newCaptureLogger()
+		exec, err := NewExecutor(ExecutorConfig{DB: d, Graph: fg, Logger: logger})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := exec.ReconcileOpenIntents(ctx, user); err != nil {
+			t.Fatalf("ReconcileOpenIntents: %v", err)
+		}
+
+		in400, err := repo.Intent(ctx, "perm-400", ver.ID)
+		if err != nil || in400.Status != db.IntentOutcomeUnknown {
+			t.Fatalf("expected permanent Graph 400 to close intent to outcome_unknown, got %+v err=%v", in400, err)
+		}
+		in401, err := repo.Intent(ctx, "trans-401", ver.ID)
+		if err != nil || in401.Status != db.IntentMoving {
+			t.Fatalf("expected Graph 401 auth error to keep intent open, got %+v err=%v", in401, err)
+		}
+		if !strings.Contains(logBuf.String(), "permanent_graph_400") {
+			t.Fatalf("expected permanent_graph_400 reason in logs, got:\n%s", logBuf.String())
+		}
+	})
 }

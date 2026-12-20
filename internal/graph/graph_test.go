@@ -906,8 +906,7 @@ func TestEdgeCasesSalvage409AndExpiredCert(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.URL.Path == "/v1.0/users/u1/mailFolders/deleteditems":
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte(`{"error":{"code":"ErrorItemNotFound"}}`))
+			_, _ = w.Write([]byte(`{"id":"f-del","displayName":"Deleted Items","parentFolderId":"root"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/users/u1/mailFolders":
 			if createCalls.Load() == 0 {
 				_, _ = w.Write([]byte(`{"value":[
@@ -1645,4 +1644,475 @@ func TestGetWebLink(t *testing.T) {
 			t.Fatalf("expected 0 HTTP calls for invalid identifiers, got %d", httpHits.Load()-before)
 		}
 	})
+}
+
+func TestCanaryClassifiesMalformedTokenAndMalformedHTTP200AsFatal(t *testing.T) {
+	t.Parallel()
+
+	t.Run("malformed_token_error_from_source_is_fatal", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Errorf("unexpected HTTP call %s %s when token verification failed", r.Method, r.URL.Path)
+		}))
+		defer srv.Close()
+
+		c := newTestClient(t, srv, func(cfg *ClientConfig) {
+			cfg.TokenSource = TokenFunc(func(context.Context) (string, error) {
+				// Simulates CertAuthenticator.Token returning VerifyNoEntraMailRoles failure.
+				return "", VerifyNoEntraMailRoles("not-a-jwt")
+			})
+		})
+		err := c.RBACCanaryCheck(context.Background(), []string{"c1@example.com", "c2@example.com"})
+		if !errors.Is(err, ErrCanaryFailed) {
+			t.Fatalf("expected ErrCanaryFailed for malformed token error, got %v", err)
+		}
+		if errors.Is(err, ErrCanaryTransient) {
+			t.Fatalf("malformed token error must not collapse to ErrCanaryTransient: %v", err)
+		}
+	})
+
+	malformed200Bodies := []struct {
+		name string
+		body string
+	}{
+		{name: "invalid_json", body: `{{{not-json`},
+		{name: "wrong_json_shape", body: `{"value":"not-an-array"}`},
+		{name: "html_body", body: `<html><body>200 OK</body></html>`},
+		{name: "empty_body", body: ``},
+	}
+
+	for _, tc := range malformed200Bodies {
+		t.Run("http_200_"+tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.Contains(r.URL.Path, "c1@example.com") {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(tc.body))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":{"code":"ErrorAccessDenied"}}`))
+			}))
+			defer srv.Close()
+
+			c := newTestClient(t, srv, nil)
+			err := c.RBACCanaryCheck(context.Background(), []string{"c1@example.com", "c2@example.com"})
+			if !errors.Is(err, ErrCanaryFailed) {
+				t.Fatalf("expected ErrCanaryFailed for malformed HTTP 200 (%s), got %v", tc.name, err)
+			}
+			if errors.Is(err, ErrCanaryTransient) {
+				t.Fatalf("malformed HTTP 200 (%s) must not collapse to ErrCanaryTransient: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestMoveMessagePreservesAmbiguousOutcomeOnPostDispatchContextCancel(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cancel_in_flight_after_dispatch", func(t *testing.T) {
+		dispatched := make(chan struct{})
+		releaseSrv := make(chan struct{})
+		var hits atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			close(dispatched)
+			select {
+			case <-releaseSrv:
+			case <-r.Context().Done():
+			}
+		}))
+		defer func() {
+			close(releaseSrv)
+			srv.Close()
+		}()
+
+		c := newTestClient(t, srv, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-dispatched
+			cancel()
+		}()
+
+		_, err := c.MoveMessage(ctx, "u1", "msg-1", "fld-dest")
+		if !errors.Is(err, ErrAmbiguousOutcome) {
+			t.Fatalf("expected ErrAmbiguousOutcome on post-dispatch cancel, got %v", err)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled preserved alongside ErrAmbiguousOutcome, got %v", err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("expected exactly 1 move attempt (no retry), got %d", hits.Load())
+		}
+	})
+
+	t.Run("cancel_before_dispatch_does_not_mark_ambiguous", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+		}))
+		defer srv.Close()
+
+		c := newTestClient(t, srv, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, err := c.MoveMessage(ctx, "u1", "msg-1", "fld-dest")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if errors.Is(err, ErrAmbiguousOutcome) {
+			t.Fatalf("pre-dispatch cancel must not return ErrAmbiguousOutcome: %v", err)
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("expected 0 HTTP hits on pre-canceled ctx, got %d", hits.Load())
+		}
+	})
+}
+
+func TestRetryAfterHonoredUpToCeilingAndGuardedAgainstOverflow(t *testing.T) {
+	t.Parallel()
+
+	fixedNow := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	var sleeps []time.Duration
+	var attempts atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch attempts.Add(1) {
+		case 1:
+			// Exceeds MaxRetryDelay (5s) but is below DefaultMaxRetryAfter (5m): must honor >=45s.
+			w.Header().Set("Retry-After", "45")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"code":"ApplicationThrottled"}}`))
+		case 2:
+			// Huge integer that would overflow time.Duration if multiplied naively: must clamp to DefaultMaxRetryAfter.
+			w.Header().Set("Retry-After", "10000000000")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"code":"ApplicationThrottled"}}`))
+		case 3:
+			// No Retry-After: exponential backoff remains capped at MaxRetryDelay (5s).
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":"ServiceUnavailable"}}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"u1","userPrincipalName":"u1@example.com","accountEnabled":true}`))
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, func(cfg *ClientConfig) {
+		cfg.Now = func() time.Time { return fixedNow }
+		cfg.BaseRetryDelay = 100 * time.Millisecond
+		cfg.MaxRetryDelay = 5 * time.Second
+		cfg.Sleep = func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return nil
+		}
+	})
+
+	if _, err := c.ResolveUser(context.Background(), "u1"); err != nil {
+		t.Fatalf("ResolveUser: %v", err)
+	}
+	if len(sleeps) != 3 {
+		t.Fatalf("expected 3 retry sleeps, got %v", sleeps)
+	}
+	if sleeps[0] < 45*time.Second || sleeps[0] > 46*time.Second {
+		t.Fatalf("expected Retry-After=45 honored without truncating to MaxRetryDelay(5s), got %v", sleeps[0])
+	}
+	if sleeps[1] != DefaultMaxRetryAfter {
+		t.Fatalf("expected overflowing Retry-After clamped to DefaultMaxRetryAfter (%v), got %v", DefaultMaxRetryAfter, sleeps[1])
+	}
+	if sleeps[2] <= 0 || sleeps[2] > 5*time.Second {
+		t.Fatalf("expected plain 503 backoff bounded by MaxRetryDelay(5s), got %v", sleeps[2])
+	}
+}
+
+func TestFoldersFailClosedOnDeletedItemsAndInboxLookupErrors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("deleted_items_404_blocks_localized_trash_destination", func(t *testing.T) {
+		var postCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v1.0/users/u1/mailFolders/deleteditems":
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":{"code":"ErrorItemNotFound"}}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/v1.0/users/u1/mailFolders":
+				_, _ = w.Write([]byte(`{"value":[{"id":"fld-trash-de","displayName":"Gelöschte Elemente","parentFolderId":"root"}]}`))
+			case r.Method == http.MethodPost:
+				postCalls.Add(1)
+				_, _ = w.Write([]byte(`{"id":"fld-bad","displayName":"Sub"}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c := newTestClient(t, srv, nil)
+		if _, err := c.WalkFolders(context.Background(), "u1"); err == nil {
+			t.Fatal("expected WalkFolders to fail closed when deleteditems lookup returns 404")
+		}
+		if _, err := c.CreateFolder(context.Background(), "u1", "Gelöschte Elemente/Sub"); err == nil {
+			t.Fatal("expected CreateFolder to fail closed when deleteditems lookup returns 404")
+		}
+		if postCalls.Load() != 0 {
+			t.Fatalf("expected 0 folder POST calls when deleteditems lookup fails, got %d", postCalls.Load())
+		}
+	})
+
+	t.Run("inbox_lookup_error_never_creates_ordinary_inbox_folder", func(t *testing.T) {
+		var postCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v1.0/users/u1/mailFolders/deleteditems":
+				_, _ = w.Write([]byte(`{"id":"fld-del","displayName":"Gelöschte Elemente","parentFolderId":"root"}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/v1.0/users/u1/mailFolders":
+				// Localized Inbox displayName ("Posteingang") does not match "Inbox" by displayName.
+				_, _ = w.Write([]byte(`{"value":[{"id":"fld-posteingang","displayName":"Posteingang","parentFolderId":"root"}]}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/v1.0/users/u1/mailFolders/inbox":
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":{"code":"ErrorInternalServerError"}}`))
+			case r.Method == http.MethodPost:
+				postCalls.Add(1)
+				_, _ = w.Write([]byte(`{"id":"fld-fake-inbox","displayName":"Inbox"}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c := newTestClient(t, srv, func(cfg *ClientConfig) {
+			cfg.MaxAttempts = 1
+		})
+		if _, err := c.CreateFolder(context.Background(), "u1", "Inbox/Projects"); err == nil {
+			t.Fatal("expected CreateFolder(Inbox/Projects) to fail when well-known Inbox lookup errors")
+		}
+		if postCalls.Load() != 0 {
+			t.Fatalf("expected 0 POST /mailFolders calls when Inbox lookup fails, got %d", postCalls.Load())
+		}
+	})
+}
+
+func TestListGALGroupsPaginationLimitAndPerGroupSkip(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pagination_limit_returns_explicit_error", func(t *testing.T) {
+		var srvURL string
+		var pages atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			n := pages.Add(1)
+			_, _ = fmt.Fprintf(w, `{"value":[{"id":"grp-%d","displayName":"Group %d"}],"@odata.nextLink":%q}`, n, n, fmt.Sprintf("%s/v1.0/groups?page=%d", srvURL, n+1))
+		}))
+		defer srv.Close()
+		srvURL = srv.URL
+
+		c := newTestClient(t, srv, nil)
+		groups, members, err := c.ListGALGroupsWithMembers(context.Background())
+		if err == nil {
+			t.Fatalf("expected pagination limit error, got %d groups and %d member maps", len(groups), len(members))
+		}
+		if !strings.Contains(err.Error(), "exceeded") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if pages.Load() != maxPaginationPages {
+			t.Fatalf("expected %d pages fetched before error, got %d", maxPaginationPages, pages.Load())
+		}
+	})
+
+	t.Run("skips_individual_failing_group_instead_of_aborting_gal", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/v1.0/groups":
+				_, _ = w.Write([]byte(`{"value":[
+					{"id":"grp-bad","displayName":"Broken Group","mail":"broken@example.com"},
+					{"id":"grp-good","displayName":"Good Group","mail":"good@example.com"}
+				]}`))
+			case "/v1.0/groups/grp-bad/members":
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":{"code":"Authorization_RequestDenied"}}`))
+			case "/v1.0/groups/grp-good/members":
+				_, _ = w.Write([]byte(`{"value":[{"mail":"alice@example.com"},{"userPrincipalName":"bob@example.com"}]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c := newTestClient(t, srv, func(cfg *ClientConfig) {
+			cfg.MaxAttempts = 1
+		})
+		groups, members, err := c.ListGALGroupsWithMembers(context.Background())
+		if err != nil {
+			t.Fatalf("ListGALGroupsWithMembers: %v", err)
+		}
+		if len(groups) != 1 || groups[0].ID != "grp-good" {
+			t.Fatalf("expected only grp-good returned after skipping grp-bad, got %+v", groups)
+		}
+		if got := members["grp-good"]; len(got) != 2 || got[0] != "alice@example.com" || got[1] != "bob@example.com" {
+			t.Fatalf("unexpected grp-good members: %+v", got)
+		}
+		if _, exists := members["grp-bad"]; exists {
+			t.Fatalf("expected failing group omitted from members map, got %+v", members)
+		}
+	})
+}
+
+func TestExtractPlainTextFromHTMLUnclosedHead(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		html string
+		want string
+	}{
+		{
+			name: "unclosed_head_before_body",
+			html: `<html><head><title>Hidden</title><style>.x{color:red}</style><body><p>Visible invoice</p></body></html>`,
+			want: "Visible invoice",
+		},
+		{
+			name: "unclosed_head_without_body_tag",
+			html: `<html><head><style>.x{}</style><p>Direct paragraph</p></html>`,
+			want: "Direct paragraph",
+		},
+		{
+			name: "unclosed_head_followed_by_bare_text",
+			html: `<html><head><meta charset="utf-8">Bare text content</html>`,
+			want: "Bare text content",
+		},
+		{
+			name: "duplicate_unclosed_head_with_script",
+			html: `<html><head><head><script>alert(1)</script><div>After nested head</div></html>`,
+			want: "After nested head",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ExtractPlainTextFromHTML(strings.NewReader(tc.html), MaxBodyRunes)
+			if got != tc.want {
+				t.Fatalf("ExtractPlainTextFromHTML(%s) = %q, want %q", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCertAuthenticatorRemembersWorkingFallbackCert(t *testing.T) {
+	t.Parallel()
+
+	fixedNow := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	curCert, curKey := generateTestCertPEM(t, "cur-retired", fixedNow.Add(-24*time.Hour), fixedNow.Add(30*24*time.Hour))
+	nextCert, nextKey := generateTestCertPEM(t, "next-active", fixedNow.Add(-1*time.Hour), fixedNow.Add(180*24*time.Hour))
+
+	var mu sync.Mutex
+	var firstX5T string
+	var seenAssertions []string
+	var stsURL string
+
+	sts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/v2.0/.well-known/openid-configuration") {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                 stsURL + "/00000000-0000-0000-0000-000000000001/v2.0",
+				"token_endpoint":         stsURL + "/00000000-0000-0000-0000-000000000001/oauth2/v2.0/token",
+				"authorization_endpoint": stsURL + "/00000000-0000-0000-0000-000000000001/oauth2/v2.0/authorize",
+			})
+			return
+		}
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "bad form", http.StatusBadRequest)
+			return
+		}
+		assertion := r.Form.Get("client_assertion")
+		parts := strings.Split(assertion, ".")
+		var hdr struct {
+			X5T     string `json:"x5t"`
+			X5TS256 string `json:"x5t#S256"`
+			Kid     string `json:"kid"`
+		}
+		if len(parts) >= 2 {
+			if raw, err := base64.RawURLEncoding.DecodeString(parts[0]); err == nil {
+				_ = json.Unmarshal(raw, &hdr)
+			}
+		}
+		certKey := hdr.X5T + "|" + hdr.X5TS256 + "|" + hdr.Kid
+		if certKey == "||" {
+			certKey = parts[0]
+		}
+
+		mu.Lock()
+		if firstX5T == "" {
+			firstX5T = certKey
+		}
+		isRetiredCurrent := certKey == firstX5T
+		seenAssertions = append(seenAssertions, certKey)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if isRetiredCurrent {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"invalid_client","error_description":"AADSTS700027: current cert retired"}`))
+			return
+		}
+		tok := makeUnsignedTestJWT(t, map[string]any{"roles": []string{"User.Read.All"}})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"token_type":   "Bearer",
+			"expires_in":   1, // short expiry so MSAL re-acquires on subsequent Token call
+			"access_token": tok,
+		})
+	}))
+	defer sts.Close()
+	stsURL = sts.URL
+
+	auth, err := NewCertAuthenticator(CertAuthConfig{
+		AuthorityURL:             sts.URL + "/00000000-0000-0000-0000-000000000001",
+		ClientID:                 "00000000-0000-0000-0000-000000000002",
+		CurrentCertPEM:           curCert,
+		CurrentKeyPEM:            curKey,
+		NextCertPEM:              nextCert,
+		NextKeyPEM:               nextKey,
+		HTTPClient:               sts.Client(),
+		DisableInstanceDiscovery: true,
+		Now:                      func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("NewCertAuthenticator: %v", err)
+	}
+
+	// First call tries current (rejected) then falls back to next (accepted).
+	if _, err := auth.Token(context.Background()); err != nil {
+		t.Fatalf("first Token() with fallback failed: %v", err)
+	}
+
+	// Candidate order must now prefer next over current.
+	slots := auth.candidateSlots(fixedNow)
+	if len(slots) != 2 || slots[0].name != "next" || slots[1].name != "current" {
+		t.Fatalf("expected candidateSlots to prefer next after fallback, got %+v", slots)
+	}
+
+	// Verify second Token() call hits next directly without retrying retired current.
+	mu.Lock()
+	callsAfterFirst := len(seenAssertions)
+	retiredX5T := firstX5T
+	mu.Unlock()
+	if callsAfterFirst != 2 {
+		t.Fatalf("expected 2 STS calls on initial fallback (current fail + next ok), got %d", callsAfterFirst)
+	}
+
+	if _, err := auth.Token(context.Background()); err != nil {
+		t.Fatalf("second Token() failed: %v", err)
+	}
+	mu.Lock()
+	extraAssertions := append([]string(nil), seenAssertions[callsAfterFirst:]...)
+	mu.Unlock()
+	for _, x5t := range extraAssertions {
+		if x5t == retiredX5T {
+			t.Fatalf("subsequent Token() retried retired current cert instead of preferring next")
+		}
+	}
 }

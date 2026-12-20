@@ -207,6 +207,11 @@ func (r *UserRepo) SetIsAdmin(ctx context.Context, isAdmin bool) error {
 	return r.updateUser(ctx, `is_admin = ?`, boolInt(isAdmin))
 }
 
+// SetDisplayName updates the user's display name.
+func (r *UserRepo) SetDisplayName(ctx context.Context, displayName string) error {
+	return r.updateUser(ctx, `display_name = ?`, displayName)
+}
+
 // MarkTutorialSeen records when the user dismissed the first-load welcome tour.
 func (r *UserRepo) MarkTutorialSeen(ctx context.Context) error {
 	return r.updateUser(ctx, `tutorial_seen_at = ?`, r.d.now().UTC().Format(time.RFC3339))

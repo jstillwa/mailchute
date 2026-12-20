@@ -11,8 +11,8 @@ import (
 	"log/slog"
 	"net/http"
 	"path/filepath"
-	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -434,18 +434,37 @@ func TestWireAppDevSupportsJSMDiscoveryAndDeliveryOffline(t *testing.T) {
 			},
 		}
 
-		issueKeyRe := regexp.MustCompile(`^[A-Z][A-Z0-9_]{1,31}-[0-9]{1,18}$`)
+		var (
+			recMu             sync.Mutex
+			calledJSMRequest  bool
+			calledJiraIssue   bool
+			recordedEndpoints []string
+		)
+		wired.integrationTransport.setObserver(func(method, path string) {
+			recMu.Lock()
+			defer recMu.Unlock()
+			recordedEndpoints = append(recordedEndpoints, method+" "+path)
+			if method == http.MethodPost && strings.HasSuffix(path, "/rest/servicedeskapi/request") {
+				calledJSMRequest = true
+			}
+			if method == http.MethodPost && strings.HasSuffix(path, "/issue") {
+				calledJiraIssue = true
+			}
+		})
 		deliverRes, err := p.Deliver(ctx, wired.integrationClient, cfgJSON, vc.SecretsJSON, payload, 0)
+		wired.integrationTransport.setObserver(nil)
 		if err != nil {
 			t.Fatalf("jira JSM Deliver: res=%+v err=%v", deliverRes, err)
 		}
-		const browsePrefix = "https://dev-offline.atlassian.net/browse/"
-		if !strings.HasPrefix(deliverRes.ExternalURL, browsePrefix) {
-			t.Fatalf("jira JSM Deliver ExternalURL = %q, want prefix %q", deliverRes.ExternalURL, browsePrefix)
+		const wantExternalURL = "https://dev-offline.atlassian.net/browse/ITTEST-101"
+		if deliverRes.ExternalURL != wantExternalURL {
+			t.Fatalf("jira JSM Deliver ExternalURL = %q, want %q", deliverRes.ExternalURL, wantExternalURL)
 		}
-		deliveredKey := strings.TrimPrefix(deliverRes.ExternalURL, browsePrefix)
-		if !issueKeyRe.MatchString(deliveredKey) {
-			t.Fatalf("jira JSM Deliver issue key %q is invalid", deliveredKey)
+		if !calledJSMRequest {
+			t.Fatalf("expected JSM delivery to POST /rest/servicedeskapi/request, observed requests: %v", recordedEndpoints)
+		}
+		if calledJiraIssue {
+			t.Fatalf("expected JSM delivery NOT to fall back to POST /issue, observed requests: %v", recordedEndpoints)
 		}
 		if metricProv, ok := p.(interface{ JSMDedupPutFailures() int64 }); ok {
 			if failures := metricProv.JSMDedupPutFailures(); failures != 0 {
@@ -477,8 +496,8 @@ func TestWireAppDevSupportsJSMDiscoveryAndDeliveryOffline(t *testing.T) {
 		var created struct {
 			IssueKey string `json:"issueKey"`
 		}
-		if err := json.Unmarshal(postResp.Body, &created); err != nil || !issueKeyRe.MatchString(created.IssueKey) {
-			t.Fatalf("jsm synthetic POST /request body = %q, want valid issueKey (err=%v)", string(postResp.Body), err)
+		if err := json.Unmarshal(postResp.Body, &created); err != nil || created.IssueKey != "ITTEST-101" {
+			t.Fatalf("jsm synthetic POST /request body = %q, want issueKey ITTEST-101 (err=%v)", string(postResp.Body), err)
 		}
 
 		putReq, err := http.NewRequestWithContext(ctx, http.MethodPut, apiBase+"/issue/ITTEST-101", bytes.NewReader([]byte(`{"update":{"labels":[{"add":"mc-dedup-test"}]}}`)))
@@ -493,4 +512,51 @@ func TestWireAppDevSupportsJSMDiscoveryAndDeliveryOffline(t *testing.T) {
 			t.Fatalf("jsm synthetic PUT /issue/ITTEST-101 status = %d, want %d", putResp.StatusCode, http.StatusNoContent)
 		}
 	})
+}
+
+func TestWireAppDevPassesDedicatedCSRFSecret(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	wireWithCSRF := func(csrfSecret string) *appWiring {
+		t.Helper()
+		dbPath := filepath.Join(t.TempDir(), "csrf-wire.db")
+		env := map[string]string{
+			"ENV":            "development",
+			"DEV_MODE":       "1",
+			"BASE_URL":       "http://localhost:8080",
+			"DB_PATH":        dbPath,
+			"SESSION_SECRET": strings.Repeat("s", 32),
+		}
+		if csrfSecret != "" {
+			env["CSRF_SECRET"] = csrfSecret
+		}
+		cfg, err := config.Load(func(k string) (string, bool) {
+			v, ok := env[k]
+			return v, ok
+		})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		database, err := db.Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("db.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = database.Close() })
+		wired, err := wireApp(ctx, cfg, database, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err != nil {
+			t.Fatalf("wireApp: %v", err)
+		}
+		return wired
+	}
+
+	wFallback := wireWithCSRF("")
+	wDedicated := wireWithCSRF(strings.Repeat("c", 32))
+
+	sess := db.Session{TokenHash: []byte("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")}
+	if wFallback.sessions.CSRFToken(sess) == wDedicated.sessions.CSRFToken(sess) {
+		t.Fatal("expected wireApp to pass CSRF_SECRET to SessionManager and produce distinct CSRF tokens")
+	}
 }

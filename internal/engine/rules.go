@@ -139,8 +139,11 @@ func evalRule(ctx context.Context, r *ir.Rule, email Email, deps Deps) (ruleOutc
 		return miss("Received less than %d days ago.", days), nil
 
 	case ir.FieldPreviewContains:
-		combined := strings.ToLower(subject + " " + firstRunes(email.Body, previewRunes))
-		if t, ok := firstTerm(terms, func(t string) bool { return strings.Contains(combined, t) }); ok {
+		lowerSubject := strings.ToLower(subject)
+		lowerPreview := strings.ToLower(firstRunes(email.Body, previewRunes))
+		if t, ok := firstTerm(terms, func(t string) bool {
+			return strings.Contains(lowerSubject, t) || strings.Contains(lowerPreview, t)
+		}); ok {
 			return hit(t, "Matched %q in subject or preview.", t), nil
 		}
 		return miss("Did not match any of: %s.", r.Value), nil

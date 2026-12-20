@@ -379,7 +379,19 @@ func (s *Server) handleIntegrationUpdate(w http.ResponseWriter, r *http.Request,
 	connID := strings.TrimSpace(r.PathValue("id"))
 	repo := s.db.ForUser(user.ID)
 	existing, err := repo.GetConnection(r.Context(), connID)
-	if err != nil || existing.Status == db.ConnDeleted {
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		logWarn(s.logger, "web: load connection for update failed", err)
+		s.renderIntegrations(w, r, user, sess, integrationsRenderOpts{
+			Status: http.StatusInternalServerError,
+			ErrMsg: "Could not load connection.",
+		})
+		return
+	}
+	if existing.Status == db.ConnDeleted {
 		http.NotFound(w, r)
 		return
 	}
@@ -586,7 +598,19 @@ func (s *Server) handleIntegrationTest(w http.ResponseWriter, r *http.Request, u
 	connID := strings.TrimSpace(r.PathValue("id"))
 	repo := s.db.ForUser(user.ID)
 	conn, err := repo.GetConnection(r.Context(), connID)
-	if err != nil || conn.Status == db.ConnDeleted {
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		logWarn(s.logger, "web: load connection for test failed", err)
+		s.renderIntegrations(w, r, user, sess, integrationsRenderOpts{
+			Status: http.StatusInternalServerError,
+			ErrMsg: "Could not load connection.",
+		})
+		return
+	}
+	if conn.Status == db.ConnDeleted {
 		http.NotFound(w, r)
 		return
 	}
@@ -628,7 +652,9 @@ func (s *Server) handleIntegrationTest(w http.ResponseWriter, r *http.Request, u
 	}
 
 	if len(tr.UpdatedConfigJSON) > 0 {
-		_, _ = repo.UpdateConnectionConfigIfUnchanged(r.Context(), conn.ID, conn.UpdatedAt, tr.UpdatedConfigJSON)
+		if _, err := repo.UpdateConnectionConfigIfUnchanged(r.Context(), conn.ID, conn.UpdatedAt, tr.UpdatedConfigJSON); err != nil {
+			logWarn(s.logger, "web: update connection config after test failed", err)
+		}
 		s.jiraMetaCache.evictConnection(user.ID, conn.ID)
 	}
 	http.Redirect(w, r, s.signedRedirectURL(sess, "/integrations", nil, "ok", fmt.Sprintf("Connection %q succeeded.", conn.Name)), http.StatusSeeOther)
@@ -638,13 +664,33 @@ func (s *Server) handleIntegrationToggle(w http.ResponseWriter, r *http.Request,
 	connID := strings.TrimSpace(r.PathValue("id"))
 	repo := s.db.ForUser(user.ID)
 	conn, err := repo.GetConnection(r.Context(), connID)
-	if err != nil || conn.Status == db.ConnDeleted {
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		logWarn(s.logger, "web: load connection for toggle failed", err)
+		s.renderIntegrations(w, r, user, sess, integrationsRenderOpts{
+			Status: http.StatusInternalServerError,
+			ErrMsg: "Could not load connection.",
+		})
+		return
+	}
+	if conn.Status == db.ConnDeleted {
 		http.NotFound(w, r)
 		return
 	}
 	if conn.Status == db.ConnActive {
 		if err := repo.SetConnectionStatus(r.Context(), conn.ID, db.ConnPaused, false); err != nil {
-			http.NotFound(w, r)
+			if errors.Is(err, db.ErrNotFound) {
+				http.NotFound(w, r)
+				return
+			}
+			logWarn(s.logger, "web: pause connection failed", err)
+			s.renderIntegrations(w, r, user, sess, integrationsRenderOpts{
+				Status: http.StatusInternalServerError,
+				ErrMsg: "Could not pause connection.",
+			})
 			return
 		}
 		s.jiraMetaCache.evictConnection(user.ID, conn.ID)
@@ -652,7 +698,15 @@ func (s *Server) handleIntegrationToggle(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	if err := repo.SetConnectionStatus(r.Context(), conn.ID, db.ConnActive, true); err != nil {
-		http.NotFound(w, r)
+		if errors.Is(err, db.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		logWarn(s.logger, "web: resume connection failed", err)
+		s.renderIntegrations(w, r, user, sess, integrationsRenderOpts{
+			Status: http.StatusInternalServerError,
+			ErrMsg: "Could not resume connection.",
+		})
 		return
 	}
 	s.jiraMetaCache.evictConnection(user.ID, conn.ID)
@@ -663,12 +717,32 @@ func (s *Server) handleIntegrationDelete(w http.ResponseWriter, r *http.Request,
 	connID := strings.TrimSpace(r.PathValue("id"))
 	repo := s.db.ForUser(user.ID)
 	conn, err := repo.GetConnection(r.Context(), connID)
-	if err != nil || conn.Status == db.ConnDeleted {
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		logWarn(s.logger, "web: load connection for delete failed", err)
+		s.renderIntegrations(w, r, user, sess, integrationsRenderOpts{
+			Status: http.StatusInternalServerError,
+			ErrMsg: "Could not load connection.",
+		})
+		return
+	}
+	if conn.Status == db.ConnDeleted {
 		http.NotFound(w, r)
 		return
 	}
 	if err := repo.SoftDeleteConnection(r.Context(), conn.ID); err != nil {
-		http.NotFound(w, r)
+		if errors.Is(err, db.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		logWarn(s.logger, "web: delete connection failed", err)
+		s.renderIntegrations(w, r, user, sess, integrationsRenderOpts{
+			Status: http.StatusInternalServerError,
+			ErrMsg: "Could not delete connection.",
+		})
 		return
 	}
 	s.jiraMetaCache.evictConnection(user.ID, conn.ID)

@@ -187,3 +187,142 @@ func TestBrandVersionTooltipRendered(t *testing.T) {
 		}
 	})
 }
+
+func TestFaviconAndBrandMarks(t *testing.T) {
+	srv, database, sessions := newBrandTestServer(t, "v1.5.0", "2026-12-20")
+	_, cookie, _ := seedLoggedInUser(t, database, sessions, false)
+
+	assertFaviconLink := func(t *testing.T, doc *html.Node, route string) {
+		t.Helper()
+		var found *html.Node
+		walkHTML(doc, func(n *html.Node) {
+			if found != nil || n.Type != html.ElementNode || n.Data != "link" {
+				return
+			}
+			rel, _ := htmlAttr(n, "rel")
+			if rel == "icon" {
+				found = n
+			}
+		})
+		if found == nil {
+			t.Fatalf("GET %s missing <link rel=\"icon\">", route)
+		}
+		if got, _ := htmlAttr(found, "type"); got != "image/svg+xml" {
+			t.Errorf("GET %s favicon link type = %q, want %q", route, got, "image/svg+xml")
+		}
+		if got, _ := htmlAttr(found, "href"); got != "/static/favicon.svg" {
+			t.Errorf("GET %s favicon link href = %q, want %q", route, got, "/static/favicon.svg")
+		}
+	}
+
+	assertPachinkoSVG := func(t *testing.T, svg *html.Node, wantSize, route, className string) {
+		t.Helper()
+		if svg == nil {
+			t.Fatalf("GET %s missing .%s svg", route, className)
+		}
+		if svg.Data != "svg" {
+			t.Fatalf("GET %s .%s tag = <%s>, want <svg>", route, className, svg.Data)
+		}
+		if got, _ := htmlAttr(svg, "viewBox"); got != "0 0 32 32" {
+			t.Errorf("GET %s .%s viewBox = %q, want %q", route, className, got, "0 0 32 32")
+		}
+		if got, _ := htmlAttr(svg, "width"); got != wantSize {
+			t.Errorf("GET %s .%s width = %q, want %q", route, className, got, wantSize)
+		}
+		if got, _ := htmlAttr(svg, "height"); got != wantSize {
+			t.Errorf("GET %s .%s height = %q, want %q", route, className, got, wantSize)
+		}
+		if got, _ := htmlAttr(svg, "aria-hidden"); got != "true" {
+			t.Errorf("GET %s .%s aria-hidden = %q, want %q", route, className, got, "true")
+		}
+	}
+
+	t.Run("favicon.svg serves 200 SVG without aria-hidden", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/static/favicon.svg", nil)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /static/favicon.svg status = %d, want 200", rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "image/svg+xml") {
+			t.Errorf("GET /static/favicon.svg Content-Type = %q, want image/svg+xml", ct)
+		}
+		body := rec.Body.String()
+		for _, want := range []string{
+			`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32"`,
+			`fill="#181c22"`,
+			`stroke="#f9f8f5"`,
+			`stroke="#7c828c"`,
+			`fill="#3730a3"`,
+			`fill="#166534"`,
+			`fill="#0f766e"`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("favicon.svg missing %q", want)
+			}
+		}
+		if strings.Contains(body, "aria-hidden") {
+			t.Errorf("standalone favicon.svg must not contain aria-hidden")
+		}
+	})
+
+	t.Run("base.html links favicon and renders 22x22 .brand-mark SVG with intact tooltip", func(t *testing.T) {
+		for _, route := range []string{"/", "/integrations", "/activity", "/help"} {
+			req := httptest.NewRequest(http.MethodGet, route, nil)
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want 200", route, rec.Code)
+			}
+			doc, err := html.Parse(strings.NewReader(rec.Body.String()))
+			if err != nil {
+				t.Fatalf("html.Parse(%s): %v", route, err)
+			}
+			assertFaviconLink(t, doc, route)
+
+			brands := findElementsByClass(doc, "brand")
+			if len(brands) != 1 {
+				t.Fatalf("GET %s found %d .brand elements, want 1", route, len(brands))
+			}
+			brand := brands[0]
+			if got, ok := htmlAttr(brand, "aria-describedby"); !ok || got != "brand-version-tip" {
+				t.Errorf("GET %s .brand aria-describedby = %q (present=%v), want %q", route, got, ok, "brand-version-tip")
+			}
+			marks := findElementsByClass(brand, "brand-mark")
+			if len(marks) != 1 {
+				t.Fatalf("GET %s found %d .brand-mark elements inside .brand, want 1", route, len(marks))
+			}
+			assertPachinkoSVG(t, marks[0], "22", route, "brand-mark")
+
+			tip := findElementByID(doc, "brand-version-tip")
+			if tip == nil || htmlNodeText(tip) != "Mailchute v1.5.0 · Released 2026-12-20" {
+				t.Errorf("GET %s missing or altered #brand-version-tip", route)
+			}
+		}
+	})
+
+	t.Run("login.html links favicon and renders 48x48 .login-mark SVG", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/login", nil)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /login status = %d, want 200", rec.Code)
+		}
+		doc, err := html.Parse(strings.NewReader(rec.Body.String()))
+		if err != nil {
+			t.Fatalf("html.Parse(/login): %v", err)
+		}
+		assertFaviconLink(t, doc, "/login")
+
+		cards := findElementsByClass(doc, "login-card")
+		if len(cards) != 1 {
+			t.Fatalf("GET /login found %d .login-card elements, want 1", len(cards))
+		}
+		marks := findElementsByClass(cards[0], "login-mark")
+		if len(marks) != 1 {
+			t.Fatalf("GET /login found %d .login-mark elements inside .login-card, want 1", len(marks))
+		}
+		assertPachinkoSVG(t, marks[0], "48", "/login", "login-mark")
+	})
+}

@@ -128,7 +128,7 @@ func (d *Dispatcher) Notify() {
 // due deliveries until ctx is canceled, draining in-flight commits within drainTimeout.
 func (d *Dispatcher) Run(ctx context.Context) {
 	if _, err := d.db.ResetOrphanedSendingDeliveries(ctx); err != nil {
-		d.logger.Warn("integration reset orphaned deliveries failed", "error", "db error")
+		d.logger.Warn("integration reset orphaned deliveries failed", "error", err)
 	}
 
 	jobs := make(chan db.ClaimedDelivery)
@@ -165,13 +165,20 @@ loop:
 				if ctx.Err() != nil {
 					break loop
 				}
-				d.logger.Warn("integration claim due deliveries failed", "error", "db error")
+				d.logger.Warn("integration claim due deliveries failed", "error", err)
 			} else if len(claimed) > 0 {
 				deferRemaining := func(rest []db.ClaimedDelivery) {
 					for _, rem := range rest {
-						d.commitWithRetry(func(cctx context.Context) error {
+						if err := d.commitWithRetry(func(cctx context.Context) error {
 							return d.db.MarkDeliveryDeferred(cctx, rem.Delivery.ID, time.Now())
-						})
+						}); err != nil {
+							d.logger.Warn("integration defer remaining delivery failed",
+								"delivery_id", rem.Delivery.ID,
+								"connection_id", rem.Connection.ID,
+								"provider", rem.Connection.Provider,
+								"error", err,
+							)
+						}
 					}
 				}
 				for i, item := range claimed {
@@ -218,7 +225,7 @@ loop:
 
 func (d *Dispatcher) runScrubber(ctx context.Context) {
 	if _, err := d.db.ScrubExpiredDeliveryPayloads(ctx, db.DeliveryPayloadTTL); err != nil && ctx.Err() == nil {
-		d.logger.Warn("integration payload scrub failed", "error", "db error")
+		d.logger.Warn("integration payload scrub failed", "error", err)
 	}
 	ticker := time.NewTicker(d.scrubInterval)
 	defer ticker.Stop()
@@ -231,13 +238,13 @@ func (d *Dispatcher) runScrubber(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
-				d.logger.Warn("integration payload scrub failed", "error", "db error")
+				d.logger.Warn("integration payload scrub failed", "error", err)
 			}
 			if _, err := d.db.ReclaimStaleSendingDeliveries(ctx, staleSendingReclaimAfter); err != nil {
 				if ctx.Err() != nil {
 					return
 				}
-				d.logger.Warn("integration stale sending reclaim failed", "error", "db error")
+				d.logger.Warn("integration stale sending reclaim failed", "error", err)
 			}
 		}
 	}
@@ -302,26 +309,67 @@ func (d *Dispatcher) processDelivery(runCtx context.Context, item db.ClaimedDeli
 				"delivery_id", dl.ID,
 				"connection_id", conn.ID,
 				"provider", conn.Provider,
+				"error", err,
 			)
 		}
 	}
 
+	failPreSend := func(reason string, cause error) {
+		attrs := []any{
+			"delivery_id", dl.ID,
+			"connection_id", conn.ID,
+			"provider", conn.Provider,
+			"reason", reason,
+		}
+		if cause != nil {
+			attrs = append(attrs, "error", cause)
+		}
+		d.logger.Warn("integration delivery failed before send", attrs...)
+		commit(func(cctx context.Context) error {
+			return d.db.MarkDeliveryFailed(cctx, dl.ID, reason)
+		})
+	}
+
 	now := time.Now()
 	allowed, err := d.reserveQuota(runCtx, dl.UserID, now)
-	if err != nil || !allowed {
+	if err != nil {
 		deferred = true
+		if runCtx.Err() != nil {
+			commit(func(cctx context.Context) error {
+				return d.db.MarkDeliveryDeferred(cctx, dl.ID, time.Now())
+			})
+			return
+		}
+		d.logger.Warn("integration quota check failed",
+			"delivery_id", dl.ID,
+			"connection_id", conn.ID,
+			"provider", conn.Provider,
+			"error", err,
+		)
 		commit(func(cctx context.Context) error {
 			return d.db.MarkDeliveryDeferred(cctx, dl.ID, now.Add(quotaDeferDelay))
 		})
+		return
+	}
+	if !allowed {
+		if err := d.commitWithRetry(func(cctx context.Context) error {
+			return d.db.MarkDeliveryDeferred(cctx, dl.ID, now.Add(quotaDeferDelay))
+		}); err != nil {
+			deferred = true
+			d.logger.Warn("integration delivery status commit failed",
+				"delivery_id", dl.ID,
+				"connection_id", conn.ID,
+				"provider", conn.Provider,
+				"error", err,
+			)
+		}
 		return
 	}
 	defer d.releaseQuota(dl.UserID)
 
 	provider, ok := d.registry.Get(conn.Provider)
 	if !ok {
-		commit(func(cctx context.Context) error {
-			return d.db.MarkDeliveryFailed(cctx, dl.ID, "provider not registered")
-		})
+		failPreSend("provider not registered", nil)
 		return
 	}
 
@@ -329,30 +377,22 @@ func (d *Dispatcher) processDelivery(runCtx context.Context, item db.ClaimedDeli
 		Origin string `json:"origin"`
 	}
 	if err := json.Unmarshal(conn.ConfigJSON, &meta); err != nil {
-		commit(func(cctx context.Context) error {
-			return d.db.MarkDeliveryFailed(cctx, dl.ID, "invalid connection metadata")
-		})
+		failPreSend("invalid connection metadata", err)
 		return
 	}
 	secJSON, err := d.ks.Decrypt(conn.SecretsCiphertext, ConnAAD(conn.UserID, conn.ID, conn.Provider, meta.Origin))
 	if err != nil {
-		commit(func(cctx context.Context) error {
-			return d.db.MarkDeliveryFailed(cctx, dl.ID, "failed to decrypt connection credentials")
-		})
+		failPreSend("failed to decrypt connection credentials", err)
 		return
 	}
 	payloadJSON, err := d.ks.Decrypt(dl.PayloadCiphertext, DeliveryAAD(dl.UserID, dl.ID))
 	if err != nil {
-		commit(func(cctx context.Context) error {
-			return d.db.MarkDeliveryFailed(cctx, dl.ID, "failed to decrypt delivery payload")
-		})
+		failPreSend("failed to decrypt delivery payload", err)
 		return
 	}
 	var payload DeliveryPayload
 	if err := json.Unmarshal(payloadJSON, &payload); err != nil {
-		commit(func(cctx context.Context) error {
-			return d.db.MarkDeliveryFailed(cctx, dl.ID, "invalid delivery payload")
-		})
+		failPreSend("invalid delivery payload", err)
 		return
 	}
 	if d.disallowBody {
@@ -394,24 +434,53 @@ func (d *Dispatcher) processDelivery(runCtx context.Context, item db.ClaimedDeli
 		minBackoff = bp.MinRetryBackoff()
 	}
 
-	commit(func(cctx context.Context) error {
-		switch res.ConnErrorClass {
-		case ConnErrAuthOrGone:
-			if _, cerr := d.db.RecordConnectionError(cctx, conn.ID, scrubMsg, authOrGonePauseThreshold); cerr != nil {
-				d.logger.Warn("integration record connection error failed", "connection_id", conn.ID)
-			}
-		case ConnErrTransient:
-			if _, cerr := d.db.RecordConnectionError(cctx, conn.ID, scrubMsg, transientPauseThreshold); cerr != nil {
-				d.logger.Warn("integration record connection error failed", "connection_id", conn.ID)
-			}
+	var recordConnErr func(context.Context) error
+	switch res.ConnErrorClass {
+	case ConnErrAuthOrGone:
+		recordConnErr = func(cctx context.Context) error {
+			_, err := d.db.RecordConnectionError(cctx, conn.ID, scrubMsg, authOrGonePauseThreshold)
+			return err
 		}
+	case ConnErrTransient:
+		recordConnErr = func(cctx context.Context) error {
+			_, err := d.db.RecordConnectionError(cctx, conn.ID, scrubMsg, transientPauseThreshold)
+			return err
+		}
+	}
 
+	d.commitFailureOutcome(dl, conn, recordConnErr, func(cctx context.Context) error {
 		if res.Permanent || dl.Attempts+1 >= MaxDeliveryAttempts {
 			return d.db.MarkDeliveryFailed(cctx, dl.ID, scrubMsg)
 		}
 		delay := computeRetryBackoff(minBackoff, dl.Attempts, res.RetryAfter)
 		return d.db.MarkDeliveryRetry(cctx, dl.ID, time.Now().Add(delay), scrubMsg)
 	})
+}
+
+func (d *Dispatcher) commitFailureOutcome(
+	dl db.IntegrationDelivery,
+	conn db.IntegrationConnection,
+	recordConnErr func(context.Context) error,
+	markDelivery func(context.Context) error,
+) {
+	if recordConnErr != nil {
+		if cerr := d.commitWithRetry(recordConnErr); cerr != nil {
+			d.logger.Warn("integration record connection error failed",
+				"delivery_id", dl.ID,
+				"connection_id", conn.ID,
+				"provider", conn.Provider,
+				"error", cerr,
+			)
+		}
+	}
+	if err := d.commitWithRetry(markDelivery); err != nil {
+		d.logger.Warn("integration delivery status commit failed",
+			"delivery_id", dl.ID,
+			"connection_id", conn.ID,
+			"provider", conn.Provider,
+			"error", err,
+		)
+	}
 }
 
 func computeRetryBackoff(minBackoff time.Duration, attempt int, retryAfter time.Duration) time.Duration {

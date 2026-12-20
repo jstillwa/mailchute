@@ -1221,14 +1221,14 @@ func TestJiraTestConnectionAutoDetectionScopedVsClassic(t *testing.T) {
 		if err := json.Unmarshal(tr.UpdatedConfigJSON, &updatedCfg); err != nil {
 			t.Fatalf("unmarshal UpdatedConfigJSON: %v", err)
 		}
-		if updatedCfg.LabelsSupported == nil || !*updatedCfg.LabelsSupported {
-			t.Fatalf("UpdatedConfigJSON labels_supported = %v, want *true", updatedCfg.LabelsSupported)
+		if updatedCfg.LabelsSupported != nil {
+			t.Fatalf("UpdatedConfigJSON labels_supported = %v, want nil (must not persist connection-wide boolean)", *updatedCfg.LabelsSupported)
 		}
 		if createmetaCalls.Load() != 2 {
 			t.Fatalf("TestConnection(scoped) createmeta calls = %d, want 2", createmetaCalls.Load())
 		}
 
-		// Deliver using cached UpdatedConfigJSON hits scoped gateway without issuing an extra /createmeta call.
+		// Deliver using scoped provider cache hits scoped gateway without issuing an extra /createmeta call.
 		createmetaCalls.Store(0)
 		dr, err := p.Deliver(context.Background(), client, tr.UpdatedConfigJSON, vc.SecretsJSON, DeliveryPayload{
 			Email: sampleEmailContext(),
@@ -1238,7 +1238,7 @@ func TestJiraTestConnectionAutoDetectionScopedVsClassic(t *testing.T) {
 			t.Fatalf("Deliver(scoped): %v", err)
 		}
 		if createmetaCalls.Load() != 0 {
-			t.Fatalf("Deliver(scoped) with cached labels_supported made %d /createmeta calls, want 0", createmetaCalls.Load())
+			t.Fatalf("Deliver(scoped) with cached scoped labels capability made %d /createmeta calls, want 0", createmetaCalls.Load())
 		}
 		if deliveredHost != "api.atlassian.com" || deliveredPath != "/ex/jira/"+cloudID+"/rest/api/3/issue" {
 			t.Fatalf("scoped Deliver hit %s%s", deliveredHost, deliveredPath)
@@ -1296,8 +1296,8 @@ func TestJiraTestConnectionAutoDetectionScopedVsClassic(t *testing.T) {
 		if err := json.Unmarshal(tr.UpdatedConfigJSON, &updatedCfg); err != nil {
 			t.Fatalf("unmarshal UpdatedConfigJSON: %v", err)
 		}
-		if updatedCfg.LabelsSupported == nil || !*updatedCfg.LabelsSupported {
-			t.Fatalf("UpdatedConfigJSON labels_supported = %v, want *true", updatedCfg.LabelsSupported)
+		if updatedCfg.LabelsSupported != nil {
+			t.Fatalf("UpdatedConfigJSON labels_supported = %v, want nil (must not persist connection-wide boolean)", *updatedCfg.LabelsSupported)
 		}
 
 		createmetaCalls.Store(0)
@@ -1309,7 +1309,7 @@ func TestJiraTestConnectionAutoDetectionScopedVsClassic(t *testing.T) {
 			t.Fatalf("Deliver(classic): %v", err)
 		}
 		if createmetaCalls.Load() != 0 {
-			t.Fatalf("Deliver(classic) with cached labels_supported made %d /createmeta calls, want 0", createmetaCalls.Load())
+			t.Fatalf("Deliver(classic) with cached scoped labels capability made %d /createmeta calls, want 0", createmetaCalls.Load())
 		}
 		if deliveredHost != "acme.atlassian.net" || deliveredPath != "/rest/api/3/issue" {
 			t.Fatalf("classic Deliver hit %s%s", deliveredHost, deliveredPath)

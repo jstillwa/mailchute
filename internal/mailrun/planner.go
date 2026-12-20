@@ -167,15 +167,10 @@ func (e *Executor) ProcessMessage(
 	}
 
 	// Move-rate safety circuit breaker before executing live moves.
-	if isMovePlacement(res.Effects.Placement) && e.moveRates.wouldExceed(user.ID, 1) {
-		if sErr := repo.SetSortingEnabled(ctx, false); sErr != nil {
-			e.logger.Error("mailrun: failed to auto-pause sorting on move-rate breach", "user_id", user.ID, "error", sErr.Error())
+	if isMovePlacement(res.Effects.Placement) {
+		if err := e.checkMoveRateLimit(ctx, repo, user.ID, msg.ID); err != nil {
+			return err
 		}
-		e.logger.Error("mailrun: move-rate circuit breaker tripped (>50 moves in 10m); paused user sorting",
-			"user_id", user.ID,
-			"msg_id", msg.ID,
-		)
-		return ErrMoveRateExceeded
 	}
 
 	// Loop guard: drop Jira/JSM integrations for Atlassian notification emails before rate and cap checks.
@@ -189,22 +184,8 @@ func (e *Executor) ProcessMessage(
 
 	// Integration-rate circuit breaker and per-user pending-delivery cap.
 	if len(res.Effects.Integrations) > 0 {
-		if e.intRates.wouldExceed(user.ID, len(res.Effects.Integrations)) {
-			if sErr := repo.SetSortingEnabled(ctx, false); sErr != nil {
-				e.logger.Error("mailrun: failed to auto-pause sorting on integration-rate breach", "user_id", user.ID, "error", sErr.Error())
-			}
-			e.logger.Error("mailrun: integration-rate circuit breaker tripped; paused user sorting",
-				"user_id", user.ID,
-				"msg_id", msg.ID,
-			)
-			return ErrIntegrationRateExceeded
-		}
-		pending, pErr := repo.CountPendingDeliveries(ctx)
-		if pErr != nil {
-			return pErr
-		}
-		if pending+int64(len(res.Effects.Integrations)) > int64(e.maxPendingDeliveries) {
-			return db.ErrPendingDeliveriesLimit
+		if err := e.checkIntegrationLimits(ctx, repo, user.ID, msg.ID, len(res.Effects.Integrations)); err != nil {
+			return err
 		}
 	}
 

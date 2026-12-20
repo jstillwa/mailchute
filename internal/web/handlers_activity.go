@@ -1,8 +1,10 @@
 package web
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -93,6 +95,7 @@ func (s *Server) handleActivityGet(w http.ResponseWriter, r *http.Request, user 
 		exportQuery.Limit = 1000
 		decisions, err := repo.ListDecisions(r.Context(), exportQuery)
 		if err != nil {
+			logWarn(s.logger, "web: export activity decisions failed", err)
 			http.Error(w, "failed to load activity", http.StatusInternalServerError)
 			return
 		}
@@ -102,6 +105,7 @@ func (s *Server) handleActivityGet(w http.ResponseWriter, r *http.Request, user 
 
 	totalCount, err := repo.CountDecisions(r.Context(), baseQuery)
 	if err != nil {
+		logWarn(s.logger, "web: count activity decisions failed", err)
 		http.Error(w, "failed to load activity", http.StatusInternalServerError)
 		return
 	}
@@ -120,6 +124,7 @@ func (s *Server) handleActivityGet(w http.ResponseWriter, r *http.Request, user 
 	pagedQuery.Offset = offset
 	decisions, err := repo.ListDecisions(r.Context(), pagedQuery)
 	if err != nil {
+		logWarn(s.logger, "web: list activity decisions failed", err)
 		http.Error(w, "failed to load activity", http.StatusInternalServerError)
 		return
 	}
@@ -128,7 +133,10 @@ func (s *Server) handleActivityGet(w http.ResponseWriter, r *http.Request, user 
 	for _, dc := range decisions {
 		decisionIDs = append(decisionIDs, dc.ID)
 	}
-	deliveriesByDec, _ := repo.ListDeliveriesForDecisions(r.Context(), decisionIDs)
+	deliveriesByDec, delErr := repo.ListDeliveriesForDecisions(r.Context(), decisionIDs)
+	if delErr != nil {
+		logWarn(s.logger, "web: list activity deliveries failed", delErr)
+	}
 
 	rows := make([]activityRowVM, 0, len(decisions))
 	hasRestorableLive := false
@@ -329,6 +337,7 @@ func (s *Server) handleActivityRestore(w http.ResponseWriter, r *http.Request, u
 
 	report, err := s.executor.RestoreMoves(r.Context(), user, mailrun.RestoreRequest{DecisionIDs: ids})
 	if err != nil {
+		logWarn(s.logger, "web: restore moves failed", err)
 		http.Redirect(w, r, s.signedRedirectURL(sess, "/activity", nil, "err", "Undo failed: "+err.Error()), http.StatusSeeOther)
 		return
 	}
@@ -339,6 +348,16 @@ func (s *Server) handleActivityRestore(w http.ResponseWriter, r *http.Request, u
 }
 
 func (s *Server) handleActivityCorrect(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
+	s.handleActivityCorrectWithSave(w, r, user, sess, s.db.ForUser(user.ID).SaveDraft)
+}
+
+func (s *Server) handleActivityCorrectWithSave(
+	w http.ResponseWriter,
+	r *http.Request,
+	user db.User,
+	sess db.Session,
+	saveDraft func(ctx context.Context, expectedRevision int64, irJSON []byte, summary string) (int64, error),
+) {
 	sender := strings.TrimSpace(r.FormValue("sender"))
 	folder := strings.TrimSpace(r.FormValue("folder"))
 	if sender == "" || folder == "" {
@@ -348,6 +367,7 @@ func (s *Server) handleActivityCorrect(w http.ResponseWriter, r *http.Request, u
 
 	dr, wf, err := s.ensureDraft(r.Context(), user)
 	if err != nil {
+		logWarn(s.logger, "web: load draft for activity correction failed", err)
 		http.Error(w, "load draft failed", http.StatusInternalServerError)
 		return
 	}
@@ -413,11 +433,17 @@ func (s *Server) handleActivityCorrect(w http.ResponseWriter, r *http.Request, u
 
 	irBytes, err := ir.Marshal(nextWF)
 	if err != nil {
+		logWarn(s.logger, "web: marshal draft for activity correction failed", err)
 		http.Error(w, "marshal draft failed", http.StatusInternalServerError)
 		return
 	}
-	if _, err := s.db.ForUser(user.ID).SaveDraft(r.Context(), dr.Revision, irBytes, "Move & teach: "+sender); err != nil {
-		http.Redirect(w, r, s.signedRedirectURL(sess, "/activity", nil, "err", "Draft changed concurrently; retry."), http.StatusSeeOther)
+	if _, err := saveDraft(r.Context(), dr.Revision, irBytes, "Move & teach: "+sender); err != nil {
+		if errors.Is(err, db.ErrRevisionConflict) {
+			http.Error(w, "draft changed concurrently; retry", http.StatusConflict)
+			return
+		}
+		logWarn(s.logger, "web: save draft for activity correction failed", err)
+		http.Error(w, "could not save draft", http.StatusInternalServerError)
 		return
 	}
 

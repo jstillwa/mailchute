@@ -10,11 +10,13 @@ servers:
 
 proxy:
   ssl: true
+  # In production, keep the UI host (mailchute.example.com) on an internal
+  # VPN/private proxy rather than sharing this public proxy with mailchute-hooks.
   hosts:
     - mailchute.example.com
     - mailchute-hooks.example.com
   healthcheck:
-    path: /health
+    path: /readyz
     interval: 10
     timeout: 5
 
@@ -45,6 +47,8 @@ env:
     COACH_MODEL: anthropic/claude-sonnet-5-5
   secret:
     - SESSION_SECRET
+    # Required in production: standard base64-encoded 32-byte key.
+    - INTEGRATION_ENCRYPTION_KEY
     - OKTA_CLIENT_ID
     - OKTA_CLIENT_SECRET
     - GRAPH_TENANT_ID

@@ -29,21 +29,45 @@ func BuildMarkedText(text string, terms []string) []TextSpan {
 	if text == "" {
 		return nil
 	}
-	re := termPattern(terms)
-	if re == nil {
+	patterns := termPatterns(terms)
+	if len(patterns) == 0 {
 		return []TextSpan{{Text: text}}
 	}
-	matches := re.FindAllStringIndex(text, -1)
-	var merged [][2]int
-	for _, m := range matches {
-		if m[1] <= m[0] {
-			continue
+	var intervals [][2]int
+	for _, re := range patterns {
+		for offset := 0; offset < len(text); {
+			loc := re.FindStringIndex(text[offset:])
+			if loc == nil {
+				break
+			}
+			start := offset + loc[0]
+			end := offset + loc[1]
+			if end > start {
+				intervals = append(intervals, [2]int{start, end})
+			}
+			_, w := utf8.DecodeRuneInString(text[start:])
+			if w <= 0 {
+				break
+			}
+			offset = start + w
 		}
+	}
+	if len(intervals) == 0 {
+		return []TextSpan{{Text: text}}
+	}
+	slices.SortFunc(intervals, func(a, b [2]int) int {
+		if a[0] != b[0] {
+			return a[0] - b[0]
+		}
+		return a[1] - b[1]
+	})
+	var merged [][2]int
+	for _, m := range intervals {
 		if n := len(merged); n > 0 && m[0] <= merged[n-1][1] {
 			merged[n-1][1] = max(merged[n-1][1], m[1])
 			continue
 		}
-		merged = append(merged, [2]int{m[0], m[1]})
+		merged = append(merged, m)
 	}
 	var spans []TextSpan
 	pos := 0
@@ -60,11 +84,13 @@ func BuildMarkedText(text string, terms []string) []TextSpan {
 	return spans
 }
 
-// termPattern compiles terms into one case-insensitive literal alternation,
-// longest first so a longer term wins over its own prefix.
-func termPattern(terms []string) *regexp.Regexp {
+// termPatterns compiles cleaned, deduplicated terms into individual
+// case-insensitive literal matchers so overlapping matches across terms and
+// within a single term can be collected and merged without dropping trailing
+// characters.
+func termPatterns(terms []string) []*regexp.Regexp {
 	seen := map[string]bool{}
-	var clean []string
+	var out []*regexp.Regexp
 	for _, t := range terms {
 		t = strings.TrimSpace(strings.ToValidUTF8(t, ""))
 		if t == "" || utf8.RuneCountInString(t) > maxMarkTermRunes {
@@ -75,24 +101,14 @@ func termPattern(terms []string) *regexp.Regexp {
 			continue
 		}
 		seen[key] = true
-		clean = append(clean, t)
-		if len(clean) == maxMarkTerms {
+		re, err := regexp.Compile(`(?i)` + regexp.QuoteMeta(t))
+		if err != nil {
+			continue
+		}
+		out = append(out, re)
+		if len(out) == maxMarkTerms {
 			break
 		}
 	}
-	if len(clean) == 0 {
-		return nil
-	}
-	slices.SortStableFunc(clean, func(a, b string) int {
-		return utf8.RuneCountInString(b) - utf8.RuneCountInString(a)
-	})
-	quoted := make([]string, len(clean))
-	for i, t := range clean {
-		quoted[i] = regexp.QuoteMeta(t)
-	}
-	re, err := regexp.Compile(`(?i)(?:` + strings.Join(quoted, "|") + `)`)
-	if err != nil {
-		return nil
-	}
-	return re
+	return out
 }

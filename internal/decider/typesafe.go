@@ -147,7 +147,7 @@ func (c *TypeSafeClient) Decide(ctx context.Context, req Request) (Response, err
 	}
 
 	rawAns, ok := wire.Answers[req.Question.Key]
-	if !ok || len(rawAns) == 0 {
+	if !ok || isEmptyOrNullJSON(rawAns) {
 		return Response{}, fmt.Errorf("%w: typesafe_jev response missing answer", ErrTransient)
 	}
 
@@ -280,6 +280,9 @@ func parseJevAnswer(q Question, raw json.RawMessage) (Response, error) {
 		if err := json.Unmarshal(raw, &ans); err != nil {
 			return Response{}, fmt.Errorf("%w: decode score answer", ErrTransient)
 		}
+		if ans.Type != "" && ans.Type != "score" {
+			return Response{}, fmt.Errorf("%w: unexpected score answer type %q", ErrBadRequest, sanitizeIdentifier(ans.Type))
+		}
 		rating, err := scoreToOneBasedRating(ans.Score, ans.Probabilities, len(q.Levels))
 		if err != nil {
 			return Response{}, err
@@ -310,17 +313,17 @@ func scoreToOneBasedRating(score *float64, probs map[string]float64, numLevels i
 	}
 
 	bestIdx := -1
-	bestProb := -1.0
+	bestProb := 0.0
 	for i := 0; i < numLevels; i++ {
 		if p, ok := probs[fmt.Sprintf("%d", i)]; ok && isUnitFloat(p) && p > bestProb {
 			bestProb = p
 			bestIdx = i
 		}
 	}
-	if bestIdx >= 0 {
+	if bestIdx >= 0 && bestProb > 0 {
 		return bestIdx + 1, nil
 	}
-	return 0, fmt.Errorf("%w: missing score value", ErrTransient)
+	return 0, fmt.Errorf("%w: missing or zero score probabilities", ErrTransient)
 }
 
 type jevDetailItem struct {

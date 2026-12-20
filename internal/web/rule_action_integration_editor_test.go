@@ -295,8 +295,20 @@ func TestRuleEditorAll13FieldsSweep(t *testing.T) {
 				lbl := findElement(valuePanel, func(n *html.Node) bool {
 					return n.Data == "label" && hasAttr(n, "data-rule-value-label")
 				})
+				if lbl == nil {
+					t.Fatal("missing [data-rule-value-label] label")
+				}
 				if gotLbl := strings.TrimSpace(nodeText(lbl)); gotLbl != tc.label {
 					t.Fatalf("value label = %q, want %q", gotLbl, tc.label)
+				}
+				valHint := findElement(valuePanel, func(n *html.Node) bool {
+					return n.Data == "span" && hasAttr(n, "data-rule-value-hint")
+				})
+				if valHint == nil {
+					t.Fatal("missing [data-rule-value-hint] span")
+				}
+				if gotHint := strings.TrimSpace(nodeText(valHint)); gotHint != tc.hint {
+					t.Fatalf("value hint = %q, want %q", gotHint, tc.hint)
 				}
 			}
 
@@ -310,14 +322,28 @@ func TestRuleEditorAll13FieldsSweep(t *testing.T) {
 			if hasAttr(groupCtrl, "disabled") != (tc.mode != "from_group") {
 				t.Fatalf("#group-val-n_boss disabled=%v, want %v", hasAttr(groupCtrl, "disabled"), tc.mode != "from_group")
 			}
-			if tc.mode == "from_group" && groupCtrl.Data != "select" {
-				t.Fatalf("expected <select> for from_group when GAL groups exist, got <%s>", groupCtrl.Data)
+			if tc.mode == "from_group" {
+				if groupCtrl.Data != "select" {
+					t.Fatalf("expected <select> for from_group when GAL groups exist, got <%s>", groupCtrl.Data)
+				}
+				groupHint := findElement(groupPanel, func(n *html.Node) bool {
+					return n.Data == "span" && hasHTMLClass(n, "field-hint")
+				})
+				if groupHint == nil {
+					t.Fatal("missing from_group .field-hint span")
+				}
+				if gotHint := strings.TrimSpace(nodeText(groupHint)); gotHint != tc.hint {
+					t.Fatalf("from_group hint = %q, want %q", gotHint, tc.hint)
+				}
 			}
 
 			if tc.mode == "flag" {
 				flagHint := findElement(flagPanel, func(n *html.Node) bool {
 					return n.Data == "p" && hasAttr(n, "data-rule-flag-hint")
 				})
+				if flagHint == nil {
+					t.Fatal("missing [data-rule-flag-hint] paragraph")
+				}
 				if gotHint := strings.TrimSpace(nodeText(flagHint)); gotHint != tc.hint {
 					t.Fatalf("flag hint = %q, want %q", gotHint, tc.hint)
 				}
@@ -354,28 +380,49 @@ func TestActionEditorVisibilityAndFolderClearing(t *testing.T) {
 		v, _ := htmlAttr(n, "data-action-panel")
 		return v == "folder"
 	})
+	if folderPanel == nil {
+		t.Fatal("missing [data-action-panel=folder] for move_folder")
+	}
 	folderInput := findElement(folderPanel, func(n *html.Node) bool {
 		return n.Data == "input"
 	})
+	if folderInput == nil {
+		t.Fatal("missing folder <input> for move_folder")
+	}
 	trackPanel := findElement(doc, func(n *html.Node) bool {
 		v, _ := htmlAttr(n, "data-action-panel")
 		return v == "track_thread"
 	})
+	if trackPanel == nil {
+		t.Fatal("missing [data-action-panel=track_thread] for move_folder")
+	}
+	trackInput := findElement(trackPanel, func(n *html.Node) bool {
+		return n.Data == "input"
+	})
+	if trackInput == nil {
+		t.Fatal("missing track_thread <input> for move_folder")
+	}
 	hintEl := findElement(doc, func(n *html.Node) bool {
 		return hasAttr(n, "data-action-continue-hint")
 	})
+	if hintEl == nil {
+		t.Fatal("missing [data-action-continue-hint] for move_folder")
+	}
 	if hasAttr(folderPanel, "hidden") || hasAttr(folderInput, "disabled") {
 		t.Fatal("folder panel/input must be visible and enabled for move_folder")
 	}
-	if hasAttr(trackPanel, "hidden") {
-		t.Fatal("track_thread must be visible for move_folder")
+	if hasAttr(trackPanel, "hidden") || hasAttr(trackInput, "disabled") {
+		t.Fatal("track_thread panel/input must be visible and enabled for move_folder")
 	}
 	if !strings.Contains(nodeText(hintEl), "STOP") {
 		t.Fatalf("expected STOP hint for move_folder, got %q", nodeText(hintEl))
 	}
 
 	// Switch to archive -> clears stale folder and hides/disables folder input.
-	dr, _ = repo.Draft(ctx)
+	dr, err := repo.Draft(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	archRec := doUIFormPost(srv, "/draft/nodes/n_act_boss", cookie, csrfTok, url.Values{
 		"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
 		"title":          {"Archive Boss"},
@@ -385,8 +432,14 @@ func TestActionEditorVisibilityAndFolderClearing(t *testing.T) {
 	if archRec.Code != http.StatusOK {
 		t.Fatalf("save archive failed: %d", archRec.Code)
 	}
-	dr, _ = repo.Draft(ctx)
-	wf, _ := ir.Parse(dr.IRJSON)
+	dr, err = repo.Draft(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wf, err := ir.Parse(dr.IRJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if wf.Nodes["n_act_boss"].Action.Folder != "" {
 		t.Fatalf("expected stale folder cleared on archive, got %q", wf.Nodes["n_act_boss"].Action.Folder)
 	}
@@ -395,35 +448,66 @@ func TestActionEditorVisibilityAndFolderClearing(t *testing.T) {
 		v, _ := htmlAttr(n, "data-action-panel")
 		return v == "folder"
 	})
+	if archFolderPanel == nil {
+		t.Fatal("missing [data-action-panel=folder] for archive")
+	}
 	archFolderInput := findElement(archFolderPanel, func(n *html.Node) bool {
 		return n.Data == "input"
 	})
+	if archFolderInput == nil {
+		t.Fatal("missing folder <input> for archive")
+	}
 	if !hasAttr(archFolderPanel, "hidden") || !hasAttr(archFolderInput, "disabled") {
 		t.Fatal("folder panel/input must be hidden and disabled for archive")
 	}
 
-	// Switch to none -> hides/disables track_thread and shows auto-continue hint.
-	dr, _ = repo.Draft(ctx)
+	// Switch to none -> forces TrackThread=false & ContinueNext=true, hides/disables track_thread, and shows auto-continue hint.
+	dr, err = repo.Draft(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	noneRec := doUIFormPost(srv, "/draft/nodes/n_act_boss", cookie, csrfTok, url.Values{
 		"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
 		"title":          {"Tag Only"},
 		"placement":      {"none"},
 		"category":       {"VIP"},
+		"track_thread":   {"1"},
 	}, true)
 	if noneRec.Code != http.StatusOK {
 		t.Fatalf("save none failed: %d", noneRec.Code)
+	}
+	dr, err = repo.Draft(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wf, err = ir.Parse(dr.IRJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noneAct := wf.Nodes["n_act_boss"].Action
+	if noneAct == nil || noneAct.Placement != ir.PlacementNone || noneAct.TrackThread || !noneAct.ContinueNext {
+		t.Fatalf("saved placement=none action = %+v, want Placement=none TrackThread=false ContinueNext=true", noneAct)
 	}
 	noneDoc := parseHTMLDoc(t, noneRec.Body.String())
 	noneTrackPanel := findElement(noneDoc, func(n *html.Node) bool {
 		v, _ := htmlAttr(n, "data-action-panel")
 		return v == "track_thread"
 	})
+	if noneTrackPanel == nil {
+		t.Fatal("missing [data-action-panel=track_thread] for placement=none")
+	}
 	noneTrackInput := findElement(noneTrackPanel, func(n *html.Node) bool {
 		return n.Data == "input"
 	})
+	if noneTrackInput == nil {
+		t.Fatal("missing track_thread <input> for placement=none")
+	}
 	noneHint := findElement(noneDoc, func(n *html.Node) bool {
 		return hasAttr(n, "data-action-continue-hint")
 	})
+	if noneHint == nil {
+		t.Fatal("missing [data-action-continue-hint] for placement=none")
+	}
 	if !hasAttr(noneTrackPanel, "hidden") || !hasAttr(noneTrackInput, "disabled") {
 		t.Fatal("track_thread must be hidden and disabled for placement=none")
 	}

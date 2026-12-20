@@ -132,7 +132,7 @@ func (c *GoogleClient) Decide(ctx context.Context, req Request) (Response, error
 	}
 
 	if wire.PromptFeedback != nil && strings.TrimSpace(wire.PromptFeedback.BlockReason) != "" {
-		if len(wire.Answers) == 0 || len(wire.Answers[req.Question.Key]) == 0 {
+		if len(wire.Answers) == 0 || isEmptyOrNullJSON(wire.Answers[req.Question.Key]) {
 			return Response{}, fmt.Errorf(
 				"%w: google_decisions block_reason=%s",
 				ErrSafetyBlocked,
@@ -142,7 +142,7 @@ func (c *GoogleClient) Decide(ctx context.Context, req Request) (Response, error
 	}
 
 	rawAns, ok := wire.Answers[req.Question.Key]
-	if !ok || len(rawAns) == 0 {
+	if !ok || isEmptyOrNullJSON(rawAns) {
 		return Response{}, fmt.Errorf("%w: google_decisions response missing answer", ErrTransient)
 	}
 
@@ -265,6 +265,9 @@ func parseGeminiAnswer(q Question, raw json.RawMessage) (Response, error) {
 		if err := json.Unmarshal(raw, &ans); err != nil {
 			return Response{}, fmt.Errorf("%w: decode score answer", ErrTransient)
 		}
+		if ans.Type != "" && ans.Type != "score" {
+			return Response{}, fmt.Errorf("%w: unexpected score answer type %q", ErrBadRequest, sanitizeIdentifier(ans.Type))
+		}
 		rating, err := scoreToOneBasedRating(ans.Score, ans.Probabilities, len(q.Levels))
 		if err != nil {
 			return Response{}, err
@@ -333,8 +336,6 @@ func classifyGoogleError(status int, _ http.Header, body []byte) (bool, error) {
 	var baseErr error
 	retry := false
 	switch {
-	case isSafety:
-		baseErr = ErrSafetyBlocked
 	case isAuth:
 		baseErr = ErrAuth
 	case status == statusTooManyRequests || status == statusSiteOverloaded:
@@ -343,6 +344,8 @@ func classifyGoogleError(status int, _ http.Header, body []byte) (bool, error) {
 	case status >= 500 && status <= 599:
 		baseErr = ErrTransient
 		retry = true
+	case isSafety:
+		baseErr = ErrSafetyBlocked
 	case status >= 400 && status <= 499:
 		baseErr = ErrBadRequest
 	default:

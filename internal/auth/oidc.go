@@ -35,6 +35,7 @@ var (
 	ErrIdentityMismatch = errors.New("auth: immutable directory identity mismatch")
 	ErrInvalidAuthState = errors.New("auth: invalid OIDC login state")
 	ErrOIDCFailed       = errors.New("auth: OIDC verification failed")
+	ErrOIDCUpstream     = errors.New("auth: OIDC upstream unavailable")
 	ErrUnsafeRedirect   = errors.New("auth: unsafe redirect target")
 )
 
@@ -270,6 +271,8 @@ func (o *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid login state", http.StatusBadRequest)
 		case errors.Is(err, ErrIdentityMismatch):
 			http.Error(w, "directory identity mismatch", http.StatusForbidden)
+		case errors.Is(err, ErrOIDCUpstream):
+			http.Error(w, "identity provider unavailable", http.StatusBadGateway)
 		default:
 			http.Error(w, "authentication failed", http.StatusUnauthorized)
 		}
@@ -283,23 +286,27 @@ func (o *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 // can inspect typed errors directly.
 func (o *OIDCHandler) CompleteCallback(ctx context.Context, w http.ResponseWriter, r *http.Request) (string, error) {
 	stateCookie, err := r.Cookie(o.stateCookieName())
-	o.sessions.clearCookie(w, o.stateCookieName())
 	if err != nil || strings.TrimSpace(stateCookie.Value) == "" {
 		return "", ErrInvalidAuthState
 	}
 
 	pending, err := o.decodePendingState(stateCookie.Value)
 	if err != nil {
+		o.sessions.clearCookie(w, o.stateCookieName())
 		return "", ErrInvalidAuthState
 	}
 
 	q := r.URL.Query()
-	if q.Get("error") != "" {
-		return "", ErrOIDCFailed
-	}
 	gotState := q.Get("state")
 	if gotState == "" || subtle.ConstantTimeCompare([]byte(gotState), []byte(pending.State)) != 1 {
 		return "", ErrInvalidAuthState
+	}
+
+	// Consume the one-time pending state cookie only after the callback state matches.
+	o.sessions.clearCookie(w, o.stateCookieName())
+
+	if q.Get("error") != "" {
+		return "", ErrOIDCFailed
 	}
 
 	code := strings.TrimSpace(q.Get("code"))
@@ -339,27 +346,30 @@ func (o *OIDCHandler) CompleteCallback(ctx context.Context, w http.ResponseWrite
 
 	// Fallback to UserInfo when groups (or profile attributes) are omitted from the ID token.
 	if len(claims.Groups) == 0 || (claims.Email == "" && claims.PreferredUsername == "") {
-		if ui, uiErr := o.provider.UserInfo(oidcCtx, oauth2.StaticTokenSource(oauthToken)); uiErr == nil {
-			var uiClaims struct {
-				Email             string   `json:"email"`
-				PreferredUsername string   `json:"preferred_username"`
-				Name              string   `json:"name"`
-				Groups            []string `json:"groups"`
-			}
-			if ui.Claims(&uiClaims) == nil {
-				if len(claims.Groups) == 0 {
-					claims.Groups = uiClaims.Groups
-				}
-				if claims.Email == "" {
-					claims.Email = uiClaims.Email
-				}
-				if claims.PreferredUsername == "" {
-					claims.PreferredUsername = uiClaims.PreferredUsername
-				}
-				if claims.Name == "" {
-					claims.Name = uiClaims.Name
-				}
-			}
+		ui, uiErr := o.provider.UserInfo(oidcCtx, oauth2.StaticTokenSource(oauthToken))
+		if uiErr != nil {
+			return "", fmt.Errorf("%w: userinfo request: %w", ErrOIDCUpstream, uiErr)
+		}
+		var uiClaims struct {
+			Email             string   `json:"email"`
+			PreferredUsername string   `json:"preferred_username"`
+			Name              string   `json:"name"`
+			Groups            []string `json:"groups"`
+		}
+		if cErr := ui.Claims(&uiClaims); cErr != nil {
+			return "", fmt.Errorf("%w: decode userinfo claims: %w", ErrOIDCUpstream, cErr)
+		}
+		if len(claims.Groups) == 0 {
+			claims.Groups = uiClaims.Groups
+		}
+		if claims.Email == "" {
+			claims.Email = uiClaims.Email
+		}
+		if claims.PreferredUsername == "" {
+			claims.PreferredUsername = uiClaims.PreferredUsername
+		}
+		if claims.Name == "" {
+			claims.Name = uiClaims.Name
 		}
 	}
 

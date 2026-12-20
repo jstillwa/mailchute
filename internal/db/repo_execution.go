@@ -205,6 +205,39 @@ func (r *UserRepo) UpdateIntent(ctx context.Context, immutableMsgID string, work
 	return wrap("update intent", err)
 }
 
+// UpdateIntentPlannedEffects updates planned_effects_json on an open planned or
+// moving intent (for example, persisting a refreshed destination folder ID
+// before retrying a Graph move).
+func (r *UserRepo) UpdateIntentPlannedEffects(ctx context.Context, immutableMsgID string, workflowVersionID int64, plannedEffectsJSON []byte) error {
+	if err := r.check(); err != nil {
+		return err
+	}
+	err := r.d.withTx(ctx, func(tx *sql.Tx) error {
+		var cur string
+		err := tx.QueryRowContext(ctx, `SELECT status FROM execution_intents
+			WHERE user_id = ? AND immutable_msg_id = ? AND workflow_version_id = ?`,
+			r.userID, immutableMsgID, workflowVersionID).Scan(&cur)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		curStatus := IntentStatus(cur)
+		if curStatus != IntentPlanned && curStatus != IntentMoving {
+			return fmt.Errorf("%w: cannot update planned effects in status %s", ErrInvalidTransition, curStatus)
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE execution_intents SET planned_effects_json = ?, updated_at = ?
+			WHERE user_id = ? AND immutable_msg_id = ? AND workflow_version_id = ? AND status = ?`,
+			jsonOr(plannedEffectsJSON, "{}"), r.d.now().UnixMilli(), r.userID, immutableMsgID, workflowVersionID, cur)
+		if err != nil {
+			return err
+		}
+		return requireRow(res)
+	})
+	return wrap("update intent planned effects", err)
+}
+
 // CompleteIntentInput carries the atomic writes performed when a live
 // execution intent finishes.
 type CompleteIntentInput struct {

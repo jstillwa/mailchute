@@ -2,7 +2,9 @@ package graph
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 )
@@ -69,6 +71,7 @@ func (c *Client) ListGALGroupsWithMembers(ctx context.Context) ([]GALDirectoryGr
 	nextURL := c.endpointURL("/v1.0/groups?$filter=mailEnabled%20eq%20true%20or%20securityEnabled%20eq%20true&$select=" + galGroupsSelect + "&$top=100")
 	var groups []GALDirectoryGroup
 
+	completed := false
 	for page := 0; page < maxPaginationPages; page++ {
 		var resp struct {
 			Value []struct {
@@ -93,6 +96,7 @@ func (c *Client) ListGALGroupsWithMembers(ctx context.Context) ([]GALDirectoryGr
 			})
 		}
 		if strings.TrimSpace(resp.NextLink) == "" {
+			completed = true
 			break
 		}
 		if _, err := c.validateGraphURL(resp.NextLink); err != nil {
@@ -100,16 +104,34 @@ func (c *Client) ListGALGroupsWithMembers(ctx context.Context) ([]GALDirectoryGr
 		}
 		nextURL = resp.NextLink
 	}
+	if !completed {
+		return nil, nil, fmt.Errorf("graph: ListGALGroupsWithMembers exceeded %d pagination pages", maxPaginationPages)
+	}
 
+	keptGroups := make([]GALDirectoryGroup, 0, len(groups))
 	members := make(map[string][]string, len(groups))
 	for _, g := range groups {
-		mems, err := c.listGroupMemberEmails(ctx, g.ID)
-		if err != nil {
+		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
+		mems, err := c.listGroupMemberEmails(ctx, g.ID)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, nil, ctx.Err()
+			}
+			if errors.Is(err, ErrUntrustedGraphURL) || errors.Is(err, ErrUnexpectedRedirect) || errors.Is(err, ErrForbiddenEntraRole) {
+				return nil, nil, err
+			}
+			slog.Warn("graph: skipping GAL group after member list failure",
+				"group_id", sanitizeIdentifier(g.ID),
+				"error", err.Error(),
+			)
+			continue
+		}
+		keptGroups = append(keptGroups, g)
 		members[g.ID] = mems
 	}
-	return groups, members, nil
+	return keptGroups, members, nil
 }
 
 func (c *Client) listGroupMemberEmails(ctx context.Context, groupID string) ([]string, error) {

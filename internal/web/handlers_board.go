@@ -21,8 +21,17 @@ import (
 	"github.com/jstillwa/mailchute/internal/ir"
 )
 
+type draftStore interface {
+	Draft(ctx context.Context) (db.Draft, error)
+	SaveDraft(ctx context.Context, expectedRevision int64, irJSON []byte, summary string) (int64, error)
+	SetDraftDeck(ctx context.Context, deckJSON []byte) error
+}
+
 func (s *Server) ensureDraft(ctx context.Context, user db.User) (db.Draft, *ir.Workflow, error) {
-	repo := s.db.ForUser(user.ID)
+	return s.ensureDraftWithStore(ctx, user, s.db.ForUser(user.ID))
+}
+
+func (s *Server) ensureDraftWithStore(ctx context.Context, user db.User, repo draftStore) (db.Draft, *ir.Workflow, error) {
 	dr, err := repo.Draft(ctx)
 	if errors.Is(err, db.ErrNotFound) {
 		wf, tErr := ir.Template("boss_jev")
@@ -33,18 +42,27 @@ func (s *Server) ensureDraft(ctx context.Context, user db.User) (db.Draft, *ir.W
 		if mErr != nil {
 			return db.Draft{}, nil, mErr
 		}
-		if _, sErr := repo.SaveDraft(ctx, 0, irBytes, "Starter workflow"); sErr != nil && !errors.Is(sErr, db.ErrRevisionConflict) {
+		_, sErr := repo.SaveDraft(ctx, 0, irBytes, "Starter workflow")
+		lostRace := errors.Is(sErr, db.ErrRevisionConflict)
+		if sErr != nil && !lostRace {
 			return db.Draft{}, nil, sErr
 		}
 		dr, err = repo.Draft(ctx)
 		if err != nil {
 			return db.Draft{}, nil, err
 		}
-		if len(dr.DeckJSON) == 0 && s.coach != nil {
+		wf, err = ir.Parse(dr.IRJSON)
+		if err != nil {
+			return db.Draft{}, nil, err
+		}
+		if !lostRace && len(dr.DeckJSON) == 0 && s.coach != nil {
 			if emails, gErr := s.coach.GenerateSampleDeck(ctx, user.ID, wf); gErr == nil && len(emails) > 0 {
 				deckBytes, _ := json.Marshal(storedDeckState{Emails: emails, Landings: map[string]string{}})
-				_ = repo.SetDraftDeck(ctx, deckBytes)
-				dr.DeckJSON = deckBytes
+				if dErr := repo.SetDraftDeck(ctx, deckBytes); dErr != nil {
+					logWarn(s.logger, "web: save starter deck failed", dErr)
+				} else {
+					dr.DeckJSON = deckBytes
+				}
 			}
 		}
 		return dr, wf, nil
@@ -145,7 +163,10 @@ func (s *Server) buildBoardViewModel(
 		}
 	}
 
-	versions, _ := repo.ListVersions(ctx)
+	versions, vErr := repo.ListVersions(ctx)
+	if vErr != nil {
+		logWarn(s.logger, "web: list workflow versions failed", vErr)
+	}
 	var activeVer *db.WorkflowVersion
 	var prevVer *db.WorkflowVersion
 	hasUnpublished := true
@@ -161,7 +182,10 @@ func (s *Server) buildBoardViewModel(
 		}
 	}
 
-	hist, _ := repo.DraftHistory(ctx)
+	hist, hErr := repo.DraftHistory(ctx)
+	if hErr != nil {
+		logWarn(s.logger, "web: list draft history failed", hErr)
+	}
 	editID := opts.EditID
 	csrfTok := s.sessions.CSRFToken(sess)
 
@@ -252,8 +276,14 @@ func (s *Server) buildBoardViewModel(
 	warnings := ir.PublishWarnings(wf)
 	draftIssues := extractAllProblemMessages(ir.Validate(wf))
 	connWarnings := s.activeWorkflowConnectionWarnings(ctx, repo, activeVer)
-	userConns, _ := repo.ListConnections(ctx)
-	galSummary, _ := s.db.ListGALSummary(ctx)
+	userConns, cErr := repo.ListConnections(ctx)
+	if cErr != nil {
+		logWarn(s.logger, "web: list connections failed", cErr)
+	}
+	galSummary, gErr := s.db.ListGALSummary(ctx)
+	if gErr != nil {
+		logWarn(s.logger, "web: list GAL summary failed", gErr)
+	}
 	assistantOpen := r.URL.Query().Get("assistant") == "open"
 	chuteOpen := opts.ChuteOpen || opts.Drop || opts.Step > 0 || opts.ChuteErrMsg != "" ||
 		r.URL.Query().Get("chute") == "open" || r.URL.Query().Get("drop") == "1" || r.URL.Query().Get("step") != ""
@@ -481,6 +511,21 @@ func (s *Server) saveDraftOrConflict(
 	opts boardRenderOpts,
 	redirectTarget string,
 ) {
+	s.saveDraftOrConflictThen(w, r, user, sess, expectedRev, nextWF, summary, opts, redirectTarget, nil)
+}
+
+func (s *Server) saveDraftOrConflictThen(
+	w http.ResponseWriter,
+	r *http.Request,
+	user db.User,
+	sess db.Session,
+	expectedRev int64,
+	nextWF *ir.Workflow,
+	summary string,
+	opts boardRenderOpts,
+	redirectTarget string,
+	onSaved func(),
+) {
 	renderErr := func(status int, msg string) {
 		editID := ir.NodeID(strings.TrimSpace(r.URL.Query().Get("edit")))
 		if opts.EditID != "" {
@@ -503,8 +548,12 @@ func (s *Server) saveDraftOrConflict(
 			renderErr(http.StatusConflict, "Another tab updated your draft — reloaded the latest version.")
 			return
 		}
+		logWarn(s.logger, "web: save draft failed", err)
 		renderErr(http.StatusInternalServerError, "Could not save draft.")
 		return
+	}
+	if onSaved != nil {
+		onSaved()
 	}
 	s.respondBoardSuccess(w, r, user, sess, opts, redirectTarget)
 }
@@ -530,16 +579,20 @@ func (s *Server) handleTemplateLoad(w http.ResponseWriter, r *http.Request, user
 		return
 	}
 	target := s.signedRedirectURL(sess, "/", url.Values{"tpl": {tplID}}, "toast", "Loaded template "+tplID)
-	_ = s.db.ForUser(user.ID).SetPendingCoach(r.Context(), nil)
-	s.saveDraftOrConflict(w, r, user, sess, expectedRev, wf, "Load template "+tplID, boardRenderOpts{
+	s.saveDraftOrConflictThen(w, r, user, sess, expectedRev, wf, "Load template "+tplID, boardRenderOpts{
 		Tpl:   tplID,
 		Toast: "Loaded template " + tplID,
-	}, target)
+	}, target, func() {
+		if err := s.db.ForUser(user.ID).SetPendingCoach(r.Context(), nil); err != nil {
+			logWarn(s.logger, "web: clear pending coach after template load failed", err)
+		}
+	})
 }
 
 func (s *Server) handleNodeAdd(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
 	dr, wf, err := s.ensureDraft(r.Context(), user)
 	if err != nil {
+		logWarn(s.logger, "web: load draft failed", err)
 		http.Error(w, "load draft failed", http.StatusInternalServerError)
 		return
 	}
@@ -583,6 +636,7 @@ func (s *Server) handleNodeAdd(w http.ResponseWriter, r *http.Request, user db.U
 func (s *Server) handleNodeInsertBefore(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
 	_, wf, err := s.ensureDraft(r.Context(), user)
 	if err != nil {
+		logWarn(s.logger, "web: load draft failed", err)
 		http.Error(w, "load draft failed", http.StatusInternalServerError)
 		return
 	}
@@ -621,6 +675,7 @@ func (s *Server) handleNodeInsertBefore(w http.ResponseWriter, r *http.Request, 
 func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
 	_, wf, err := s.ensureDraft(r.Context(), user)
 	if err != nil {
+		logWarn(s.logger, "web: load draft failed", err)
 		http.Error(w, "load draft failed", http.StatusInternalServerError)
 		return
 	}
@@ -803,7 +858,15 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 			errMsg := ""
 			if connID != "" {
 				conn, cErr := s.db.ForUser(user.ID).GetConnection(r.Context(), connID)
-				if cErr != nil || conn.Status == db.ConnDeleted {
+				if cErr != nil && !errors.Is(cErr, db.ErrNotFound) {
+					logWarn(s.logger, "web: load connection for jira refresh failed", cErr)
+					status = http.StatusInternalServerError
+					errMsg = "Could not load selected integration connection."
+					ovJira = &jiraEditorVM{
+						NodeID:      string(nodeID),
+						ErrorNotice: errMsg,
+					}
+				} else if cErr != nil || conn.Status == db.ConnDeleted {
 					ovJira = &jiraEditorVM{
 						NodeID:      string(nodeID),
 						ErrorNotice: "Selected connection was not found or has been deleted.",
@@ -861,6 +924,16 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 			return
 		}
 		conn, cErr := s.db.ForUser(user.ID).GetConnection(r.Context(), connID)
+		if cErr != nil && !errors.Is(cErr, db.ErrNotFound) {
+			logWarn(s.logger, "web: load connection for node update failed", cErr)
+			s.renderBoardView(w, r, user, sess, boardRenderOpts{
+				Status:     http.StatusInternalServerError,
+				ErrMsg:     "Could not load selected integration connection.",
+				EditID:     nodeID,
+				OverrideWF: makeOverride(),
+			})
+			return
+		}
 		if cErr != nil || conn.Status == db.ConnDeleted {
 			s.renderBoardView(w, r, user, sess, boardRenderOpts{
 				Status:      http.StatusUnprocessableEntity,
@@ -1115,6 +1188,7 @@ func extractNodeFieldErrors(err error, nodeID ir.NodeID) map[string]string {
 func (s *Server) handleNodeBuckets(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
 	_, wf, err := s.ensureDraft(r.Context(), user)
 	if err != nil {
+		logWarn(s.logger, "web: load draft failed", err)
 		http.Error(w, "load draft failed", http.StatusInternalServerError)
 		return
 	}
@@ -1160,6 +1234,7 @@ func (s *Server) handleNodeBuckets(w http.ResponseWriter, r *http.Request, user 
 func (s *Server) handleNodeAndBranches(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
 	_, wf, err := s.ensureDraft(r.Context(), user)
 	if err != nil {
+		logWarn(s.logger, "web: load draft failed", err)
 		http.Error(w, "load draft failed", http.StatusInternalServerError)
 		return
 	}
@@ -1216,6 +1291,7 @@ func (s *Server) handleNodeImprove(w http.ResponseWriter, r *http.Request, user 
 	}
 	dr, wf, err := s.ensureDraft(r.Context(), user)
 	if err != nil {
+		logWarn(s.logger, "web: load draft failed", err)
 		http.Error(w, "load draft failed", http.StatusInternalServerError)
 		return
 	}
@@ -1236,6 +1312,7 @@ func (s *Server) handleNodeImprove(w http.ResponseWriter, r *http.Request, user 
 		return
 	}
 	if err := s.db.ForUser(user.ID).SetPendingCoach(r.Context(), pcBytes); err != nil {
+		logWarn(s.logger, "web: save coach proposal failed", err)
 		http.Error(w, "save coach proposal failed", http.StatusInternalServerError)
 		return
 	}
@@ -1257,6 +1334,7 @@ func pendingCoachDigest(raw []byte) string {
 func (s *Server) handleNodeImproveApply(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
 	dr, wf, err := s.ensureDraft(r.Context(), user)
 	if err != nil {
+		logWarn(s.logger, "web: load draft failed", err)
 		http.Error(w, "load draft failed", http.StatusInternalServerError)
 		return
 	}
@@ -1301,6 +1379,7 @@ func (s *Server) handleNodeImproveApply(w http.ResponseWriter, r *http.Request, 
 			})
 			return
 		}
+		logWarn(s.logger, "web: apply coach proposal failed", err)
 		s.renderBoardView(w, r, user, sess, boardRenderOpts{
 			Status: http.StatusInternalServerError,
 			ErrMsg: "Could not apply coach suggestions.",
@@ -1319,6 +1398,7 @@ func (s *Server) handleNodeImproveApply(w http.ResponseWriter, r *http.Request, 
 func (s *Server) handleNodeDelete(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
 	_, wf, err := s.ensureDraft(r.Context(), user)
 	if err != nil {
+		logWarn(s.logger, "web: load draft failed", err)
 		http.Error(w, "load draft failed", http.StatusInternalServerError)
 		return
 	}
@@ -1345,6 +1425,7 @@ func (s *Server) handleNodeDelete(w http.ResponseWriter, r *http.Request, user d
 			})
 			return
 		}
+		logWarn(s.logger, "web: delete step save draft failed", err)
 		s.renderBoardView(w, r, user, sess, boardRenderOpts{
 			Status: http.StatusInternalServerError,
 			ErrMsg: "Could not save draft.",
@@ -1369,16 +1450,20 @@ func (s *Server) handleDraftUndo(w http.ResponseWriter, r *http.Request, user db
 			s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{Toast: "Nothing to undo"}, s.signedRedirectURL(sess, "/", nil, "toast", "Nothing to undo"))
 			return
 		}
+		logWarn(s.logger, "web: undo draft failed", err)
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusInternalServerError, "", "Undo failed.", "")
 		return
 	}
-	_ = repo.SetPendingCoach(r.Context(), nil)
+	if err := repo.SetPendingCoach(r.Context(), nil); err != nil {
+		logWarn(s.logger, "web: clear pending coach after undo failed", err)
+	}
 	s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{Toast: "Undid last change"}, s.signedRedirectURL(sess, "/", nil, "toast", "Undid last change"))
 }
 
 func (s *Server) handleWorkflowPublish(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
 	dr, wf, err := s.ensureDraft(r.Context(), user)
 	if err != nil {
+		logWarn(s.logger, "web: load draft failed", err)
 		http.Error(w, "load draft failed", http.StatusInternalServerError)
 		return
 	}
@@ -1407,6 +1492,7 @@ func (s *Server) handleWorkflowPublish(w http.ResponseWriter, r *http.Request, u
 			s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", "Workflow references a missing or deleted integration connection.", "")
 			return
 		}
+		logWarn(s.logger, "web: publish draft failed", err)
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusInternalServerError, "", "Publish failed.", "")
 		return
 	}
@@ -1449,7 +1535,12 @@ func (s *Server) handleWorkflowRevert(w http.ResponseWriter, r *http.Request, us
 			s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", "That version references a deleted or unavailable integration connection.", "")
 			return
 		}
-		s.renderBoardWithStatus(w, r, user, sess, http.StatusNotFound, "", "Workflow version not found.", "")
+		if errors.Is(err, db.ErrNotFound) {
+			s.renderBoardWithStatus(w, r, user, sess, http.StatusNotFound, "", "Workflow version not found.", "")
+			return
+		}
+		logWarn(s.logger, "web: revert workflow version failed", err)
+		s.renderBoardWithStatus(w, r, user, sess, http.StatusInternalServerError, "", "Could not revert workflow version.", "")
 		return
 	}
 	rq := url.Values{
@@ -1473,6 +1564,7 @@ func (s *Server) handleWorkflowToggle(w http.ResponseWriter, r *http.Request, us
 	switch field {
 	case "sorting_enabled":
 		if err := repo.SetSortingEnabled(r.Context(), val); err != nil {
+			logWarn(s.logger, "web: update sorting status failed", err)
 			http.Error(w, "update sorting status failed", http.StatusInternalServerError)
 			return
 		}
@@ -1486,6 +1578,7 @@ func (s *Server) handleWorkflowToggle(w http.ResponseWriter, r *http.Request, us
 		}
 	case "dry_run_only":
 		if err := repo.SetDryRunOnly(r.Context(), val); err != nil {
+			logWarn(s.logger, "web: update practice mode failed", err)
 			http.Error(w, "update practice mode failed", http.StatusInternalServerError)
 			return
 		}
@@ -1630,6 +1723,7 @@ func (s *Server) verifyWorkflowConnections(ctx context.Context, userID string, r
 	}
 	conns, err := repo.ListConnectionsByIDs(ctx, ids)
 	if err != nil {
+		logWarn(s.logger, "web: verify workflow connections failed", err)
 		return errors.New("could not verify integration connections")
 	}
 	byID := make(map[string]db.IntegrationConnection, len(conns))

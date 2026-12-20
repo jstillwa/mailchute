@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -96,24 +97,34 @@ func TestBifrostImproveNodeValidAndStrictGates(t *testing.T) {
 
 			var req chatCompletionRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				t.Fatalf("decode request: %v", err)
+				t.Errorf("decode request: %v", err)
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
 			}
 			if req.Model != "anthropic/claude-sonnet-5-5" {
 				t.Errorf("model = %q", req.Model)
 			}
 			if len(req.Messages) != 2 {
-				t.Fatalf("expected 2 messages, got %d", len(req.Messages))
+				t.Errorf("expected 2 messages, got %d", len(req.Messages))
+				http.Error(w, "bad messages", http.StatusBadRequest)
+				return
 			}
 			userJSON := req.Messages[1].Content
 			if strings.Contains(userJSON, "n_boss") || strings.Contains(userJSON, "ir_version") {
-				t.Fatalf("ImproveNode must send ONLY the single decider node, got %s", userJSON)
+				t.Errorf("ImproveNode must send ONLY the single decider node, got %s", userJSON)
+				http.Error(w, "unexpected workflow payload", http.StatusBadRequest)
+				return
 			}
 			var sent ir.Node
 			if err := json.Unmarshal([]byte(userJSON), &sent); err != nil {
-				t.Fatalf("sent node JSON invalid: %v", err)
+				t.Errorf("sent node JSON invalid: %v", err)
+				http.Error(w, "invalid node json", http.StatusBadRequest)
+				return
 			}
 			if sent.ID != "n_dec_main" || sent.Type != ir.TypeDecider {
-				t.Fatalf("unexpected sent node: %+v", sent)
+				t.Errorf("unexpected sent node: %+v", sent)
+				http.Error(w, "unexpected node", http.StatusBadRequest)
+				return
 			}
 
 			improved := origNode.Clone()
@@ -173,29 +184,61 @@ func TestBifrostImproveNodeValidAndStrictGates(t *testing.T) {
 	})
 
 	t.Run("rejects unknown fields in wrapper and node", func(t *testing.T) {
-		for _, content := range []string{
-			`{"improved_node":{"id":"n_dec_main","type":"decider","mode":"choice","title":"X","caution":"balanced","buckets":[],"other_next_id":"n_act_other"},"notes":[],"extra":123}`,
-			`{"improved_node":{"id":"n_dec_main","type":"decider","mode":"choice","title":"X","caution":"balanced","buckets":[],"other_next_id":"n_act_other","sneaky":"field"},"notes":[]}`,
+		validNodeBytes, err := json.Marshal(origNode)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var nodeMap map[string]any
+		if err := json.Unmarshal(validNodeBytes, &nodeMap); err != nil {
+			t.Fatal(err)
+		}
+		nodeMap["sneaky"] = "field"
+		nodeWithUnknownBytes, err := json.Marshal(map[string]any{
+			"improved_node": nodeMap,
+			"notes":         []string{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrapperWithUnknownBytes, err := json.Marshal(map[string]any{
+			"improved_node": json.RawMessage(validNodeBytes),
+			"notes":         []string{},
+			"extra":         123,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, tc := range []struct {
+			name    string
+			content string
+		}{
+			{"wrapper_unknown_field", string(wrapperWithUnknownBytes)},
+			{"node_unknown_field", string(nodeWithUnknownBytes)},
 		} {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"choices": []map[string]any{{"message": map[string]any{"content": content}}},
-				})
-			}))
-			b, _ := NewBifrost(BifrostConfig{BaseURL: srv.URL, APIKey: "k"})
-			_, err := b.ImproveNode(context.Background(), "u1", wf, "n_dec_main")
-			srv.Close()
-			if !errors.Is(err, ErrBadProposal) {
-				t.Fatalf("expected ErrBadProposal for unknown fields, got %v", err)
-			}
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"choices": []map[string]any{{"message": map[string]any{"content": tc.content}}},
+					})
+				}))
+				defer srv.Close()
+
+				b, _ := NewBifrost(BifrostConfig{BaseURL: srv.URL, APIKey: "k"})
+				_, err := b.ImproveNode(context.Background(), "u1", wf, "n_dec_main")
+				if !errors.Is(err, ErrBadProposal) || !strings.Contains(err.Error(), "unknown field") {
+					t.Fatalf("expected ErrBadProposal mentioning unknown field, got %v", err)
+				}
+			})
 		}
 	})
 
 	t.Run("enforces ir.Validate gate", func(t *testing.T) {
-		// Valid node type & schema fields, but invalid under ir.Validate (only 1 bucket & missing other_next_id).
+		// Passes strict JSON decoding, type/mode/ID checks, and bucket count/ID
+		// matching, then fails specifically inside ir.Validate(candidate) because
+		// a merged bucket description is blank.
 		bad := origNode.Clone()
-		bad.Decider.Buckets = bad.Decider.Buckets[:1]
-		bad.Decider.OtherNextID = ""
+		bad.Decider.Buckets[0].Description = ""
 		contentBytes, _ := json.Marshal(map[string]any{
 			"improved_node": bad,
 			"notes":         []string{"broke invariants"},
@@ -210,8 +253,8 @@ func TestBifrostImproveNodeValidAndStrictGates(t *testing.T) {
 
 		b, _ := NewBifrost(BifrostConfig{BaseURL: srv.URL, APIKey: "k"})
 		_, err := b.ImproveNode(context.Background(), "u1", wf, "n_dec_main")
-		if !errors.Is(err, ErrBadProposal) {
-			t.Fatalf("expected ErrBadProposal from ir.Validate gate, got %v", err)
+		if !errors.Is(err, ErrBadProposal) || !strings.Contains(err.Error(), "ir: invalid workflow") || !strings.Contains(err.Error(), "description") {
+			t.Fatalf("expected ErrBadProposal from ir.Validate gate on empty description, got %v", err)
 		}
 	})
 
@@ -270,12 +313,16 @@ func TestBifrostGenerateSampleDeckCapAndSanitization(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req chatCompletionRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			t.Fatal(err)
+			t.Errorf("decode request: %v", err)
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
 		}
 		// Verify Draft IR JSON was sent.
 		parsedWF, err := ir.Parse([]byte(req.Messages[1].Content))
 		if err != nil || parsedWF.RootID != "n_boss" {
-			t.Fatalf("expected valid Draft IR in user prompt, got err=%v", err)
+			t.Errorf("expected valid Draft IR in user prompt, got err=%v", err)
+			http.Error(w, "bad ir", http.StatusBadRequest)
+			return
 		}
 
 		// Return 15 emails with over-long body/subject to verify 12-email cap and length caps.
@@ -335,7 +382,7 @@ func TestBifrostSingleFlightLockAndResponseLimit(t *testing.T) {
 	}
 	origNode := wf.Nodes["n_dec_main"].Clone()
 
-	started := make(chan struct{})
+	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -383,16 +430,31 @@ func TestBifrostSingleFlightLockAndResponseLimit(t *testing.T) {
 		t.Fatalf("first call failed: %v", firstErr)
 	}
 
-	// Oversized (>1 MiB) response must be rejected cleanly.
+	// Oversized (>1 MiB) response must be rejected specifically by the response size cap.
+	validContent, err := json.Marshal(map[string]any{
+		"improved_node": origNode,
+		"notes":         []string{"ok"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	validEnvelope, err := json.Marshal(map[string]any{
+		"choices": []map[string]any{{"message": map[string]any{"content": string(validContent)}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	paddedOversized := append([]byte(strings.Repeat(" ", MaxResponseBytes+64)), validEnvelope...)
 	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"` + strings.Repeat("x", MaxResponseBytes+64) + `"}}]}`))
+		_, _ = w.Write(paddedOversized)
 	}))
 	defer bigSrv.Close()
 
 	b2, _ := NewBifrost(BifrostConfig{BaseURL: bigSrv.URL, APIKey: "k"})
-	if _, err := b2.ImproveNode(context.Background(), "alice", wf, "n_dec_main"); err == nil {
-		t.Fatal("expected error when response exceeds 1 MiB limit")
+	_, err = b2.ImproveNode(context.Background(), "alice", wf, "n_dec_main")
+	if !errors.Is(err, ErrTransient) || !strings.Contains(err.Error(), fmt.Sprintf("exceeded %d-byte limit", MaxResponseBytes)) {
+		t.Fatalf("expected ErrTransient size-limit error when response exceeds %d bytes, got %v", MaxResponseBytes, err)
 	}
 }
 
@@ -417,10 +479,14 @@ func TestBifrostBuildRuleTurnClarificationReadyAndGALValidation(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var req chatCompletionRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				t.Fatal(err)
+				t.Errorf("decode request: %v", err)
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
 			}
 			if req.MaxTokens < 2048 {
-				t.Fatalf("expected max_tokens >= 2048 for assistant calls, got %d", req.MaxTokens)
+				t.Errorf("expected max_tokens >= 2048 for assistant calls, got %d", req.MaxTokens)
+				http.Error(w, "bad max_tokens", http.StatusBadRequest)
+				return
 			}
 			userPrompt := req.Messages[1].Content
 			for _, want := range []string{
@@ -429,7 +495,9 @@ func TestBifrostBuildRuleTurnClarificationReadyAndGALValidation(t *testing.T) {
 				"Dept: Office of the CEO | Title: Chief Executive Officer | Country: United States",
 			} {
 				if !strings.Contains(userPrompt, want) {
-					t.Fatalf("expected %q in assistant prompt, got %s", want, userPrompt)
+					t.Errorf("expected %q in assistant prompt, got %s", want, userPrompt)
+					http.Error(w, "missing prompt context", http.StatusBadRequest)
+					return
 				}
 			}
 			content, _ := json.Marshal(AssistantResponse{
@@ -603,16 +671,22 @@ func TestBifrostScrubsIntegrationTemplatesAndParamsINV1(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			raw, err := io.ReadAll(r.Body)
 			if err != nil {
-				t.Fatalf("read request body: %v", err)
+				t.Errorf("read request body: %v", err)
+				http.Error(w, "read failed", http.StatusInternalServerError)
+				return
 			}
 			capturedBody = string(raw)
 
 			var req chatCompletionRequest
 			if err := json.Unmarshal(raw, &req); err != nil {
-				t.Fatalf("decode chat request: %v", err)
+				t.Errorf("decode chat request: %v", err)
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
 			}
 			if _, err := ir.Parse([]byte(req.Messages[1].Content)); err != nil {
-				t.Fatalf("scrubbed Draft IR must still parse: %v", err)
+				t.Errorf("scrubbed Draft IR must still parse: %v", err)
+				http.Error(w, "invalid ir", http.StatusBadRequest)
+				return
 			}
 
 			content, _ := json.Marshal(map[string]any{
@@ -648,7 +722,9 @@ func TestBifrostScrubsIntegrationTemplatesAndParamsINV1(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			raw, err := io.ReadAll(r.Body)
 			if err != nil {
-				t.Fatalf("read request body: %v", err)
+				t.Errorf("read request body: %v", err)
+				http.Error(w, "read failed", http.StatusInternalServerError)
+				return
 			}
 			capturedBody = string(raw)
 
@@ -797,4 +873,234 @@ func TestBifrostBuildRuleTurnRejectsIntegrationProposalsINV1(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNewBifrostBaseURLNormalization(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		baseURL string
+		want    string
+	}{
+		{"origin_only", "https://llm.example.com", "https://llm.example.com/v1/chat/completions"},
+		{"origin_trailing_slash", "https://llm.example.com/", "https://llm.example.com/v1/chat/completions"},
+		{"with_v1", "https://llm.example.com/v1", "https://llm.example.com/v1/chat/completions"},
+		{"with_v1_trailing_slash", "https://llm.example.com/v1/", "https://llm.example.com/v1/chat/completions"},
+		{"prefixed_v1", "https://llm.example.com/openai/v1", "https://llm.example.com/openai/v1/chat/completions"},
+		{"full_endpoint", "https://llm.example.com/v1/chat/completions", "https://llm.example.com/v1/chat/completions"},
+		{"full_endpoint_trailing_slash", "https://llm.example.com/v1/chat/completions/", "https://llm.example.com/v1/chat/completions"},
+		{"prefixed_full_endpoint", "https://llm.example.com/openai/v1/chat/completions", "https://llm.example.com/openai/v1/chat/completions"},
+		{"non_v1_suffix_myv1", "https://llm.example.com/myv1", "https://llm.example.com/myv1/v1/chat/completions"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := NewBifrost(BifrostConfig{BaseURL: tc.baseURL, APIKey: "k"})
+			if err != nil {
+				t.Fatalf("NewBifrost(%q): %v", tc.baseURL, err)
+			}
+			if b.endpointURL != tc.want {
+				t.Fatalf("endpointURL(%q) = %q, want %q", tc.baseURL, b.endpointURL, tc.want)
+			}
+		})
+	}
+
+	t.Run("v1_base_url_hits_single_v1_chat_completions_over_http", func(t *testing.T) {
+		wf, err := ir.Template("boss_jev")
+		if err != nil {
+			t.Fatal(err)
+		}
+		origNode := wf.Nodes["n_dec_main"].Clone()
+		var gotPath string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			content, _ := json.Marshal(map[string]any{"improved_node": origNode, "notes": []string{"ok"}})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": string(content)}}},
+			})
+		}))
+		defer srv.Close()
+
+		b, err := NewBifrost(BifrostConfig{BaseURL: srv.URL + "/v1", APIKey: "k"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.ImproveNode(context.Background(), "u1", wf, "n_dec_main"); err != nil {
+			t.Fatalf("ImproveNode with /v1 BaseURL: %v", err)
+		}
+		if gotPath != "/v1/chat/completions" {
+			t.Fatalf("request path = %q, want /v1/chat/completions", gotPath)
+		}
+	})
+}
+
+func TestCoachPromptsMatchValidatorAndMergeContracts(t *testing.T) {
+	t.Parallel()
+
+	// Assistant system prompt lists all 13 ir.RuleFields with value vs flag guidance and validator bounds.
+	if len(ir.RuleFields) != 13 {
+		t.Fatalf("expected 13 ir.RuleFields, got %d", len(ir.RuleFields))
+	}
+	for _, f := range ir.RuleFields {
+		if !strings.Contains(assistantSystemPrompt, string(f)) {
+			t.Errorf("assistantSystemPrompt missing rule field %q", f)
+		}
+	}
+	for _, want := range []string{
+		"Value-taking fields",
+		"Flag fields",
+		fmt.Sprintf("%d..%d", ir.MinThreshold, ir.MaxThreshold),
+		fmt.Sprintf("%d..%d", ir.MinScaleLevels, ir.MaxScaleLevels),
+		fmt.Sprintf("%d..%d", ir.MinBuckets, ir.MaxBuckets),
+		"split_at must be 2..len(levels)",
+	} {
+		if !strings.Contains(assistantSystemPrompt, want) {
+			t.Errorf("assistantSystemPrompt missing %q", want)
+		}
+	}
+
+	// Improve prompt forbids changing threshold, split_at, and scale level count.
+	for _, want := range []string{
+		"do NOT change threshold",
+		"do NOT change split_at",
+		"scale level count",
+		"exact same number of levels",
+	} {
+		if !strings.Contains(improveSystemPrompt, want) {
+			t.Errorf("improveSystemPrompt missing %q", want)
+		}
+	}
+
+	// Sample deck prompt allows reusing exact from/domain rule addresses for Yes branches while keeping .example elsewhere.
+	for _, want := range []string{
+		`"from" or "domain"`,
+		"reuse the exact sender address or domain",
+		".example",
+	} {
+		if !strings.Contains(sampleDeckSystemPrompt, want) {
+			t.Errorf("sampleDeckSystemPrompt missing %q", want)
+		}
+	}
+}
+
+func TestBuildAssistantUserPromptBoundsAndPrioritization(t *testing.T) {
+	t.Parallel()
+
+	wf, err := ir.Template("boss_jev")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("caps_gal_and_prioritizes_keyword_matches_and_caps_history", func(t *testing.T) {
+		depts := make([]db.GALDepartment, maxAssistantGALDepts+25)
+		for i := range depts {
+			depts[i] = db.GALDepartment{Name: fmt.Sprintf("Dept_%03d", i), MemberCount: i + 1}
+		}
+		depts[len(depts)-1] = db.GALDepartment{Name: "Quantum Photonics", MemberCount: 7}
+
+		groups := make([]db.GALGroup, maxAssistantGALGroups+25)
+		for i := range groups {
+			groups[i] = db.GALGroup{EntraID: fmt.Sprintf("grp-%03d", i), DisplayName: fmt.Sprintf("Group_%03d", i), MemberCount: 3}
+		}
+		groups[len(groups)-1] = db.GALGroup{EntraID: "grp-quantum", DisplayName: "Quantum Reviewers", MemberCount: 4}
+
+		users := make([]db.GALUser, maxAssistantGALUsers+150)
+		for i := range users {
+			users[i] = db.GALUser{
+				EntraOID:    fmt.Sprintf("oid-%03d", i),
+				Email:       fmt.Sprintf("person%03d@example.com", i),
+				DisplayName: fmt.Sprintf("Person %03d", i),
+				Department:  "General",
+			}
+		}
+		users[len(users)-1] = db.GALUser{
+			EntraOID:    "oid-zoe",
+			Email:       "zquantum@example.com",
+			DisplayName: "Zoe Quantum",
+			Department:  "Quantum Photonics",
+			JobTitle:    "Lead Physicist",
+		}
+
+		history := make([]AssistantTurn, maxAssistantHistoryTurns+10)
+		for i := range history {
+			role := "user"
+			if i%2 == 1 {
+				role = "assistant"
+			}
+			history[i] = AssistantTurn{Role: role, Content: fmt.Sprintf("turn_marker_%02d", i)}
+		}
+
+		raw, err := buildAssistantUserPrompt(AssistantRequest{
+			Workflow:   wf,
+			GALSummary: db.GALSummary{Departments: depts, Groups: groups, Users: users},
+			History:    history,
+			Message:    "Keep urgent emails from Zoe Quantum in Quantum Photonics",
+		})
+		if err != nil {
+			t.Fatalf("buildAssistantUserPrompt: %v", err)
+		}
+		if len(raw) > maxAssistantPromptBytes {
+			t.Fatalf("prompt size = %d exceeds budget %d", len(raw), maxAssistantPromptBytes)
+		}
+
+		var decoded struct {
+			GALRoster string          `json:"gal_roster"`
+			History   []AssistantTurn `json:"history"`
+		}
+		if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+			t.Fatalf("unmarshal prompt JSON: %v", err)
+		}
+
+		// Keyword-matched tail entries must be prioritized into the capped roster.
+		for _, want := range []string{
+			"Zoe Quantum <zquantum@example.com>",
+			"Quantum Photonics",
+			"Quantum Reviewers",
+			"more people omitted",
+			"more departments omitted",
+			"more groups omitted",
+		} {
+			if !strings.Contains(decoded.GALRoster, want) {
+				t.Errorf("expected GALRoster to contain %q", want)
+			}
+		}
+		// Unmatched tail user must be omitted by the user cap.
+		if strings.Contains(decoded.GALRoster, "person180@example.com") {
+			t.Errorf("expected unmatched tail user person180@example.com to be capped out")
+		}
+
+		// History must keep only the most recent maxAssistantHistoryTurns turns.
+		if len(decoded.History) != maxAssistantHistoryTurns {
+			t.Fatalf("history len = %d, want %d", len(decoded.History), maxAssistantHistoryTurns)
+		}
+		if decoded.History[0].Content != "turn_marker_10" || decoded.History[len(decoded.History)-1].Content != "turn_marker_21" {
+			t.Fatalf("history kept [%q .. %q], want [turn_marker_10 .. turn_marker_21]",
+				decoded.History[0].Content, decoded.History[len(decoded.History)-1].Content)
+		}
+	})
+
+	t.Run("returns_ErrPromptTooLarge_when_byte_budget_exceeded_without_http_call", func(t *testing.T) {
+		var called bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		b, err := NewBifrost(BifrostConfig{BaseURL: srv.URL, APIKey: "k"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = b.BuildRuleTurn(context.Background(), "u1", AssistantRequest{
+			Workflow: wf,
+			Message:  strings.Repeat("oversized prompt text ", maxAssistantPromptBytes/10),
+		})
+		if !errors.Is(err, ErrPromptTooLarge) {
+			t.Fatalf("expected ErrPromptTooLarge, got %v", err)
+		}
+		if called {
+			t.Fatal("oversized prompt must fail before issuing an outbound HTTP request")
+		}
+	})
 }

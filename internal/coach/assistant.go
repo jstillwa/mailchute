@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/jstillwa/mailchute/internal/db"
 	"github.com/jstillwa/mailchute/internal/ir"
@@ -17,6 +19,11 @@ const (
 	maxAssistantQuickReplies     = 4
 	maxAssistantReplyRunes       = 1200
 	assistantMaxTokens           = 2048
+	maxAssistantGALUsers         = 50
+	maxAssistantGALDepts         = 100
+	maxAssistantGALGroups        = 100
+	maxAssistantHistoryTurns     = 12
+	maxAssistantPromptBytes      = 64 << 10 // 64 KiB
 )
 
 // AssistantTurn is one message in a Rule Assistant conversation.
@@ -65,7 +72,22 @@ type AssistantRequest struct {
 	Message    string
 }
 
-const assistantSystemPrompt = `You are a plain-English Email Rule Assistant for Mailchute M365 Mail Sorter.
+var assistantSystemPrompt = buildAssistantSystemPrompt()
+
+func buildAssistantSystemPrompt() string {
+	allFields := make([]string, 0, len(ir.RuleFields))
+	valueFields := make([]string, 0, len(ir.RuleFields))
+	flagFields := make([]string, 0, len(ir.RuleFields))
+	for _, f := range ir.RuleFields {
+		s := string(f)
+		allFields = append(allFields, s)
+		if f.TakesValue() {
+			valueFields = append(valueFields, s)
+		} else {
+			flagFields = append(flagFields, s)
+		}
+	}
+	return fmt.Sprintf(`You are a plain-English Email Rule Assistant for Mailchute M365 Mail Sorter.
 You receive:
 1) The user's current Draft workflow summary and open lanes.
 2) The organization's Global Address List (people, departments, groups).
@@ -74,11 +96,14 @@ You receive:
 Rules:
 - Use field "from_group" with value "dept:<Exact Department Name>" or "group:<entra_id>" when referencing a team, department, or group from the GAL. Never invent a department or group ID not present in the GAL.
 - Use field "from" with comma-separated email addresses when referencing multiple specific people.
-- Use valid ir.Node JSON shapes:
-  * rule: {"id":"...","type":"rule","title":"...","field":"from|from_group|domain|subject_contains|...","value":"...","yes_next_id":...,"no_next_id":...}
-  * decider (yesno): {"id":"...","type":"decider","mode":"yesno","title":"...","question":"...","yes_criteria":"...","no_criteria":"...","threshold":55,"yes_next_id":...,"no_next_id":...}
-  * decider (scale): {"id":"...","type":"decider","mode":"scale","title":"...","question":"...","levels":[...],"split_at":3,"high_label":"...","low_label":"...","high_next_id":...,"low_next_id":...}
-  * decider (choice): {"id":"...","type":"decider","mode":"choice","title":"...","caution":"balanced","buckets":[{"id":"...","name":"...","description":"...","example":"...","not_here":"...","next_id":...}],"other_next_id":...}
+- Valid rule fields (%d total):
+  * Value-taking fields (require non-empty value): %s. ("age_days" must be a whole number 0..%d; "subject_regex" must be a valid non-empty regex <= %d chars that does not match empty string.)
+  * Flag fields (take no value; set "value":""): %s.
+- Use valid ir.Node JSON shapes and validator bounds:
+  * rule: {"id":"...","type":"rule","title":"...","field":"%s","value":"...","yes_next_id":...,"no_next_id":...}
+  * decider (yesno): {"id":"...","type":"decider","mode":"yesno","title":"...","question":"...","yes_criteria":"...","no_criteria":"...","threshold":55,"yes_next_id":...,"no_next_id":...} (threshold must be %d..%d)
+  * decider (scale): {"id":"...","type":"decider","mode":"scale","title":"...","question":"...","levels":[...],"split_at":3,"high_label":"...","low_label":"...","high_next_id":...,"low_next_id":...} (levels must have %d..%d non-empty entries; split_at must be 2..len(levels))
+  * decider (choice): {"id":"...","type":"decider","mode":"choice","title":"...","caution":"balanced","buckets":[{"id":"...","name":"...","description":"...","example":"...","not_here":"...","next_id":...}],"other_next_id":...} (caution: cautious|balanced|assertive; buckets must have %d..%d items with unique IDs != "other" and unique names; other_next_id must be non-null except on the root of "top"/"insert_before")
   * action: {"id":"...","type":"action","title":"...","placement":"move_folder|keep_inbox|archive|delete|none","folder":"...","category":"...","mark_read":false,"flag":false,"track_thread":false,"continue_next":false,"next_id":null}
 - Placement modes for proposal.mode:
   * "top": splices your new subtree before the existing workflow root. IMPORTANT: leave the fallback lane (no_next_id on rule/yesno, other_next_id on choice, low_next_id on scale) as null — the server automatically attaches the existing workflow there! Never include existing workflow nodes in proposal.nodes and never put a placeholder Keep-in-Inbox action on the fallback lane.
@@ -94,7 +119,18 @@ Respond with STRICT JSON ONLY matching:
   "reply": "short plain-English explanation",
   "questions": [{"id":"q1","prompt":"...","quick_replies":["..."]}],
   "proposal": {"mode":"top|insert_before|open_lane|replace","target_node_id":"","target_branch_id":"","sub_root_id":"...","nodes":{...},"summary":"..."}
-}`
+}`,
+		len(ir.RuleFields),
+		strings.Join(valueFields, ", "),
+		ir.MaxAgeDays,
+		ir.MaxRegexRunes,
+		strings.Join(flagFields, ", "),
+		strings.Join(allFields, "|"),
+		ir.MinThreshold, ir.MaxThreshold,
+		ir.MinScaleLevels, ir.MaxScaleLevels,
+		ir.MinBuckets, ir.MaxBuckets,
+	)
+}
 
 // BuildRuleTurn evaluates one conversational Rule Assistant turn via Bifrost,
 // validating any proposed subtree against ir.Validate and the cached GAL summary.
@@ -163,19 +199,52 @@ func buildAssistantUserPrompt(req AssistantRequest) (string, error) {
 				}
 			}
 		}
+		sort.Slice(openLanes, func(i, j int) bool {
+			if openLanes[i].ParentID != openLanes[j].ParentID {
+				return openLanes[i].ParentID < openLanes[j].ParentID
+			}
+			return openLanes[i].BranchID < openLanes[j].BranchID
+		})
 	}
+
+	history := req.History
+	if len(history) > maxAssistantHistoryTurns {
+		history = history[len(history)-maxAssistantHistoryTurns:]
+	}
+
+	latestMsg := strings.TrimSpace(req.Message)
+	lowerMsg := strings.ToLower(latestMsg)
+	msgKWs := extractAssistantKeywords(lowerMsg)
+	var histText strings.Builder
+	for _, h := range history {
+		if h.Role == "user" {
+			histText.WriteByte(' ')
+			histText.WriteString(h.Content)
+		}
+	}
+	histKWs := extractAssistantKeywords(strings.ToLower(histText.String()))
+
+	depts := selectAssistantGALDepts(req.GALSummary.Departments, lowerMsg, msgKWs, histKWs, maxAssistantGALDepts)
+	groups := selectAssistantGALGroups(req.GALSummary.Groups, lowerMsg, msgKWs, histKWs, maxAssistantGALGroups)
+	users := selectAssistantGALUsers(req.GALSummary.Users, lowerMsg, msgKWs, histKWs, maxAssistantGALUsers)
 
 	var galBuf strings.Builder
 	galBuf.WriteString("Departments:\n")
-	for _, d := range req.GALSummary.Departments {
+	for _, d := range depts {
 		fmt.Fprintf(&galBuf, "- %s (%d people)\n", d.Name, d.MemberCount)
 	}
+	if omitted := len(req.GALSummary.Departments) - len(depts); omitted > 0 {
+		fmt.Fprintf(&galBuf, "... (%d more departments omitted)\n", omitted)
+	}
 	galBuf.WriteString("Groups:\n")
-	for _, g := range req.GALSummary.Groups {
+	for _, g := range groups {
 		fmt.Fprintf(&galBuf, "- id=%s name=%s (%d members)\n", g.EntraID, g.DisplayName, g.MemberCount)
 	}
+	if omitted := len(req.GALSummary.Groups) - len(groups); omitted > 0 {
+		fmt.Fprintf(&galBuf, "... (%d more groups omitted)\n", omitted)
+	}
 	galBuf.WriteString("People:\n")
-	for _, u := range req.GALSummary.Users {
+	for _, u := range users {
 		parts := []string{fmt.Sprintf("- %s <%s>", u.DisplayName, u.Email)}
 		if d := strings.TrimSpace(u.Department); d != "" {
 			parts = append(parts, "Dept: "+d)
@@ -189,6 +258,9 @@ func buildAssistantUserPrompt(req AssistantRequest) (string, error) {
 		galBuf.WriteString(strings.Join(parts, " | "))
 		galBuf.WriteByte('\n')
 	}
+	if omitted := len(req.GALSummary.Users) - len(users); omitted > 0 {
+		fmt.Fprintf(&galBuf, "... (%d more people omitted)\n", omitted)
+	}
 
 	payload := struct {
 		DraftWorkflowJSON string          `json:"draft_workflow_json"`
@@ -200,14 +272,153 @@ func buildAssistantUserPrompt(req AssistantRequest) (string, error) {
 		DraftWorkflowJSON: wfJSON,
 		OpenLanes:         openLanes,
 		GALRoster:         galBuf.String(),
-		History:           req.History,
-		LatestMessage:     strings.TrimSpace(req.Message),
+		History:           history,
+		LatestMessage:     latestMsg,
 	}
 	b, err := json.Marshal(payload)
 	if err != nil {
 		return "", fmt.Errorf("coach: marshal assistant prompt: %w", err)
 	}
+	if len(b) > maxAssistantPromptBytes {
+		return "", fmt.Errorf("%w: %d bytes exceeds %d-byte limit", ErrPromptTooLarge, len(b), maxAssistantPromptBytes)
+	}
 	return string(b), nil
+}
+
+var assistantStopWords = map[string]bool{
+	"the": true, "and": true, "for": true, "from": true, "with": true, "that": true,
+	"this": true, "into": true, "email": true, "emails": true, "mail": true, "rule": true,
+	"keep": true, "move": true, "send": true, "inbox": true, "folder": true, "all": true,
+	"any": true, "are": true, "our": true, "to": true, "in": true, "of": true, "is": true,
+	"on": true, "at": true, "me": true, "my": true, "an": true, "by": true, "as": true,
+	"it": true, "be": true, "we": true, "do": true, "so": true, "if": true, "or": true,
+}
+
+func extractAssistantKeywords(lowerText string) []string {
+	if lowerText == "" {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() == 0 {
+			return
+		}
+		tok := cur.String()
+		cur.Reset()
+		if len([]rune(tok)) < 2 || assistantStopWords[tok] {
+			return
+		}
+		if _, dup := seen[tok]; !dup {
+			seen[tok] = struct{}{}
+			out = append(out, tok)
+		}
+	}
+	for _, r := range lowerText {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			cur.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return out
+}
+
+func scoreTextKeywords(fields []string, lowerMsg string, msgKWs, histKWs []string) int {
+	score := 0
+	for i, raw := range fields {
+		low := strings.ToLower(strings.TrimSpace(raw))
+		if low == "" {
+			continue
+		}
+		if len(low) >= 3 && strings.Contains(lowerMsg, low) {
+			if i <= 1 {
+				score += 100
+			} else {
+				score += 40
+			}
+		}
+		for _, kw := range msgKWs {
+			if strings.Contains(low, kw) {
+				if i <= 1 {
+					score += 20
+				} else {
+					score += 10
+				}
+			}
+		}
+		for _, kw := range histKWs {
+			if strings.Contains(low, kw) {
+				score += 3
+			}
+		}
+	}
+	return score
+}
+
+func selectAssistantGALDepts(depts []db.GALDepartment, lowerMsg string, msgKWs, histKWs []string, capN int) []db.GALDepartment {
+	if len(depts) <= capN {
+		return depts
+	}
+	type scored struct {
+		dept  db.GALDepartment
+		score int
+	}
+	items := make([]scored, len(depts))
+	for i, d := range depts {
+		items[i] = scored{dept: d, score: scoreTextKeywords([]string{d.Name}, lowerMsg, msgKWs, histKWs)}
+	}
+	sort.SliceStable(items, func(i, j int) bool { return items[i].score > items[j].score })
+	out := make([]db.GALDepartment, capN)
+	for i := 0; i < capN; i++ {
+		out[i] = items[i].dept
+	}
+	return out
+}
+
+func selectAssistantGALGroups(groups []db.GALGroup, lowerMsg string, msgKWs, histKWs []string, capN int) []db.GALGroup {
+	if len(groups) <= capN {
+		return groups
+	}
+	type scored struct {
+		group db.GALGroup
+		score int
+	}
+	items := make([]scored, len(groups))
+	for i, g := range groups {
+		items[i] = scored{group: g, score: scoreTextKeywords([]string{g.DisplayName, g.EntraID}, lowerMsg, msgKWs, histKWs)}
+	}
+	sort.SliceStable(items, func(i, j int) bool { return items[i].score > items[j].score })
+	out := make([]db.GALGroup, capN)
+	for i := 0; i < capN; i++ {
+		out[i] = items[i].group
+	}
+	return out
+}
+
+func selectAssistantGALUsers(users []db.GALUser, lowerMsg string, msgKWs, histKWs []string, capN int) []db.GALUser {
+	if len(users) <= capN {
+		return users
+	}
+	type scored struct {
+		user  db.GALUser
+		score int
+	}
+	items := make([]scored, len(users))
+	for i, u := range users {
+		items[i] = scored{
+			user:  u,
+			score: scoreTextKeywords([]string{u.Email, u.DisplayName, u.Department, u.JobTitle, u.Country}, lowerMsg, msgKWs, histKWs),
+		}
+	}
+	sort.SliceStable(items, func(i, j int) bool { return items[i].score > items[j].score })
+	out := make([]db.GALUser, capN)
+	for i := 0; i < capN; i++ {
+		out[i] = items[i].user
+	}
+	return out
 }
 
 func validateAssistantResponse(req AssistantRequest, resp *AssistantResponse) error {

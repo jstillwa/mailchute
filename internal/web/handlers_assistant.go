@@ -12,11 +12,22 @@ import (
 	"github.com/jstillwa/mailchute/internal/ir"
 )
 
+const maxAssistantHistoryTurns = 20
+
 type persistedAssistantState struct {
 	SourceRevision int64                     `json:"source_revision"`
 	Turns          []coach.AssistantTurn     `json:"turns"`
 	LastQuestions  []coach.AssistantQuestion `json:"last_questions,omitempty"`
 	LastProposal   *coach.AssistantSubtree   `json:"last_proposal,omitempty"`
+}
+
+func trimAssistantTurns(turns []coach.AssistantTurn) []coach.AssistantTurn {
+	if len(turns) <= maxAssistantHistoryTurns {
+		return turns
+	}
+	trimmed := make([]coach.AssistantTurn, maxAssistantHistoryTurns)
+	copy(trimmed, turns[len(turns)-maxAssistantHistoryTurns:])
+	return trimmed
 }
 
 func decodeAssistantState(raw []byte) persistedAssistantState {
@@ -27,6 +38,7 @@ func decodeAssistantState(raw []byte) persistedAssistantState {
 	if json.Unmarshal(raw, &st) != nil {
 		return persistedAssistantState{}
 	}
+	st.Turns = trimAssistantTurns(st.Turns)
 	return st
 }
 
@@ -48,11 +60,13 @@ func (s *Server) handleAssistantMessage(w http.ResponseWriter, r *http.Request, 
 
 	dr, wf, err := s.ensureDraft(r.Context(), user)
 	if err != nil {
+		logWarn(s.logger, "web: load draft for assistant message failed", err)
 		http.Error(w, "load draft failed", http.StatusInternalServerError)
 		return
 	}
 	galSummary, err := s.db.ListGALSummary(r.Context())
 	if err != nil {
+		logWarn(s.logger, "web: load GAL summary for assistant failed", err)
 		http.Error(w, "load GAL directory failed", http.StatusInternalServerError)
 		return
 	}
@@ -77,16 +91,19 @@ func (s *Server) handleAssistantMessage(w http.ResponseWriter, r *http.Request, 
 		coach.AssistantTurn{Role: "user", Content: prompt},
 		coach.AssistantTurn{Role: "assistant", Content: resp.Reply},
 	)
+	st.Turns = trimAssistantTurns(st.Turns)
 	st.LastQuestions = resp.Questions
 	st.LastProposal = resp.Proposal
 	st.SourceRevision = dr.Revision
 
 	raw, err := json.Marshal(st)
 	if err != nil {
+		logWarn(s.logger, "web: encode assistant state failed", err)
 		http.Error(w, "encode assistant state failed", http.StatusInternalServerError)
 		return
 	}
 	if err := s.db.ForUser(user.ID).SaveAssistantState(r.Context(), string(raw)); err != nil {
+		logWarn(s.logger, "web: save assistant state failed", err)
 		http.Error(w, "save assistant state failed", http.StatusInternalServerError)
 		return
 	}
@@ -101,6 +118,7 @@ func (s *Server) handleAssistantMessage(w http.ResponseWriter, r *http.Request, 
 func (s *Server) handleAssistantApply(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
 	dr, wf, err := s.ensureDraft(r.Context(), user)
 	if err != nil {
+		logWarn(s.logger, "web: load draft for assistant apply failed", err)
 		http.Error(w, "load draft failed", http.StatusInternalServerError)
 		return
 	}
@@ -152,10 +170,13 @@ func (s *Server) handleAssistantApply(w http.ResponseWriter, r *http.Request, us
 			s.renderBoardWithStatus(w, r, user, sess, http.StatusConflict, "", "Another tab updated your draft — reloaded the latest version.", "")
 			return
 		}
+		logWarn(s.logger, "web: save assistant rule draft failed", err)
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusInternalServerError, "", "Could not save assistant rule.", "")
 		return
 	}
-	_ = repo.ClearAssistantState(r.Context())
+	if err := repo.ClearAssistantState(r.Context()); err != nil {
+		logWarn(s.logger, "web: clear assistant state after apply failed", err)
+	}
 
 	s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{
 		Toast: "Applied assistant rule to draft",
@@ -164,6 +185,7 @@ func (s *Server) handleAssistantApply(w http.ResponseWriter, r *http.Request, us
 
 func (s *Server) handleAssistantReset(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
 	if err := s.db.ForUser(user.ID).ClearAssistantState(r.Context()); err != nil {
+		logWarn(s.logger, "web: reset assistant state failed", err)
 		http.Error(w, "reset assistant failed", http.StatusInternalServerError)
 		return
 	}
@@ -177,6 +199,7 @@ func (s *Server) handleAssistantReset(w http.ResponseWriter, r *http.Request, us
 func (s *Server) renderAssistantOnly(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session, errMsg string) {
 	dr, wf, err := s.ensureDraft(r.Context(), user)
 	if err != nil {
+		logWarn(s.logger, "web: load draft for assistant render failed", err)
 		http.Error(w, "load draft failed", http.StatusInternalServerError)
 		return
 	}

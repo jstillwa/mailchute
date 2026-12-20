@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/AzureAD/microsoft-authentication-library-for-go/apps/confidential"
@@ -23,7 +24,10 @@ const (
 	DefaultAuthorityHost = "https://login.microsoftonline.com"
 )
 
-var ErrForbiddenEntraRole = errors.New("graph: forbidden Entra mail role present in access token")
+var (
+	ErrForbiddenEntraRole   = errors.New("graph: forbidden Entra mail role present in access token")
+	ErrMalformedAccessToken = errors.New("graph: malformed access token")
+)
 
 type CertAlertLevel string
 
@@ -74,10 +78,11 @@ type certSlot struct {
 }
 
 type CertAuthenticator struct {
-	scopes  []string
-	current certSlot
-	next    *certSlot
-	now     func() time.Time
+	scopes     []string
+	current    certSlot
+	next       *certSlot
+	now        func() time.Time
+	preferNext atomic.Bool
 }
 
 func NewCertAuthenticator(cfg CertAuthConfig) (*CertAuthenticator, error) {
@@ -234,6 +239,13 @@ func (s certSlot) isValidAt(t time.Time) bool {
 
 func (a *CertAuthenticator) candidateSlots(now time.Time) []certSlot {
 	var slots []certSlot
+	if a.preferNext.Load() && a.next != nil && a.next.isValidAt(now) {
+		slots = append(slots, *a.next)
+		if a.current.isValidAt(now) {
+			slots = append(slots, a.current)
+		}
+		return slots
+	}
 	if a.current.isValidAt(now) {
 		slots = append(slots, a.current)
 	}
@@ -269,6 +281,7 @@ func (a *CertAuthenticator) Token(ctx context.Context) (string, error) {
 		if err := VerifyNoEntraMailRoles(res.AccessToken); err != nil {
 			return "", err
 		}
+		a.preferNext.Store(slot.name == "next")
 		return res.AccessToken, nil
 	}
 
@@ -336,17 +349,17 @@ type entraAccessTokenClaims struct {
 func VerifyNoEntraMailRoles(accessToken string) error {
 	parts := strings.Split(accessToken, ".")
 	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
-		return errors.New("graph: malformed JWT access token structure")
+		return fmt.Errorf("%w: invalid JWT structure", ErrMalformedAccessToken)
 	}
 
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return errors.New("graph: invalid base64url JWT payload in access token")
+		return fmt.Errorf("%w: invalid base64url JWT payload", ErrMalformedAccessToken)
 	}
 
 	var claims entraAccessTokenClaims
 	if err := json.Unmarshal(payload, &claims); err != nil {
-		return errors.New("graph: invalid JSON payload in access token")
+		return fmt.Errorf("%w: invalid JSON payload", ErrMalformedAccessToken)
 	}
 
 	for _, role := range claims.Roles {

@@ -3,10 +3,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/jstillwa/mailchute/internal/auth"
@@ -22,11 +26,15 @@ import (
 
 type devWiring struct{}
 
+const slackAlertTimeout = 5 * time.Second
+
 func wireApp(ctx context.Context, cfg *config.Config, database *db.DB, logger *slog.Logger) (*appWiring, error) {
 	sessions, err := auth.NewSessionManager(auth.SessionConfig{
-		DB:      database,
-		BaseURL: cfg.BaseURL,
-		Secret:  []byte(cfg.SessionSecret.Reveal()),
+		DB:         database,
+		BaseURL:    cfg.BaseURL,
+		Secret:     []byte(cfg.SessionSecret.Reveal()),
+		CSRFSecret: []byte(cfg.CSRFSecret.Reveal()),
+		Logger:     logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init sessions: %w", err)
@@ -129,6 +137,7 @@ func wireApp(ctx context.Context, cfg *config.Config, database *db.DB, logger *s
 		Executor:              executor,
 		IntegrationDispatcher: dispatcher,
 		CanaryUPNs:            cfg.RBACCanaryUPNs,
+		OnCanaryHalt:          newSlackCanaryHaltNotifier(cfg.SlackWebhookURL.Reveal(), intClient, logger),
 		SweepInterval:         2 * time.Minute,
 		Logger:                logger,
 	})
@@ -200,24 +209,73 @@ func wireApp(ctx context.Context, cfg *config.Config, database *db.DB, logger *s
 				}
 			}
 		},
-		OktaOrigin:  cfg.OktaOrigin(),
-		HooksHost:   hooksHost,
-		OrgName:     cfg.OrgName,
-		Version:     appVersion,
-		ReleaseDate: appReleaseDate,
-		DevMode:     false,
-		Logger:      logger,
+		OktaOrigin:   cfg.OktaOrigin(),
+		HooksHost:    hooksHost,
+		OrgName:      cfg.OrgName,
+		Version:      appVersion,
+		ReleaseDate:  appReleaseDate,
+		CanaryHalted: runner.CanaryHalted,
+		DevMode:      false,
+		Logger:       logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init web server: %w", err)
 	}
 
 	return &appWiring{
+		sessions: sessions,
 		server:   srv,
 		runner:   runner,
 		subs:     subs,
 		webhooks: webhookHandler,
 	}, nil
+}
+
+func newSlackCanaryHaltNotifier(webhookURL string, client *integration.SafeHTTPClient, logger *slog.Logger) func(context.Context, string) {
+	if strings.TrimSpace(webhookURL) == "" || client == nil {
+		return nil
+	}
+	return func(ctx context.Context, reason string) {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		alertCtx, cancel := context.WithTimeout(ctx, slackAlertTimeout)
+		defer cancel()
+
+		payload, err := json.Marshal(struct {
+			Text string `json:"text"`
+		}{
+			Text: "Mailchute RBAC canary halt latched: " + reason,
+		})
+		if err != nil {
+			if logger != nil {
+				logger.Warn("mailchute: marshal slack canary alert failed", "error", err.Error())
+			}
+			return
+		}
+
+		req, err := http.NewRequestWithContext(alertCtx, http.MethodPost, webhookURL, bytes.NewReader(payload))
+		if err != nil {
+			if logger != nil {
+				logger.Warn("mailchute: build slack canary alert request failed")
+			}
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			if logger != nil {
+				logger.Warn("mailchute: slack canary alert send failed", "error", err.Error())
+			}
+			return
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			if logger != nil {
+				logger.Warn("mailchute: slack canary alert rejected", "status", resp.StatusCode)
+			}
+		}
+	}
 }
 
 func buildProdDecider(cfg *config.Config, logger *slog.Logger) (decider.Decider, error) {

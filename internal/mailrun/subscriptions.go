@@ -200,10 +200,16 @@ func (m *SubscriptionManager) ReconcileStartup(ctx context.Context) error {
 		dbSub, inDB := dbSubByID[gSub.ID]
 		user, isEnabled := enabledByID[dbSub.UserID]
 
-		valid := inDB && isEnabled && len(dbSub.ClientStateHash) == sha256.Size
-		if valid && gSub.NotificationURL != "" && !strings.EqualFold(strings.TrimSpace(gSub.NotificationURL), m.notificationURL) {
-			valid = false
+		// Only manage remote subscriptions owned by this deployment's NotificationURL
+		// so startup reconciliation never deletes another environment's subscriptions.
+		if !strings.EqualFold(strings.TrimSpace(gSub.NotificationURL), m.notificationURL) {
+			if inDB {
+				_ = m.db.ForUser(dbSub.UserID).DeleteSubscription(ctx, dbSub.ID)
+			}
+			continue
 		}
+
+		valid := inDB && isEnabled && len(dbSub.ClientStateHash) == sha256.Size
 		if valid {
 			expectedRes, rErr := subscriptionResourceForUser(user)
 			if rErr != nil {

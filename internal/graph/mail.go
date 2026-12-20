@@ -512,7 +512,8 @@ func ExtractPlainTextFromHTML(r io.Reader, maxRunes int) string {
 	var out runeCappedTextBuilder
 	out.maxRunes = maxRunes
 
-	var headDepth, styleDepth, scriptDepth, titleDepth int
+	var inHead bool
+	var styleDepth, scriptDepth, titleDepth int
 
 	for !out.done {
 		tt := z.Next()
@@ -525,7 +526,9 @@ func ExtractPlainTextFromHTML(r io.Reader, maxRunes int) string {
 			tag := string(tn)
 			switch tag {
 			case "head":
-				headDepth++
+				if styleDepth+scriptDepth+titleDepth == 0 {
+					inHead = true
+				}
 			case "style":
 				styleDepth++
 			case "script":
@@ -533,8 +536,13 @@ func ExtractPlainTextFromHTML(r io.Reader, maxRunes int) string {
 			case "title":
 				titleDepth++
 			default:
-				if headDepth+styleDepth+scriptDepth+titleDepth == 0 {
-					out.noteTagBoundary(tag)
+				if styleDepth+scriptDepth+titleDepth == 0 {
+					if inHead && !isHeadMetadataTag(tag) {
+						inHead = false
+					}
+					if !inHead {
+						out.noteTagBoundary(tag)
+					}
 				}
 			}
 
@@ -543,8 +551,8 @@ func ExtractPlainTextFromHTML(r io.Reader, maxRunes int) string {
 			tag := string(tn)
 			switch tag {
 			case "head":
-				if headDepth > 0 {
-					headDepth--
+				if styleDepth+scriptDepth+titleDepth == 0 {
+					inHead = false
 				}
 			case "style":
 				if styleDepth > 0 {
@@ -559,26 +567,48 @@ func ExtractPlainTextFromHTML(r io.Reader, maxRunes int) string {
 					titleDepth--
 				}
 			default:
-				if headDepth+styleDepth+scriptDepth+titleDepth == 0 {
+				if !inHead && styleDepth+scriptDepth+titleDepth == 0 {
 					out.noteTagBoundary(tag)
 				}
 			}
 
 		case html.SelfClosingTagToken:
-			if headDepth+styleDepth+scriptDepth+titleDepth == 0 {
+			if styleDepth+scriptDepth+titleDepth == 0 {
 				tn, _ := z.TagName()
-				out.noteTagBoundary(string(tn))
+				tag := string(tn)
+				if inHead && !isHeadMetadataTag(tag) {
+					inHead = false
+				}
+				if !inHead {
+					out.noteTagBoundary(tag)
+				}
 			}
 
 		case html.TextToken:
-			if headDepth+styleDepth+scriptDepth+titleDepth > 0 {
+			if styleDepth+scriptDepth+titleDepth > 0 {
 				continue
 			}
-			out.writeText(z.Token().Data)
+			data := z.Token().Data
+			if inHead {
+				if strings.TrimSpace(data) == "" {
+					continue
+				}
+				inHead = false
+			}
+			out.writeText(data)
 		}
 	}
 
 	return out.String()
+}
+
+func isHeadMetadataTag(tag string) bool {
+	switch tag {
+	case "base", "basefont", "bgsound", "link", "meta":
+		return true
+	default:
+		return false
+	}
 }
 
 type runeCappedTextBuilder struct {
