@@ -38,6 +38,8 @@ type Config struct {
 	OktaOrigin           string
 	HooksHost            string
 	OrgName              string
+	Version              string
+	ReleaseDate          string
 	DevMode              bool
 	Logger               *slog.Logger
 	Now                  func() time.Time
@@ -86,7 +88,7 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.Sessions == nil {
 		return nil, errors.New("web: SessionManager is required")
 	}
-	ts, err := loadTemplates()
+	ts, err := loadTemplates(cfg.Version, cfg.ReleaseDate)
 	if err != nil {
 		return nil, err
 	}

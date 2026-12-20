@@ -19,7 +19,10 @@
   {{if .ShowTopbar}}
   <header class="topbar">
     <div class="topbar-inner">
-      <a class="brand" href="/" title="Go to your Mailchute board.">Mailchute <span class="brand-sub">{{.SectionLabel}}</span></a>
+      <span class="brand-wrap">
+        <a class="brand" href="/" aria-describedby="brand-version-tip">Mailchute <span class="brand-sub">{{.SectionLabel}}</span></a>
+        <span class="brand-tooltip" id="brand-version-tip" role="tooltip">{{brandVersionTip}}</span>
+      </span>
       <nav class="topbar-nav" aria-label="Main navigation">
         <a class="nav-link" href="/" title="Design and test your email sorting tree."{{if eq .ActiveNav "board"}} aria-current="page"{{end}}>Board</a>
         <a class="nav-link" href="/integrations" title="Manage outbound webhook, Slack, Teams, and Jira connections."{{if eq .ActiveNav "integrations"}} aria-current="page"{{end}}>Integrations</a>

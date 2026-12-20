@@ -98,6 +98,7 @@ func wireApp(ctx context.Context, cfg *config.Config, database *db.DB, logger *s
 		return nil, err
 	}
 
+	appVersion, appReleaseDate := resolveBuildInfo(version, releaseDate)
 	srv, err := web.NewServer(web.Config{
 		DB:                   database,
 		Sessions:             sessions,
@@ -111,6 +112,8 @@ func wireApp(ctx context.Context, cfg *config.Config, database *db.DB, logger *s
 		IntegrationAllowBody: cfg.IntegrationAllowBody,
 		OktaOrigin:           cfg.OktaOrigin(),
 		OrgName:              cfg.OrgName,
+		Version:              appVersion,
+		ReleaseDate:          appReleaseDate,
 		DevMode:              cfg.DevMode,
 		Logger:               logger,
 	})

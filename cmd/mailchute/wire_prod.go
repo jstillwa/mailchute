@@ -169,6 +169,7 @@ func wireApp(ctx context.Context, cfg *config.Config, database *db.DB, logger *s
 		}
 	}
 
+	appVersion, appReleaseDate := resolveBuildInfo(version, releaseDate)
 	srv, err := web.NewServer(web.Config{
 		DB:                   database,
 		Sessions:             sessions,
@@ -199,11 +200,13 @@ func wireApp(ctx context.Context, cfg *config.Config, database *db.DB, logger *s
 				}
 			}
 		},
-		OktaOrigin: cfg.OktaOrigin(),
-		HooksHost:  hooksHost,
-		OrgName:    cfg.OrgName,
-		DevMode:    false,
-		Logger:     logger,
+		OktaOrigin:  cfg.OktaOrigin(),
+		HooksHost:   hooksHost,
+		OrgName:     cfg.OrgName,
+		Version:     appVersion,
+		ReleaseDate: appReleaseDate,
+		DevMode:     false,
+		Logger:      logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init web server: %w", err)

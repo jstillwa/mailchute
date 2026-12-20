@@ -48,6 +48,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      - name: Capture release metadata
+        id: release_meta
+        run: |
+          echo "date=$(git show -s --format=%cs HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Build and push GHCR image
         uses: docker/build-push-action@v6
         with:
@@ -58,3 +63,4 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ github.ref_name }}
+            RELEASE_DATE=${{ steps.release_meta.outputs.date }}

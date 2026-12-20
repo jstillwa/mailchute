@@ -21,8 +21,24 @@ type templateSet struct {
 	pages map[string]*template.Template
 }
 
-func loadTemplates() (*templateSet, error) {
+func formatBrandVersionTip(version, releaseDate string) string {
+	v := strings.TrimSpace(version)
+	if v == "" {
+		v = "dev"
+	}
+	d := strings.TrimSpace(releaseDate)
+	if d != "" {
+		return fmt.Sprintf("Mailchute %s · Released %s", v, d)
+	}
+	return fmt.Sprintf("Mailchute %s", v)
+}
+
+func loadTemplates(appVersion, appReleaseDate string) (*templateSet, error) {
+	brandTip := formatBrandVersionTip(appVersion, appReleaseDate)
 	funcs := template.FuncMap{
+		"brandVersionTip": func() string {
+			return brandTip
+		},
 		"eq": func(a, b any) bool {
 			return fmt.Sprint(a) == fmt.Sprint(b)
 		},

@@ -4,6 +4,7 @@
 FROM golang:1.27-alpine AS builder
 
 ARG VERSION=dev
+ARG RELEASE_DATE=
 
 WORKDIR /src
 
@@ -15,7 +16,7 @@ COPY internal/ internal/
 COPY web/ web/
 
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-    go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" \
+    go build -trimpath -ldflags="-s -w -X main.version=${VERSION} -X main.releaseDate=${RELEASE_DATE}" \
     -o /out/mailchute ./cmd/mailchute
 
 # --- Stage 2: minimal non-root runtime image ---

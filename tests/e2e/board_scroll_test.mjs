@@ -78,7 +78,15 @@ function buildDevmodeBinary(tmpDir) {
   const binPath = path.join(tmpDir, "mailchute");
   const result = spawnSync(
     "go",
-    ["build", "-tags", "devmode", "-o", binPath, "./cmd/mailchute"],
+    [
+      "build",
+      "-tags",
+      "devmode",
+      "-ldflags=-X main.version=v1.2.1-e2e -X main.releaseDate=2026-12-20",
+      "-o",
+      binPath,
+      "./cmd/mailchute",
+    ],
     {
       cwd: REPO_ROOT,
       encoding: "utf8",
@@ -2013,6 +2021,160 @@ async function runScenario11(ctx) {
   }
 }
 
+// Scenario 12: Brand logo tooltip reflects -ldflags metadata and toggles on hover and focus.
+async function runScenario12(ctx) {
+  const expectedTip = "Mailchute v1.2.1-e2e · Released 2026-12-20";
+  const loginRes = await fetch(`${ctx.origin}/dev/login`, {
+    method: "POST",
+    headers: {
+      Origin: ctx.origin,
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: new URLSearchParams({
+      email: "scroll-s12@example.com",
+      display_name: "Tooltip Tester",
+    }).toString(),
+    redirect: "manual",
+  });
+  assert.equal(loginRes.status, 303, `Scenario 12: dev login failed: ${loginRes.status}`);
+  const sc = loginRes.headers.get("set-cookie") ?? "";
+  assert.ok(sc.startsWith("mailsorter_session="), "Scenario 12: missing session cookie");
+  const cookieHeader = sc.split(";")[0];
+  const cookieValue = cookieHeader.slice("mailsorter_session=".length);
+
+  // Dismiss welcome tutorial so its top-layer dialog does not obscure pointer hover on .brand.
+  const homeRes = await fetch(`${ctx.origin}/`, {
+    headers: { Cookie: cookieHeader },
+  });
+  assert.equal(homeRes.status, 200, `Scenario 12: initial GET / failed: ${homeRes.status}`);
+  const csrf = extractHiddenInput(await homeRes.text(), "csrf_token");
+  assert.ok(csrf, "Scenario 12: missing csrf_token");
+  const dismissRes = await fetch(`${ctx.origin}/tutorial/dismiss`, {
+    method: "POST",
+    headers: {
+      Origin: ctx.origin,
+      Cookie: cookieHeader,
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: new URLSearchParams({ csrf_token: csrf }).toString(),
+    redirect: "manual",
+  });
+  assert.ok(
+    dismissRes.status === 303 || dismissRes.status === 200,
+    `Scenario 12: tutorial dismiss failed: ${dismissRes.status}`,
+  );
+
+  async function waitForTooltipState(page, wantVisible) {
+    const wantVisibility = wantVisible ? "visible" : "hidden";
+    const wantOpacity = wantVisible ? "1" : "0";
+    const deadline = Date.now() + 2000;
+    let last = null;
+    while (Date.now() < deadline) {
+      last = await page.eval(`(() => {
+        const tip = document.getElementById("brand-version-tip");
+        if (!tip) return null;
+        const style = getComputedStyle(tip);
+        const r = tip.getBoundingClientRect();
+        return {
+          text: (tip.textContent || "").trim(),
+          role: tip.getAttribute("role"),
+          visibility: style.visibility,
+          opacity: style.opacity,
+          rect: { top: r.top, left: r.left, bottom: r.bottom, right: r.right, width: r.width, height: r.height },
+          scrollWidth: document.documentElement.scrollWidth,
+          clientWidth: document.documentElement.clientWidth,
+        };
+      })()`);
+      if (last && last.visibility === wantVisibility && last.opacity === wantOpacity) {
+        return last;
+      }
+      await sleep(30);
+    }
+    throw new Error(
+      `Scenario 12: timed out waiting for tooltip visibility=${wantVisibility} opacity=${wantOpacity}, last=${JSON.stringify(last)}`,
+    );
+  }
+
+  const { page, cleanup } = await openIsolatedPage(
+    ctx.browserCdp,
+    ctx.cdpPort,
+    ctx.origin,
+    cookieValue,
+  );
+  try {
+    await navigateAndWait(page, `${ctx.origin}/`);
+
+    const initial = await page.eval(`(() => {
+      const brand = document.querySelector(".brand");
+      const tip = document.getElementById("brand-version-tip");
+      if (!brand || !tip) return null;
+      const style = getComputedStyle(tip);
+      const r = brand.getBoundingClientRect();
+      return {
+        describedBy: brand.getAttribute("aria-describedby"),
+        hasTitle: brand.hasAttribute("title"),
+        text: (tip.textContent || "").trim(),
+        role: tip.getAttribute("role"),
+        visibility: style.visibility,
+        opacity: style.opacity,
+        centerX: r.left + r.width / 2,
+        centerY: r.top + r.height / 2,
+      };
+    })()`);
+    assert.ok(initial, "Scenario 12: missing .brand or #brand-version-tip");
+    assert.equal(initial.describedBy, "brand-version-tip", "Scenario 12: wrong aria-describedby");
+    assert.equal(initial.hasTitle, false, "Scenario 12: .brand must not have a title attribute");
+    assert.equal(initial.role, "tooltip", "Scenario 12: #brand-version-tip must have role=tooltip");
+    assert.equal(initial.text, expectedTip, `Scenario 12: tooltip text = ${initial.text}`);
+    assert.equal(initial.visibility, "hidden", "Scenario 12: tooltip should start hidden");
+    assert.equal(initial.opacity, "0", "Scenario 12: tooltip should start with opacity 0");
+
+    await page.send("Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x: initial.centerX,
+      y: initial.centerY,
+      button: "none",
+    });
+    const hovered = await waitForTooltipState(page, true);
+    assert.ok(
+      hovered.rect.top >= 0 &&
+        hovered.rect.left >= 0 &&
+        hovered.rect.bottom <= VIEWPORT.height &&
+        hovered.rect.right <= VIEWPORT.width,
+      `Scenario 12: hovered tooltip outside viewport: ${JSON.stringify(hovered.rect)}`,
+    );
+    assert.ok(
+      hovered.scrollWidth <= hovered.clientWidth,
+      `Scenario 12: hovered tooltip caused horizontal overflow (${hovered.scrollWidth} > ${hovered.clientWidth})`,
+    );
+
+    await page.send("Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x: VIEWPORT.width - 20,
+      y: VIEWPORT.height - 20,
+      button: "none",
+    });
+    await waitForTooltipState(page, false);
+
+    const activeIsBrand = await page.eval(`(() => {
+      const brand = document.querySelector(".brand");
+      brand?.focus();
+      return document.activeElement === brand;
+    })()`);
+    assert.equal(activeIsBrand, true, "Scenario 12: failed to focus .brand");
+    const focused = await waitForTooltipState(page, true);
+    assert.ok(
+      focused.rect.top >= 0 &&
+        focused.rect.left >= 0 &&
+        focused.rect.bottom <= VIEWPORT.height &&
+        focused.rect.right <= VIEWPORT.width,
+      `Scenario 12: focused tooltip outside viewport: ${JSON.stringify(focused.rect)}`,
+    );
+  } finally {
+    await cleanup();
+  }
+}
+
 async function main() {
   const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mailchute-e2e-")));
   let serverProc = null;
@@ -2144,6 +2306,10 @@ async function main() {
       {
         name: "11. Safety notices collapse by default, keep state across morph, and jump to deep card",
         fn: () => runScenario11(ctx),
+      },
+      {
+        name: "12. Brand logo tooltip shows build version/date on hover and focus",
+        fn: () => runScenario12(ctx),
       },
     ];
 

@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -20,6 +22,33 @@ import (
 	"github.com/jstillwa/mailchute/internal/mailrun"
 	"github.com/jstillwa/mailchute/internal/web"
 )
+
+var (
+	version     = "dev"
+	releaseDate = ""
+)
+
+func resolveBuildInfo(ver, relDate string) (string, string) {
+	ver = strings.TrimSpace(ver)
+	relDate = strings.TrimSpace(relDate)
+	if ver == "" {
+		ver = "dev"
+	}
+	if relDate == "" {
+		if info, ok := debug.ReadBuildInfo(); ok {
+			for _, s := range info.Settings {
+				if s.Key != "vcs.time" {
+					continue
+				}
+				if t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(s.Value)); err == nil {
+					relDate = t.UTC().Format("2006-01-02")
+				}
+				break
+			}
+		}
+	}
+	return ver, relDate
+}
 
 type appWiring struct {
 	devWiring
@@ -69,13 +98,21 @@ func run(logger *slog.Logger) error {
 		IdleTimeout:       60 * time.Second,
 	}
 
+	appVersion, appReleaseDate := resolveBuildInfo(version, releaseDate)
+
 	errCh := make(chan error, 2)
 	var wg sync.WaitGroup
 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		logger.Info("mailchute: starting http server", "addr", cfg.ListenAddr, "env", cfg.Env, "dev_mode", cfg.DevMode)
+		logger.Info("mailchute: starting http server",
+			"addr", cfg.ListenAddr,
+			"env", cfg.Env,
+			"dev_mode", cfg.DevMode,
+			"version", appVersion,
+			"release_date", appReleaseDate,
+		)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("http server: %w", err)
 			return
