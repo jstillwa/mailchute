@@ -715,10 +715,32 @@ func validID(s string) bool {
 	return len(s) > 0 && len(s) <= MaxIDLen && idPattern.MatchString(s)
 }
 
+// WarningKind identifies the category of a non-blocking publish notice.
+type WarningKind string
+
+const (
+	WarnAIDelete      WarningKind = "ai_delete"
+	WarnAIIntegration WarningKind = "ai_integration"
+	WarnIncludeBody   WarningKind = "include_body"
+)
+
 // Warning is a non-blocking publish notice.
 type Warning struct {
-	NodeID  NodeID
-	Message string
+	Kind            WarningKind
+	NodeID          NodeID
+	NodeTitle       string
+	SourceNodeID    NodeID
+	SourceNodeTitle string
+	Message         string
+}
+
+func nodeDisplayTitle(n *Node, fallback NodeID) string {
+	if n != nil {
+		if title := strings.TrimSpace(n.Title); title != "" {
+			return title
+		}
+	}
+	return string(fallback)
 }
 
 // PublishWarnings lists risky-but-valid shapes the publish screen asks the
@@ -740,22 +762,36 @@ func PublishWarnings(w *Workflow) []Warning {
 			viaDecider = id
 		}
 		if n.Type == TypeAction && n.Action.Placement == PlacementDelete && viaDecider != "" {
+			sourceTitle := nodeDisplayTitle(w.Nodes[viaDecider], viaDecider)
+			targetTitle := nodeDisplayTitle(n, id)
 			out = append(out, Warning{
-				NodeID:  id,
-				Message: fmt.Sprintf("AI step %q can send mail to Deleted Items through %q", viaDecider, id),
+				Kind:            WarnAIDelete,
+				NodeID:          id,
+				NodeTitle:       targetTitle,
+				SourceNodeID:    viaDecider,
+				SourceNodeTitle: sourceTitle,
+				Message:         fmt.Sprintf("AI step %q can send mail to Deleted Items through %q", sourceTitle, targetTitle),
 			})
 		}
 		if n.Type == TypeIntegration && n.Integration != nil {
+			targetTitle := nodeDisplayTitle(n, id)
 			if viaDecider != "" {
+				sourceTitle := nodeDisplayTitle(w.Nodes[viaDecider], viaDecider)
 				out = append(out, Warning{
-					NodeID:  id,
-					Message: fmt.Sprintf("AI step %q can trigger integration %q", viaDecider, id),
+					Kind:            WarnAIIntegration,
+					NodeID:          id,
+					NodeTitle:       targetTitle,
+					SourceNodeID:    viaDecider,
+					SourceNodeTitle: sourceTitle,
+					Message:         fmt.Sprintf("AI step %q can trigger integration %q", sourceTitle, targetTitle),
 				})
 			}
 			if n.Integration.IncludeBody {
 				out = append(out, Warning{
-					NodeID:  id,
-					Message: fmt.Sprintf("integration %q sets include_body and sends the email body externally", id),
+					Kind:      WarnIncludeBody,
+					NodeID:    id,
+					NodeTitle: targetTitle,
+					Message:   fmt.Sprintf("Integration %q sets include_body and sends the email body externally", targetTitle),
 				})
 			}
 		}

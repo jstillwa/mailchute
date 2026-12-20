@@ -1177,13 +1177,17 @@
     var assistantPanel = document.getElementById("assistant-panel");
     var chuteDetails = document.getElementById("chute-details");
     var customEmailDetails = document.getElementById("custom-email-details");
+    var safetyNoticesDetails = document.getElementById("safety-notices-details");
     var toggleEl = source && typeof source.closest === "function" ? source.closest(".peg-toggle") : null;
+    var jumpLink = source && typeof source.closest === "function" ? source.closest("[data-jump-node]") : null;
     return {
       winY: window.scrollY,
       boardLeft: board ? board.scrollLeft : 0,
       assistantWasOpen: Boolean(assistantPanel && assistantPanel.open),
       chuteWasOpen: Boolean(chuteDetails && chuteDetails.open),
       customEmailWasOpen: Boolean(customEmailDetails && customEmailDetails.open),
+      safetyNoticesWasOpen: Boolean(safetyNoticesDetails && safetyNoticesDetails.open),
+      jumpNodeID: jumpLink ? jumpLink.getAttribute("data-jump-node") || "" : "",
       anchor: captureBoardAnchor(source),
       openerIsToggle: Boolean(toggleEl)
     };
@@ -1203,7 +1207,27 @@
         customEmailDetails.open = true;
       }
     }
+    if (snapshot.safetyNoticesWasOpen) {
+      var safetyNoticesDetails = document.getElementById("safety-notices-details");
+      if (safetyNoticesDetails) {
+        safetyNoticesDetails.open = true;
+      }
+    }
     observeBoardFit();
+    if (snapshot.jumpNodeID) {
+      var jumpPeg = findPeg(snapshot.jumpNodeID);
+      if (jumpPeg) {
+        // Synchronous scroll prevents ResizeObserver board-fit updates from canceling smooth scrolling.
+        if (typeof jumpPeg.scrollIntoView === "function") {
+          jumpPeg.scrollIntoView({ block: "center", inline: "center", behavior: "auto" });
+        }
+        var jumpToggle = jumpPeg.querySelector(".peg-toggle");
+        if (jumpToggle && typeof jumpToggle.focus === "function") {
+          jumpToggle.focus({ preventScroll: true });
+        }
+        return;
+      }
+    }
     var board = document.getElementById("board");
     var maxY = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
     var desiredY = Math.min(maxY, Math.max(0, snapshot.winY));

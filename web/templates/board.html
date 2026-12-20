@@ -106,15 +106,29 @@
   {{end}}
 
   {{if .PublishWarnings}}
-  <section class="banner banner--warn" aria-label="Publish safety notices">
-    <div>
-      <strong>Safety notice on your sorting tree:</strong>
-      <ul>
+  <section class="banner banner--warn safety-notices" aria-label="Publish safety notices">
+    <details class="safety-notices-details" id="safety-notices-details">
+      <summary class="safety-notices-summary" id="safety-notices-summary">
+        <span class="safety-notices-chevron" aria-hidden="true"></span>
+        <span class="safety-notices-title">Safety {{if eq (len .PublishWarnings) 1}}notice{{else}}notices{{end}} on your sorting tree</span>
+        <span class="safety-notices-count">{{len .PublishWarnings}}</span>
+      </summary>
+      <ul class="safety-notices-list">
         {{range .PublishWarnings}}
-        <li>{{.Message}}</li>
+        <li>
+          {{- if eq .Kind "ai_delete" -}}
+          AI step <a class="safety-notice-link" href="/?edit={{.SourceNodeID}}#node-{{.SourceNodeID}}" hx-get="/?edit={{.SourceNodeID}}" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace" data-jump-node="{{.SourceNodeID}}">{{.SourceLabel}}</a> can send mail to Deleted Items through <a class="safety-notice-link" href="/?edit={{.TargetNodeID}}#node-{{.TargetNodeID}}" hx-get="/?edit={{.TargetNodeID}}" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace" data-jump-node="{{.TargetNodeID}}">{{.TargetLabel}}</a>
+          {{- else if eq .Kind "ai_integration" -}}
+          AI step <a class="safety-notice-link" href="/?edit={{.SourceNodeID}}#node-{{.SourceNodeID}}" hx-get="/?edit={{.SourceNodeID}}" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace" data-jump-node="{{.SourceNodeID}}">{{.SourceLabel}}</a> can trigger integration <a class="safety-notice-link" href="/?edit={{.TargetNodeID}}#node-{{.TargetNodeID}}" hx-get="/?edit={{.TargetNodeID}}" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace" data-jump-node="{{.TargetNodeID}}">{{.TargetLabel}}</a>{{if .TargetDetail}} <span class="safety-notice-detail">({{.TargetDetail}})</span>{{end}}
+          {{- else if eq .Kind "include_body" -}}
+          Integration <a class="safety-notice-link" href="/?edit={{.TargetNodeID}}#node-{{.TargetNodeID}}" hx-get="/?edit={{.TargetNodeID}}" hx-target="#board-fragment" hx-swap="outerMorph" hx-sync="#board-fragment:replace" data-jump-node="{{.TargetNodeID}}">{{.TargetLabel}}</a>{{if .TargetDetail}} <span class="safety-notice-detail">({{.TargetDetail}})</span>{{end}} sends the full email body externally
+          {{- else -}}
+          {{.PlainText}}
+          {{- end -}}
+        </li>
         {{end}}
       </ul>
-    </div>
+    </details>
   </section>
   {{end}}
 

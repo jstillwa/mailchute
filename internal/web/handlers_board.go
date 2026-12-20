@@ -374,7 +374,7 @@ func (s *Server) buildBoardViewModel(
 		ActiveVersion:         activeVer,
 		PreviousVersion:       prevVer,
 		CanUndo:               len(hist) > 0,
-		PublishWarnings:       warnings,
+		PublishWarnings:       buildPublishWarningVMs(wf, warnings, userConns),
 		DraftIssues:           draftIssues,
 		ConnectionWarnings:    connWarnings,
 		Toast:                 opts.Toast,
@@ -1397,7 +1397,13 @@ func (s *Server) handleWorkflowPublish(w http.ResponseWriter, r *http.Request, u
 	q.Set("toast", toastMsg)
 	q.Set("bmac_toast", s.signBanner(sess, "toast", toastMsg))
 	if len(warnings) > 0 {
-		warnMsg = warnings[0].Message
+		userConns, _ := s.db.ForUser(user.ID).ListConnections(r.Context())
+		warningVMs := buildPublishWarningVMs(wf, warnings, userConns)
+		if len(warningVMs) == 1 {
+			warnMsg = warningVMs[0].PlainText
+		} else {
+			warnMsg = fmt.Sprintf("Published with %d safety notices — expand Safety notices below to review.", len(warningVMs))
+		}
 		q.Set("warn", warnMsg)
 		q.Set("bmac_warn", s.signBanner(sess, "warn", warnMsg))
 	}

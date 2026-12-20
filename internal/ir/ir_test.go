@@ -426,9 +426,33 @@ func TestPublishWarnings(t *testing.T) {
 	}
 	w.Nodes["n_act_news"].Action = &Action{Placement: PlacementDelete}
 	got := PublishWarnings(w)
-	if len(got) != 1 || got[0].NodeID != "n_act_news" || !strings.Contains(got[0].Message, "n_dec_main") {
-		t.Fatalf("warnings = %v", got)
+	wantMsg := `AI step "AI Sort into Buckets" can send mail to Deleted Items through "Move to Newsletters + Mark Read"`
+	if len(got) != 1 ||
+		got[0].Kind != WarnAIDelete ||
+		got[0].SourceNodeID != "n_dec_main" ||
+		got[0].SourceNodeTitle != "AI Sort into Buckets" ||
+		got[0].NodeID != "n_act_news" ||
+		got[0].NodeTitle != "Move to Newsletters + Mark Read" ||
+		got[0].Message != wantMsg {
+		t.Fatalf("warnings = %+v", got)
 	}
+	t.Run("blank or whitespace title falls back to node ID", func(t *testing.T) {
+		wb := mustTemplate(t, "boss_jev")
+		wb.Nodes["n_dec_main"].Title = "   "
+		wb.Nodes["n_act_news"].Title = ""
+		wb.Nodes["n_act_news"].Action = &Action{Placement: PlacementDelete}
+		got := PublishWarnings(wb)
+		wantMsg := `AI step "n_dec_main" can send mail to Deleted Items through "n_act_news"`
+		if len(got) != 1 ||
+			got[0].Kind != WarnAIDelete ||
+			got[0].SourceNodeID != "n_dec_main" ||
+			got[0].SourceNodeTitle != "n_dec_main" ||
+			got[0].NodeID != "n_act_news" ||
+			got[0].NodeTitle != "n_act_news" ||
+			got[0].Message != wantMsg {
+			t.Fatalf("blank title warnings = %+v", got)
+		}
+	})
 	// A delete reached only through deterministic rules is not warned.
 	w = mustTemplate(t, "boss_jev")
 	w.Nodes["n_act_boss"].Action = &Action{Placement: PlacementDelete}
@@ -2488,8 +2512,15 @@ func TestPublishWarningsAndAndIntegration(t *testing.T) {
 			integrationNode("i1", "Slack", Integration{ConnectionID: "conn_slack", IncludeBody: false}),
 		)
 		got := PublishWarnings(w)
-		if len(got) != 1 || got[0].NodeID != "i1" || !containsAnyCI(got[0].Message, "ai", "decider", "dec1") {
-			t.Fatalf("warnings = %+v, want 1 AI/decider warning for i1", got)
+		wantMsg := `AI step "Urgent?" can trigger integration "Slack"`
+		if len(got) != 1 ||
+			got[0].Kind != WarnAIIntegration ||
+			got[0].SourceNodeID != "dec1" ||
+			got[0].SourceNodeTitle != "Urgent?" ||
+			got[0].NodeID != "i1" ||
+			got[0].NodeTitle != "Slack" ||
+			got[0].Message != wantMsg {
+			t.Fatalf("warnings = %+v, want 1 structured ai_integration warning for i1", got)
 		}
 	})
 
@@ -2504,8 +2535,15 @@ func TestPublishWarningsAndAndIntegration(t *testing.T) {
 			actionNode("m1", "Move", moveTo("Alerts", "", false, false)),
 		)
 		got := PublishWarnings(w)
-		if len(got) != 1 || got[0].NodeID != "i1" || !containsAnyCI(got[0].Message, "ai", "decider", "dec1") {
-			t.Fatalf("warnings = %+v, want 1 AI/decider warning for i1", got)
+		wantMsg := `AI step "Urgent?" can trigger integration "Jira"`
+		if len(got) != 1 ||
+			got[0].Kind != WarnAIIntegration ||
+			got[0].SourceNodeID != "dec1" ||
+			got[0].SourceNodeTitle != "Urgent?" ||
+			got[0].NodeID != "i1" ||
+			got[0].NodeTitle != "Jira" ||
+			got[0].Message != wantMsg {
+			t.Fatalf("warnings = %+v, want 1 structured ai_integration warning for i1", got)
 		}
 	})
 
@@ -2520,8 +2558,15 @@ func TestPublishWarningsAndAndIntegration(t *testing.T) {
 			actionNode("k1", "Keep", keepInbox("", false, false)),
 		)
 		got := PublishWarnings(w)
-		if len(got) != 1 || got[0].NodeID != "i1" || !containsAnyCI(got[0].Message, "body", "include_body") {
-			t.Fatalf("warnings = %+v, want 1 body/include_body warning for i1", got)
+		wantMsg := `Integration "Jira" sets include_body and sends the email body externally`
+		if len(got) != 1 ||
+			got[0].Kind != WarnIncludeBody ||
+			got[0].SourceNodeID != "" ||
+			got[0].SourceNodeTitle != "" ||
+			got[0].NodeID != "i1" ||
+			got[0].NodeTitle != "Jira" ||
+			got[0].Message != wantMsg {
+			t.Fatalf("warnings = %+v, want 1 structured include_body warning for i1", got)
 		}
 	})
 
@@ -2536,33 +2581,25 @@ func TestPublishWarningsAndAndIntegration(t *testing.T) {
 			actionNode("del1", "Delete", Action{Placement: PlacementDelete}),
 		)
 		got := PublishWarnings(w)
-		var i1Msgs []string
-		delWarnings := 0
+		var sawAIInt, sawBody, sawAIDel bool
 		for _, warn := range got {
-			switch warn.NodeID {
-			case "i1":
-				i1Msgs = append(i1Msgs, warn.Message)
-			case "del1":
-				delWarnings++
-			}
-		}
-		hasDistinctRisks := false
-		for a, msgA := range i1Msgs {
-			if !containsAnyCI(msgA, "ai", "decider", "dec1") {
-				continue
-			}
-			for b, msgB := range i1Msgs {
-				if a != b && containsAnyCI(msgB, "body", "include_body") {
-					hasDistinctRisks = true
-					break
+			switch warn.Kind {
+			case WarnAIIntegration:
+				if warn.SourceNodeID == "dec1" && warn.SourceNodeTitle == "Urgent?" && warn.NodeID == "i1" && warn.NodeTitle == "Jira" {
+					sawAIInt = true
+				}
+			case WarnIncludeBody:
+				if warn.SourceNodeID == "" && warn.SourceNodeTitle == "" && warn.NodeID == "i1" && warn.NodeTitle == "Jira" {
+					sawBody = true
+				}
+			case WarnAIDelete:
+				if warn.SourceNodeID == "dec1" && warn.SourceNodeTitle == "Urgent?" && warn.NodeID == "del1" && warn.NodeTitle == "Delete" {
+					sawAIDel = true
 				}
 			}
-			if hasDistinctRisks {
-				break
-			}
 		}
-		if !hasDistinctRisks || delWarnings != 1 {
-			t.Fatalf("expected distinct AI/decider warning and body/include_body warning on i1 plus 1 delete warning on del1, got %+v", got)
+		if len(got) != 3 || !sawAIInt || !sawBody || !sawAIDel {
+			t.Fatalf("expected structured ai_integration + include_body on i1 and ai_delete on del1, got %+v", got)
 		}
 	})
 }

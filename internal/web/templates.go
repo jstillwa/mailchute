@@ -130,7 +130,7 @@ type boardVM struct {
 	ActiveVersion         *db.WorkflowVersion
 	PreviousVersion       *db.WorkflowVersion
 	CanUndo               bool
-	PublishWarnings       []ir.Warning
+	PublishWarnings       []publishWarningVM
 	DraftIssues           []string
 	ConnectionWarnings    []connectionWarningVM
 	Toast                 string
@@ -146,6 +146,16 @@ type boardVM struct {
 	AutoAnimate           bool
 	Inspector             *inspectorVM
 	ShowTutorial          bool
+}
+
+type publishWarningVM struct {
+	Kind         ir.WarningKind
+	SourceNodeID ir.NodeID
+	SourceLabel  string
+	TargetNodeID ir.NodeID
+	TargetLabel  string
+	TargetDetail string
+	PlainText    string
 }
 
 type connectionWarningVM struct {
@@ -353,6 +363,94 @@ var ruleFieldLabels = map[ir.RuleField]string{
 	ir.FieldAgeDays:         "Older than (days)",
 	ir.FieldPreviewContains: "Subject or preview contains",
 	ir.FieldKnownThread:     "Known conversation thread",
+}
+
+func buildPublishWarningVMs(wf *ir.Workflow, warnings []ir.Warning, conns []db.IntegrationConnection) []publishWarningVM {
+	if len(warnings) == 0 {
+		return nil
+	}
+	connByID := make(map[string]db.IntegrationConnection, len(conns))
+	for _, c := range conns {
+		connByID[c.ID] = c
+	}
+	out := make([]publishWarningVM, 0, len(warnings))
+	for _, w := range warnings {
+		sourceLabel := strings.TrimSpace(w.SourceNodeTitle)
+		if sourceLabel == "" {
+			sourceLabel = string(w.SourceNodeID)
+		}
+		targetLabel := strings.TrimSpace(w.NodeTitle)
+		if targetLabel == "" {
+			targetLabel = string(w.NodeID)
+		}
+		var node *ir.Node
+		if wf != nil {
+			node = wf.Nodes[w.NodeID]
+		}
+		vm := publishWarningVM{
+			Kind:         w.Kind,
+			SourceNodeID: w.SourceNodeID,
+			SourceLabel:  sourceLabel,
+			TargetNodeID: w.NodeID,
+			TargetLabel:  targetLabel,
+			TargetDetail: integrationWarningDetail(node, targetLabel, connByID),
+		}
+		switch w.Kind {
+		case ir.WarnAIDelete:
+			vm.PlainText = fmt.Sprintf("AI step %q can send mail to Deleted Items through %q", vm.SourceLabel, vm.TargetLabel)
+		case ir.WarnAIIntegration:
+			if vm.TargetDetail != "" {
+				vm.PlainText = fmt.Sprintf("AI step %q can trigger integration %q (%s)", vm.SourceLabel, vm.TargetLabel, vm.TargetDetail)
+			} else {
+				vm.PlainText = fmt.Sprintf("AI step %q can trigger integration %q", vm.SourceLabel, vm.TargetLabel)
+			}
+		case ir.WarnIncludeBody:
+			if vm.TargetDetail != "" {
+				vm.PlainText = fmt.Sprintf("Integration %q (%s) sends the full email body externally", vm.TargetLabel, vm.TargetDetail)
+			} else {
+				vm.PlainText = fmt.Sprintf("Integration %q sends the full email body externally", vm.TargetLabel)
+			}
+		default:
+			vm.PlainText = w.Message
+		}
+		out = append(out, vm)
+	}
+	return out
+}
+
+func integrationWarningDetail(n *ir.Node, targetLabel string, connByID map[string]db.IntegrationConnection) string {
+	if n == nil || n.Type != ir.TypeIntegration || n.Integration == nil {
+		return ""
+	}
+	conn, ok := connByID[n.Integration.ConnectionID]
+	if !ok {
+		return ""
+	}
+	var parts []string
+	connName := strings.TrimSpace(conn.Name)
+	if connName != "" && !strings.Contains(strings.ToLower(targetLabel), strings.ToLower(connName)) {
+		parts = append(parts, connName)
+	}
+	if conn.Provider == "jira" && n.Integration.Params != nil {
+		pk := strings.TrimSpace(n.Integration.Params["project_key"])
+		rtID := strings.TrimSpace(n.Integration.Params["request_type_id"])
+		rtName := strings.TrimSpace(n.Integration.Params["request_type_name"])
+		it := strings.TrimSpace(n.Integration.Params["issue_type"])
+		if pk != "" && rtID != "" {
+			label := rtName
+			if label == "" {
+				label = rtID
+			}
+			parts = append(parts, pk+" · "+label)
+		} else if pk != "" && it != "" {
+			parts = append(parts, pk+" · "+it)
+		} else if pk != "" {
+			parts = append(parts, pk)
+		}
+	} else if len(parts) == 0 && conn.Provider != "" && !strings.Contains(strings.ToLower(targetLabel), strings.ToLower(conn.Provider)) {
+		parts = append(parts, conn.Provider)
+	}
+	return strings.Join(parts, " · ")
 }
 
 func allRuleFieldOptions() []ruleFieldOption {

@@ -537,6 +537,9 @@ async function seedTallWideWorkflow(origin, email) {
   const cookieValue = sessionCookie.slice("mailsorter_session=".length);
   return {
     cookieValue,
+    csrf,
+    rev,
+    postForm,
     deepRuleId,
     deepActionId,
     deepOpenLaneParentId: deepRuleId,
@@ -1892,6 +1895,124 @@ async function runScenario10(ctx) {
   }
 }
 
+// Scenario 11: Publish safety notices start collapsed, expand with readable links,
+// keep open state across HTMX morph, and jump/scroll/focus the referenced deep card.
+async function runScenario11(ctx) {
+  const seed = await seedTallWideWorkflow(ctx.origin, "scroll-s11@example.com");
+  const updateRes = await seed.postForm(
+    `/draft/nodes/${seed.deepActionId}`,
+    {
+      csrf_token: seed.csrf,
+      draft_revision: seed.rev,
+      title: "Delete Stale Alert",
+      placement: "delete",
+    },
+    { "HX-Request": "true" },
+  );
+  assert.equal(
+    updateRes.status,
+    200,
+    `Scenario 11: failed updating deepActionId to delete: ${updateRes.status}`,
+  );
+
+  const { page, cleanup } = await openIsolatedPage(
+    ctx.browserCdp,
+    ctx.cdpPort,
+    ctx.origin,
+    seed.cookieValue,
+  );
+  try {
+    await navigateAndWait(page, `${ctx.origin}/`);
+
+    const initialState = await page.eval(`(() => {
+      const details = document.getElementById("safety-notices-details");
+      const count = document.querySelector(".safety-notices-count")?.textContent?.trim() ?? "";
+      return {
+        exists: Boolean(details),
+        open: Boolean(details?.open),
+        count,
+      };
+    })()`);
+    assert.equal(initialState.exists, true, "Scenario 11: missing #safety-notices-details");
+    assert.equal(initialState.open, false, "Scenario 11: #safety-notices-details must start collapsed");
+    assert.equal(initialState.count, "1", `Scenario 11: expected notice count "1", got ${initialState.count}`);
+
+    await clickSelector(page, "#safety-notices-summary");
+    await waitForFrames(page, 2);
+
+    const expandedState = await page.eval(`(() => {
+      const details = document.getElementById("safety-notices-details");
+      const links = Array.from(document.querySelectorAll(".safety-notice-link")).map((a) => ({
+        text: (a.textContent || "").trim(),
+        nodeId: a.getAttribute("data-jump-node") || "",
+      }));
+      return { open: Boolean(details?.open), links };
+    })()`);
+    assert.equal(expandedState.open, true, "Scenario 11: clicking summary should expand notices");
+    assert.equal(expandedState.links.length, 2, `Scenario 11: expected 2 notice links, got ${expandedState.links.length}`);
+    for (const link of expandedState.links) {
+      assert.ok(link.text.length > 0, "Scenario 11: safety notice link text must be non-empty");
+      assert.ok(
+        !/^n_[0-9a-f]+$/i.test(link.text),
+        `Scenario 11: safety notice link leaked raw node ID ${link.text}`,
+      );
+    }
+    const targetLink = expandedState.links[1];
+    assert.equal(targetLink.nodeId, seed.deepActionId, "Scenario 11: target link should reference deepActionId");
+    assert.equal(targetLink.text, "Delete Stale Alert", `Scenario 11: target link text = ${targetLink.text}`);
+
+    const targetLinkSelector = `.safety-notice-link[data-jump-node="${seed.deepActionId}"]`;
+    const jumpResult = await runNetworkActionAndSettle(page, () =>
+      clickSelector(page, targetLinkSelector),
+    );
+    assert.equal(
+      jumpResult.fullReload,
+      false,
+      "Scenario 11: clicking safety notice link should perform HTMX partial morph",
+    );
+
+    const afterJump = await page.eval(`(() => {
+      const details = document.getElementById("safety-notices-details");
+      const card = document.getElementById(${JSON.stringify("node-" + seed.deepActionId)});
+      const toggle = card?.querySelector(".peg-toggle");
+      const toggleRect = toggle?.getBoundingClientRect();
+      return {
+        detailsOpen: Boolean(details?.open),
+        cardIsOpen: Boolean(card?.classList.contains("is-open")),
+        winY: window.scrollY,
+        toggleRect: toggleRect
+          ? {
+              top: toggleRect.top,
+              bottom: toggleRect.bottom,
+              left: toggleRect.left,
+              right: toggleRect.right,
+            }
+          : null,
+        activeIsToggle: Boolean(toggle && document.activeElement === toggle),
+      };
+    })()`);
+
+    assert.equal(afterJump.detailsOpen, true, "Scenario 11: #safety-notices-details must stay open after morph");
+    assert.equal(afterJump.cardIsOpen, true, `Scenario 11: #node-${seed.deepActionId} must be .is-open`);
+    assert.ok(afterJump.winY > 400, `Scenario 11: expected page to scroll down to deep card, got winY=${afterJump.winY}`);
+    assert.ok(afterJump.toggleRect, "Scenario 11: missing target .peg-toggle rect");
+    assert.ok(
+      afterJump.toggleRect.top >= 0 &&
+        afterJump.toggleRect.bottom <= VIEWPORT.height &&
+        afterJump.toggleRect.left >= 0 &&
+        afterJump.toggleRect.right <= VIEWPORT.width,
+      `Scenario 11: target card toggle outside viewport: ${JSON.stringify(afterJump.toggleRect)}`,
+    );
+    assert.equal(
+      afterJump.activeIsToggle,
+      true,
+      "Scenario 11: document.activeElement must be the target card's .peg-toggle",
+    );
+  } finally {
+    await cleanup();
+  }
+}
+
 async function main() {
   const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mailchute-e2e-")));
   let serverProc = null;
@@ -2019,6 +2140,10 @@ async function main() {
       {
         name: "10. + Insert step above deep card opens newly inserted card within viewport",
         fn: () => runScenario10(ctx),
+      },
+      {
+        name: "11. Safety notices collapse by default, keep state across morph, and jump to deep card",
+        fn: () => runScenario11(ctx),
       },
     ];
 
