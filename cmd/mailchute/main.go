@@ -31,13 +31,17 @@ var (
 )
 
 func resolveBuildInfo(ver, relDate string) (string, string) {
+	return resolveBuildInfoWith(ver, relDate, debug.ReadBuildInfo)
+}
+
+func resolveBuildInfoWith(ver, relDate string, readInfo func() (*debug.BuildInfo, bool)) (string, string) {
 	ver = strings.TrimSpace(ver)
 	relDate = strings.TrimSpace(relDate)
 	if ver == "" {
 		ver = "dev"
 	}
-	if relDate == "" {
-		if info, ok := debug.ReadBuildInfo(); ok {
+	if relDate == "" && readInfo != nil {
+		if info, ok := readInfo(); ok && info != nil {
 			for _, s := range info.Settings {
 				if s.Key != "vcs.time" {
 					continue

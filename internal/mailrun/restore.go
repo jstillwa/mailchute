@@ -210,6 +210,7 @@ func (e *Executor) restoreSingleDecision(
 	}
 
 	currentID := msg.ID
+	movedBack := false
 	if isMovePlacement(effects.Placement) && pre.ParentFolderID != "" && msg.ParentFolderID != pre.ParentFolderID {
 		moved, moveErr := e.graph.MoveMessage(ctx, mailboxID, currentID, pre.ParentFolderID)
 		if moveErr != nil {
@@ -227,9 +228,16 @@ func (e *Executor) restoreSingleDecision(
 			}
 		}
 		currentID = moved.ID
+		movedBack = true
 	}
 
 	patch := buildReversePatch(msg.Categories, pre, effects)
+	if movedBack {
+		// Re-read post-move categories and ETag in PatchMessage for conflict-safe If-Match.
+		patch.ExistingCategories = nil
+	} else {
+		patch.ETag = msg.ETag
+	}
 	if err := e.graph.PatchMessage(ctx, mailboxID, currentID, patch); err != nil {
 		if graph.IsNotFound(err) {
 			return RestoreItemResult{

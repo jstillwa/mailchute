@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/jstillwa/mailchute/internal/coach"
 	"github.com/jstillwa/mailchute/internal/db"
 	"github.com/jstillwa/mailchute/internal/integration"
 	"github.com/jstillwa/mailchute/internal/ir"
@@ -97,21 +98,24 @@ func (s *Server) handleBoardGet(w http.ResponseWriter, r *http.Request, user db.
 }
 
 type boardRenderOpts struct {
-	Status      int
-	OKMsg       string
-	ErrMsg      string
-	ChuteErrMsg string
-	ChuteOpen   bool
-	Warn        string
-	Toast       string
-	Tpl         string
-	Email       string
-	Step        int
-	Drop        bool
-	EditID      ir.NodeID
-	OverrideWF  *ir.Workflow
-	JiraEditor  *jiraEditorVM
-	FieldErrors map[string]string
+	Status         int
+	OKMsg          string
+	ErrMsg         string
+	ChuteErrMsg    string
+	ChuteOpen      bool
+	AssistantOpen  bool
+	AssistantError string
+	Warn           string
+	Toast          string
+	Tpl            string
+	Email          string
+	Step           int
+	Drop           bool
+	EditID         ir.NodeID
+	OverrideWF     *ir.Workflow
+	OverrideRev    *int64
+	JiraEditor     *jiraEditorVM
+	FieldErrors    map[string]string
 }
 
 func isHTMXPartial(r *http.Request) bool {
@@ -150,8 +154,12 @@ func (s *Server) buildBoardViewModel(
 	if err != nil {
 		return boardVM{}, err
 	}
+	draftRev := dr.Revision
 	if opts.OverrideWF != nil {
 		wf = opts.OverrideWF
+		if opts.OverrideRev != nil {
+			draftRev = *opts.OverrideRev
+		}
 	}
 
 	var pending *pendingCoachState
@@ -256,18 +264,30 @@ func (s *Server) buildBoardViewModel(
 
 	var inspector *inspectorVM
 	if inspectID := strings.TrimSpace(r.URL.Query().Get("inspect")); inspectID != "" {
-		if deckState.LastDrop != nil && deckState.LastDrop.Email.ID == inspectID {
+		curDigest := draftIRDigest(dr.IRJSON)
+		if deckState.LastDrop != nil &&
+			deckState.LastDrop.Email.ID == inspectID &&
+			deckState.LastDrop.DraftRevision == dr.Revision &&
+			deckState.LastDrop.IRDigest == curDigest {
 			inspector = buildInspectorVM(deckState.LastDrop.Email, deckState.LastDrop.Steps, deckState.LastDrop.Summary)
 		} else {
-			for _, em := range deckState.Emails {
-				if em.ID == inspectID {
-					res, tErr := s.traceSampleEmail(ctx, user.ID, wf, em)
-					if tErr == nil {
-						inspector = buildInspectorVM(em, res.Steps, res.Summary)
-					} else {
-						inspector = buildInspectorVM(em, nil, "Trace unavailable: "+tErr.Error())
-					}
+			var target *coach.SampleEmail
+			for i := range deckState.Emails {
+				if deckState.Emails[i].ID == inspectID {
+					target = &deckState.Emails[i]
 					break
+				}
+			}
+			if target == nil && deckState.LastDrop != nil && deckState.LastDrop.Email.ID == inspectID {
+				em := deckState.LastDrop.Email
+				target = &em
+			}
+			if target != nil {
+				res, tErr := s.traceSampleEmail(ctx, user.ID, wf, *target)
+				if tErr == nil {
+					inspector = buildInspectorVM(*target, res.Steps, res.Summary)
+				} else {
+					inspector = buildInspectorVM(*target, nil, "Trace unavailable: "+tErr.Error())
 				}
 			}
 		}
@@ -284,7 +304,7 @@ func (s *Server) buildBoardViewModel(
 	if gErr != nil {
 		logWarn(s.logger, "web: list GAL summary failed", gErr)
 	}
-	assistantOpen := r.URL.Query().Get("assistant") == "open"
+	assistantOpen := opts.AssistantOpen || r.URL.Query().Get("assistant") == "open"
 	chuteOpen := opts.ChuteOpen || opts.Drop || opts.Step > 0 || opts.ChuteErrMsg != "" ||
 		r.URL.Query().Get("chute") == "open" || r.URL.Query().Get("drop") == "1" || r.URL.Query().Get("step") != ""
 	var jiraEditor *jiraEditorVM
@@ -297,6 +317,13 @@ func (s *Server) buildBoardViewModel(
 			origConnID := n.Integration.ConnectionID
 			connID := origConnID
 			if jiraRefresh {
+				if q.Has("draft_revision") {
+					if v, pErr := strconv.ParseInt(strings.TrimSpace(q.Get("draft_revision")), 10, 64); pErr == nil {
+						draftRev = v
+					} else {
+						draftRev = -1
+					}
+				}
 				wf = wf.Clone()
 				nCopy := wf.Nodes[editID]
 				if q.Has("title") {
@@ -385,7 +412,7 @@ func (s *Server) buildBoardViewModel(
 			}
 		}
 	}
-	rootVM := buildTreeVM(wf, editID, opts.FieldErrors, pending, galSummary, dr.Revision, csrfTok, s.integrationAllowBody, jiraEditor, userConns...)
+	rootVM := buildTreeVM(wf, editID, opts.FieldErrors, pending, galSummary, draftRev, csrfTok, s.integrationAllowBody, jiraEditor, userConns...)
 	return boardVM{
 		pageChrome: pageChrome{
 			ShowTopbar:     true,
@@ -402,7 +429,7 @@ func (s *Server) buildBoardViewModel(
 		ChuteOpen:             chuteOpen,
 		Templates:             ir.Templates(),
 		SelectedTemplate:      opts.Tpl,
-		DraftRevision:         dr.Revision,
+		DraftRevision:         draftRev,
 		HasUnpublishedChanges: hasUnpublished,
 		ActiveVersion:         activeVer,
 		PreviousVersion:       prevVer,
@@ -411,7 +438,7 @@ func (s *Server) buildBoardViewModel(
 		DraftIssues:           draftIssues,
 		ConnectionWarnings:    connWarnings,
 		Toast:                 opts.Toast,
-		Assistant:             buildAssistantVM(dr, wf, csrfTok, assistantOpen, ""),
+		Assistant:             buildAssistantVM(dr, wf, csrfTok, assistantOpen, opts.AssistantError),
 		Root:                  rootVM,
 		Bins:                  binsVM,
 		Deck:                  deckItems,
@@ -904,11 +931,12 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 				ovJira = &jiraEditorVM{NodeID: string(nodeID)}
 			}
 			s.renderBoardView(w, r, user, sess, boardRenderOpts{
-				Status:     status,
-				ErrMsg:     errMsg,
-				EditID:     nodeID,
-				OverrideWF: makeOverride(),
-				JiraEditor: ovJira,
+				Status:      status,
+				ErrMsg:      errMsg,
+				EditID:      nodeID,
+				OverrideWF:  makeOverride(),
+				OverrideRev: &expectedRev,
+				JiraEditor:  ovJira,
 			})
 			return
 		}
@@ -919,6 +947,7 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 				ErrMsg:      "Select an active integration connection.",
 				EditID:      nodeID,
 				OverrideWF:  makeOverride(),
+				OverrideRev: &expectedRev,
 				FieldErrors: map[string]string{"connection_id": "Connection is required."},
 			})
 			return
@@ -927,10 +956,11 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 		if cErr != nil && !errors.Is(cErr, db.ErrNotFound) {
 			logWarn(s.logger, "web: load connection for node update failed", cErr)
 			s.renderBoardView(w, r, user, sess, boardRenderOpts{
-				Status:     http.StatusInternalServerError,
-				ErrMsg:     "Could not load selected integration connection.",
-				EditID:     nodeID,
-				OverrideWF: makeOverride(),
+				Status:      http.StatusInternalServerError,
+				ErrMsg:      "Could not load selected integration connection.",
+				EditID:      nodeID,
+				OverrideWF:  makeOverride(),
+				OverrideRev: &expectedRev,
 			})
 			return
 		}
@@ -940,6 +970,7 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 				ErrMsg:      "Selected connection was not found or has been deleted.",
 				EditID:      nodeID,
 				OverrideWF:  makeOverride(),
+				OverrideRev: &expectedRev,
 				FieldErrors: map[string]string{"connection_id": "Connection not available."},
 			})
 			return
@@ -983,6 +1014,7 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 				ErrMsg:      msg,
 				EditID:      nodeID,
 				OverrideWF:  makeOverride(),
+				OverrideRev: &expectedRev,
 				JiraEditor:  ovJira,
 				FieldErrors: map[string]string{"params": msg},
 			})
@@ -1147,9 +1179,16 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 			}
 		}
 		fieldErrs := extractNodeFieldErrors(err, nodeID)
-		if errors.Is(err, ir.ErrBranchOccupied) && node.Type == ir.TypeIntegration {
-			fieldErrs = map[string]string{
-				"continue_next": "Delete the steps after this integration before turning off Continue to next step.",
+		if errors.Is(err, ir.ErrBranchOccupied) {
+			switch node.Type {
+			case ir.TypeIntegration:
+				fieldErrs = map[string]string{
+					"continue_next": "Delete the steps after this integration before turning off Continue to next step.",
+				}
+			case ir.TypeAction:
+				fieldErrs = map[string]string{
+					"placement": "Delete the steps after this action before changing it to a final destination.",
+				}
 			}
 		}
 		s.renderBoardView(w, r, user, sess, boardRenderOpts{
@@ -1157,6 +1196,7 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 			ErrMsg:      "Please check the highlighted fields below.",
 			EditID:      nodeID,
 			OverrideWF:  override,
+			OverrideRev: &expectedRev,
 			FieldErrors: fieldErrs,
 		})
 		return

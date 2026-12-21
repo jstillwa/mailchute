@@ -133,9 +133,11 @@ func (s *Server) handleActivityGet(w http.ResponseWriter, r *http.Request, user 
 	for _, dc := range decisions {
 		decisionIDs = append(decisionIDs, dc.ID)
 	}
+	var deliveryStatusWarn string
 	deliveriesByDec, delErr := repo.ListDeliveriesForDecisions(r.Context(), decisionIDs)
 	if delErr != nil {
 		logWarn(s.logger, "web: list activity deliveries failed", delErr)
+		deliveryStatusWarn = "Integration delivery statuses could not be loaded right now; badges may be incomplete."
 	}
 
 	rows := make([]activityRowVM, 0, len(decisions))
@@ -197,18 +199,19 @@ func (s *Server) handleActivityGet(w http.ResponseWriter, r *http.Request, user 
 			UnrestoredOnly: unrestoredOnly,
 			Limit:          limit,
 		},
-		TSVExportURL:      "/activity?" + tsvParams.Encode(),
-		Decisions:         rows,
-		HasRestorableLive: hasRestorableLive,
-		TotalCount:        totalCount,
-		StartRow:          startRow,
-		EndRow:            endRow,
-		Page:              page,
-		TotalPages:        totalPages,
-		HasPrev:           page > 1,
-		HasNext:           page < totalPages,
-		PrevURL:           prevURL,
-		NextURL:           nextURL,
+		TSVExportURL:          "/activity?" + tsvParams.Encode(),
+		DeliveryStatusWarning: deliveryStatusWarn,
+		Decisions:             rows,
+		HasRestorableLive:     hasRestorableLive,
+		TotalCount:            totalCount,
+		StartRow:              startRow,
+		EndRow:                endRow,
+		Page:                  page,
+		TotalPages:            totalPages,
+		HasPrev:               page > 1,
+		HasNext:               page < totalPages,
+		PrevURL:               prevURL,
+		NextURL:               nextURL,
 	})
 }
 

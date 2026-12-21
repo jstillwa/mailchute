@@ -1144,25 +1144,20 @@ func TestDispatcherPeriodicScrubExpiredDeliveryPayloads(t *testing.T) {
 	reg := NewDefaultRegistry(DefaultRegistryConfig{WebhookAllowedHosts: []string{"*"}})
 	wh, _ := reg.Get("webhook")
 	conn, _ := seedConnection(t, r, ks, wh, ConnectionInput{Name: "Scrub", URL: config.Secret("https://hooks.example.com/scrub")}, nil)
+	// Pause the connection so workers can never claim deliveries while we test
+	// startup + periodic payload scrubbing (no race between enqueue and defer).
+	if err := r.SetConnectionStatus(context.Background(), conn.ID, db.ConnPaused, false); err != nil {
+		t.Fatal(err)
+	}
 
-	decExpired := enqueueDelivery(t, r, ks, v.ID, "msg_exp", "del_exp", "n1", conn.ID, DeliveryPayload{
+	// Seed a startup sentinel row so we can deterministically observe that
+	// Dispatcher.runScrubber has completed its startup scrub before we insert
+	// the rows that must be handled by the periodic ticker.
+	decStartup := enqueueDelivery(t, r, ks, v.ID, "msg_startup_exp", "del_startup_exp", "n1", conn.ID, DeliveryPayload{
 		Email: sampleEmailContext(),
 		Node:  NodeConfig{NodeID: "n1"},
 	})
-	decFresh := enqueueDelivery(t, r, ks, v.ID, "msg_fresh", "del_fresh", "n1", conn.ID, DeliveryPayload{
-		Email: sampleEmailContext(),
-		Node:  NodeConfig{NodeID: "n1"},
-	})
-
-	// Defer both far in the future so workers do not claim them; backdate del_exp > 24h.
-	future := time.Now().Add(2 * time.Hour)
-	if err := d.MarkDeliveryDeferred(context.Background(), "del_exp", future); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.MarkDeliveryDeferred(context.Background(), "del_fresh", future); err != nil {
-		t.Fatal(err)
-	}
-	sqlBackdateCreatedAt(t, dbPath, "del_exp", time.Now().Add(-25*time.Hour))
+	sqlBackdateCreatedAt(t, dbPath, "del_startup_exp", time.Now().Add(-25*time.Hour))
 
 	client := NewSafeHTTPClient(SafeClientConfig{
 		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -1175,8 +1170,8 @@ func TestDispatcherPeriodicScrubExpiredDeliveryPayloads(t *testing.T) {
 		Client:        client,
 		Registry:      reg,
 		Workers:       1,
-		PollInterval:  20 * time.Millisecond,
-		ScrubInterval: 20 * time.Millisecond,
+		PollInterval:  time.Hour,
+		ScrubInterval: 25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1184,7 +1179,25 @@ func TestDispatcherPeriodicScrubExpiredDeliveryPayloads(t *testing.T) {
 	stop := startDispatcher(t, disp)
 	defer stop()
 
-	waitUntil(t, 5*time.Second, "expired delivery payload scrubbed and failed", func() bool {
+	// Wait until the startup scrub has definitively completed.
+	waitUntil(t, 5*time.Second, "startup scrub completed on sentinel delivery", func() bool {
+		dl := loadDelivery(t, r, decStartup, "del_startup_exp")
+		return len(dl.PayloadCiphertext) == 0 && dl.Status == db.DeliveryFailed
+	})
+
+	// Insert and backdate expired + fresh deliveries AFTER startup scrub completed,
+	// proving that the periodic ticker actually performs scrubbing.
+	decExpired := enqueueDelivery(t, r, ks, v.ID, "msg_exp", "del_exp", "n1", conn.ID, DeliveryPayload{
+		Email: sampleEmailContext(),
+		Node:  NodeConfig{NodeID: "n1"},
+	})
+	decFresh := enqueueDelivery(t, r, ks, v.ID, "msg_fresh", "del_fresh", "n1", conn.ID, DeliveryPayload{
+		Email: sampleEmailContext(),
+		Node:  NodeConfig{NodeID: "n1"},
+	})
+	sqlBackdateCreatedAt(t, dbPath, "del_exp", time.Now().Add(-25*time.Hour))
+
+	waitUntil(t, 5*time.Second, "periodic ticker scrubbed expired delivery payload", func() bool {
 		dl := loadDelivery(t, r, decExpired, "del_exp")
 		return len(dl.PayloadCiphertext) == 0 && dl.Status == db.DeliveryFailed
 	})
@@ -1685,5 +1698,71 @@ func TestDispatcherStatusWriteRetryDoesNotDoubleIncrementCircuitBreaker(t *testi
 	logMu.Unlock()
 	if !strings.Contains(logs, "disk I/O error: real sqlite failure") {
 		t.Fatalf("expected commit failure log to include real error details, got:\n%s", logs)
+	}
+}
+
+func TestDispatcherForwardsLoggerToJiraProvider(t *testing.T) {
+	d, _ := openDispDB(t)
+	ks := newTestKeystore(t)
+	u := createActiveSortingUser(t, d, "jiralog")
+	r := d.ForUser(u.ID)
+	v := publishMinimalVersion(t, r)
+
+	// Registry created without Logger: Dispatcher's injected Logger should still capture Jira warnings.
+	reg := NewDefaultRegistry(DefaultRegistryConfig{})
+	jp, _ := reg.Get("jira")
+	conn, _ := seedJiraClassicConnection(t, r, ks, jp, "Jira JSM", "jsm-log.atlassian.net", "bot@acme.example", "tok-123")
+
+	decID := enqueueDelivery(t, r, ks, v.ID, "msg_jlog", "del_jlog", "n_jsm", conn.ID, DeliveryPayload{
+		Email: sampleEmailContext(),
+		Node: NodeConfig{
+			NodeID: "n_jsm",
+			Params: map[string]string{"project_key": "ITHELP", "service_desk_id": "2", "request_type_id": "1"},
+		},
+	})
+
+	client := NewSafeHTTPClient(SafeClientConfig{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.Method {
+			case http.MethodPost:
+				return makeHTTPResp(http.StatusCreated, []byte(`{"issueKey":"ITHELP-777"}`), nil), nil
+			case http.MethodPut:
+				return makeHTTPResp(http.StatusForbidden, []byte(`{"errorMessages":["forbidden"]}`), nil), nil
+			default:
+				return makeHTTPResp(http.StatusNotFound, nil, nil), nil
+			}
+		}),
+	})
+
+	var (
+		logMu  sync.Mutex
+		logBuf bytes.Buffer
+	)
+	logger := slog.New(slog.NewJSONHandler(&syncBuffer{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	disp, err := NewDispatcher(DispatcherConfig{
+		DB:           d,
+		Keystore:     ks,
+		Client:       client,
+		Registry:     reg,
+		Workers:      1,
+		PollInterval: 15 * time.Millisecond,
+		Logger:       logger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := startDispatcher(t, disp)
+	defer stop()
+
+	waitUntil(t, 5*time.Second, "JSM delivery completed", func() bool {
+		return loadDelivery(t, r, decID, "del_jlog").Status == db.DeliveryDelivered
+	})
+
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+	if !strings.Contains(logs, "jsm dedup label put failed") || !strings.Contains(logs, "jsm dedup label put disabled cached") {
+		t.Fatalf("expected Jira warnings in Dispatcher's injected logger, got:\n%s", logs)
 	}
 }

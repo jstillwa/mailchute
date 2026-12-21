@@ -565,6 +565,7 @@ func (e *Executor) applyPatchIfNeeded(ctx context.Context, mailboxID string, msg
 		return nil
 	}
 	patch := buildGraphPatch(msg.Categories, planned)
+	patch.ETag = msg.ETag
 	return e.graph.PatchMessage(ctx, mailboxID, msg.ID, patch)
 }
 
@@ -872,8 +873,17 @@ func (e *Executor) patchAndCompleteIntent(
 		return err
 	}
 
+	var (
+		cats []string
+		etag string
+	)
+	if !applied.Moved {
+		cats = msg.Categories
+		etag = msg.ETag
+	}
 	msgSummary := graph.MessageSummary{
 		ID:                     finalID,
+		ETag:                   etag,
 		InternetMessageID:      intent.InternetMessageID,
 		ConversationID:         planned.ConversationID,
 		Subject:                planned.Subject,
@@ -881,7 +891,7 @@ func (e *Executor) patchAndCompleteIntent(
 		Sender:                 msg.Sender,
 		BodyPreview:            msg.BodyPreview,
 		ReceivedDateTime:       intent.ReceivedAt,
-		Categories:             msg.Categories,
+		Categories:             cats,
 		InternetMessageHeaders: msg.InternetMessageHeaders,
 	}
 	if err := e.applyPatchIfNeeded(ctx, mailboxID, msgSummary, planned); err != nil {

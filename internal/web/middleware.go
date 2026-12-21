@@ -51,6 +51,66 @@ func sanitizeOriginForCSP(raw string) string {
 	return "https://" + strings.ToLower(u.Host)
 }
 
+type statusRecorder struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	if !r.wroteHeader {
+		r.status = code
+		r.wroteHeader = true
+	}
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(p []byte) (int, error) {
+	if !r.wroteHeader {
+		r.status = http.StatusOK
+		r.wroteHeader = true
+	}
+	return r.ResponseWriter.Write(p)
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
+func (s *Server) withAccessLog(surface string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		method := r.Method
+		path := r.URL.Path
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+
+		next.ServeHTTP(rec, r)
+
+		logger := s.logger
+		if logger == nil {
+			logger = slog.Default()
+		}
+		durationMS := time.Since(start).Milliseconds()
+		if path == "/health" || path == "/readyz" {
+			logger.Debug("http request",
+				"surface", surface,
+				"method", method,
+				"path", path,
+				"status", rec.status,
+				"duration_ms", durationMS,
+			)
+			return
+		}
+		logger.Info("http request",
+			"surface", surface,
+			"method", method,
+			"path", path,
+			"status", rec.status,
+			"duration_ms", durationMS,
+		)
+	})
+}
+
 func (s *Server) withSecurityAndRecovery(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {

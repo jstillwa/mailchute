@@ -2,6 +2,8 @@ package web
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -99,6 +101,7 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 		return
 	}
 	st := decodeDeckState(dr.DeckJSON)
+	curDigest := draftIRDigest(dr.IRJSON)
 	mode := strings.TrimSpace(r.FormValue("mode"))
 
 	switch mode {
@@ -120,6 +123,8 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 			lastRes = res
 		}
 		st.LastDrop = &storedDropTrace{
+			DraftRevision:       dr.Revision,
+			IRDigest:            curDigest,
 			Email:               lastEmail,
 			Steps:               lastRes.Steps,
 			Folder:              lastRes.Effects.Folder,
@@ -163,6 +168,8 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 		st.Landings[em.ID] = res.Effects.Folder
 		pruneDeckLandings(&st)
 		st.LastDrop = &storedDropTrace{
+			DraftRevision:       dr.Revision,
+			IRDigest:            curDigest,
 			Email:               em,
 			Steps:               res.Steps,
 			Folder:              res.Effects.Folder,
@@ -196,9 +203,18 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 			return
 		}
 
-		// On "step", advance over stored st.LastDrop.Steps if this email was already
-		// traced, avoiding duplicate decider calls.
-		if mode != "step" || st.LastDrop == nil || st.LastDrop.Email.ID != picked.ID {
+		// On "step", advance over stored st.LastDrop.Steps only when this email was
+		// already traced against the current draft revision and IR, avoiding
+		// duplicate decider calls without replaying an obsolete trace.
+		traceMatchesDraft := st.LastDrop != nil &&
+			st.LastDrop.Email.ID == picked.ID &&
+			st.LastDrop.DraftRevision == dr.Revision &&
+			st.LastDrop.IRDigest == curDigest
+		reevaluated := false
+		if mode != "step" || !traceMatchesDraft {
+			if mode == "step" && st.LastDrop != nil && st.LastDrop.Email.ID == picked.ID {
+				reevaluated = true
+			}
 			res, tErr := s.traceSampleEmail(r.Context(), user.ID, wf, *picked)
 			if tErr != nil {
 				s.renderDropError(w, r, user, sess, http.StatusUnprocessableEntity, "Test drop failed: "+tErr.Error())
@@ -206,6 +222,8 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 			}
 			st.Landings[picked.ID] = res.Effects.Folder
 			st.LastDrop = &storedDropTrace{
+				DraftRevision:       dr.Revision,
+				IRDigest:            curDigest,
 				Email:               *picked,
 				Steps:               res.Steps,
 				Folder:              res.Effects.Folder,
@@ -222,21 +240,30 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 		q.Set("email", picked.ID)
 		stepNum := 0
 		dropAnim := true
+		toastMsg := ""
 		if mode == "step" {
 			stepNum, _ = strconv.Atoi(strings.TrimSpace(r.FormValue("step")))
-			if stepNum < 1 {
+			if reevaluated || stepNum < 1 {
 				stepNum = 1
 			}
 			q.Set("step", strconv.Itoa(stepNum))
 			dropAnim = false
+			if reevaluated {
+				toastMsg = "Draft changed — restarted step trace against latest draft"
+			}
 		} else {
 			q.Set("drop", "1")
+		}
+		redirectURL := "/?" + q.Encode()
+		if toastMsg != "" {
+			redirectURL = s.signedRedirectURL(sess, "/", q, "toast", toastMsg)
 		}
 		s.respondBoardSuccess(w, r, user, sess, boardRenderOpts{
 			Email: picked.ID,
 			Step:  stepNum,
 			Drop:  dropAnim,
-		}, "/?"+q.Encode())
+			Toast: toastMsg,
+		}, redirectURL)
 
 	default:
 		s.renderDropError(w, r, user, sess, http.StatusBadRequest, "Unknown test drop mode.")
@@ -336,6 +363,14 @@ func pruneDeckLandings(st *storedDeckState) {
 			delete(st.Landings, id)
 		}
 	}
+}
+
+func draftIRDigest(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:16])
 }
 
 func (s *Server) saveDeckState(ctx context.Context, userID string, st storedDeckState) error {

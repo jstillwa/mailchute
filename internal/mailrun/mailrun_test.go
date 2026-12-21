@@ -4321,3 +4321,216 @@ func TestExecutorRecoveryHardening(t *testing.T) {
 		}
 	})
 }
+
+type chunkedDeltaGraph struct {
+	*fakeGraph
+	mu          sync.Mutex
+	calls       []string
+	failOnToken string
+	failedOnce  bool
+	chunks      map[string]graph.DeltaResult
+}
+
+func (g *chunkedDeltaGraph) DeltaInbox(_ context.Context, _ string, deltaLink string) (graph.DeltaResult, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.calls = append(g.calls, deltaLink)
+	if g.failOnToken != "" && deltaLink == g.failOnToken && !g.failedOnce {
+		g.failedOnce = true
+		return graph.DeltaResult{}, &graph.GraphError{
+			Method: http.MethodGet,
+			Path:   "/v1.0/users/u1/mailFolders/Inbox/messages/delta",
+			Status: http.StatusServiceUnavailable,
+			Code:   "ServiceUnavailable",
+		}
+	}
+	res, ok := g.chunks[deltaLink]
+	if !ok {
+		return graph.DeltaResult{}, fmt.Errorf("unexpected deltaLink %q", deltaLink)
+	}
+	return res, nil
+}
+
+func TestRunnerResumableNextLinkChunkConvergenceAndHistoricalSkip(t *testing.T) {
+	t.Parallel()
+
+	t.Run("converges_across_nextLink_chunks_and_skips_historical_mail_in_O1", func(t *testing.T) {
+		d := openTestDB(t)
+		wf, err := ir.Template("boss_jev")
+		if err != nil {
+			t.Fatal(err)
+		}
+		user, _ := seedUserAndVersion(t, d, false, wf)
+		ctx := context.Background()
+
+		// Historical messages before user.EnabledAt must be skipped without body/decider/move calls.
+		hist1 := graph.MessageSummary{
+			ID:                "hist-1",
+			ParentFolderID:    "fld-inbox",
+			InternetMessageID: "<hist-1@vendor.example>",
+			Subject:           "Old Receipt from 2024",
+			From:              &graph.Recipient{EmailAddress: graph.EmailAddress{Address: "billing@vendor.example"}},
+			ReceivedDateTime:  user.EnabledAt.Add(-48 * time.Hour),
+		}
+		hist2 := graph.MessageSummary{
+			ID:                "hist-2",
+			ParentFolderID:    "fld-inbox",
+			InternetMessageID: "<hist-2@vendor.example>",
+			Subject:           "Old Quote from 2025",
+			From:              &graph.Recipient{EmailAddress: graph.EmailAddress{Address: "sales@vendor.example"}},
+			ReceivedDateTime:  user.EnabledAt.Add(-24 * time.Hour),
+		}
+		fresh := graph.MessageSummary{
+			ID:                "fresh-1",
+			ParentFolderID:    "fld-inbox",
+			InternetMessageID: "<fresh-1@vendor.example>",
+			ConversationID:    "conv-fresh-1",
+			Subject:           "New Receipt After Enable",
+			From:              &graph.Recipient{EmailAddress: graph.EmailAddress{Address: "billing@vendor.example"}},
+			ReceivedDateTime:  user.EnabledAt.Add(2 * time.Minute),
+		}
+
+		base := newFakeGraph()
+		base.messages[hist1.ID] = hist1
+		base.messages[hist2.ID] = hist2
+		base.messages[fresh.ID] = fresh
+		base.bodies[fresh.ID] = "Paid receipt for your order."
+
+		const (
+			next1 = "https://graph.microsoft.com/v1.0/users/u1/mailFolders/Inbox/messages/delta?page=51"
+			next2 = "https://graph.microsoft.com/v1.0/users/u1/mailFolders/Inbox/messages/delta?page=101"
+			final = "https://graph.microsoft.com/v1.0/users/u1/mailFolders/Inbox/messages/delta?$deltatoken=done"
+		)
+
+		cg := &chunkedDeltaGraph{
+			fakeGraph:   base,
+			failOnToken: next1, // fail transiently on chunk 2 to prove chunk 1 progress is persisted & resumed!
+			chunks: map[string]graph.DeltaResult{
+				"": {
+					Messages:          []graph.MessageSummary{hist1},
+					NextLink:          next1,
+					SelectFingerprint: graph.DeltaSelectFingerprint(),
+				},
+				next1: {
+					Messages:          []graph.MessageSummary{hist2},
+					NextLink:          next2,
+					SelectFingerprint: graph.DeltaSelectFingerprint(),
+				},
+				next2: {
+					Messages:          []graph.MessageSummary{fresh},
+					DeltaLink:         final,
+					SelectFingerprint: graph.DeltaSelectFingerprint(),
+				},
+			},
+		}
+
+		var deciderCalls atomic.Int32
+		dec := &fakeDecider{
+			fn: func(_ context.Context, _ decider.Request) (decider.Response, error) {
+				deciderCalls.Add(1)
+				return decider.Response{
+					BucketID:   "b_receipts",
+					Confidence: 0.95,
+					Provider:   "fake",
+					Model:      "fake-1",
+				}, nil
+			},
+		}
+
+		exec, err := NewExecutor(ExecutorConfig{DB: d, Graph: cg, Decider: dec})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runner, err := NewRunner(RunnerConfig{
+			DB:                 d,
+			Graph:              cg,
+			Executor:           exec,
+			AllowEmptyCanaries: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Pass 1: chunk 1 succeeds and saves next1 into folder_deltas; chunk 2 hits transient 503.
+		if err := runner.TriggerUser(ctx, user.ID); err == nil {
+			t.Fatal("expected pass 1 to return transient 503 error on chunk 2")
+		}
+		storedMid, err := d.ForUser(user.ID).FolderDelta(ctx, "Inbox")
+		if err != nil {
+			t.Fatalf("FolderDelta after chunk 1: %v", err)
+		}
+		if storedMid.DeltaLink != next1 {
+			t.Fatalf("expected intermediate NextLink %q persisted after chunk 1, got %q", next1, storedMid.DeltaLink)
+		}
+
+		// Pass 2: resumes directly at next1 (never re-fetches ""), finishes next2 -> final DeltaLink.
+		if err := runner.TriggerUser(ctx, user.ID); err != nil {
+			t.Fatalf("pass 2 TriggerUser: %v", err)
+		}
+		storedFinal, err := d.ForUser(user.ID).FolderDelta(ctx, "Inbox")
+		if err != nil {
+			t.Fatalf("FolderDelta after convergence: %v", err)
+		}
+		if storedFinal.DeltaLink != final {
+			t.Fatalf("expected final DeltaLink %q, got %q", final, storedFinal.DeltaLink)
+		}
+
+		cg.mu.Lock()
+		gotCalls := append([]string(nil), cg.calls...)
+		cg.mu.Unlock()
+		wantCalls := []string{"", next1, next1, next2}
+		if strings.Join(gotCalls, "|") != strings.Join(wantCalls, "|") {
+			t.Fatalf("DeltaInbox cursor progression = %v, want %v", gotCalls, wantCalls)
+		}
+
+		// Only fresh-1 was sorted; hist-1 & hist-2 caused zero body fetches, zero decider calls, zero moves.
+		if got := deciderCalls.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 decider call (for fresh-1 only), got %d", got)
+		}
+		if len(base.bodyCalls) != 1 || base.bodyCalls[0] != "fresh-1" {
+			t.Fatalf("expected body fetch only for fresh-1, got %v", base.bodyCalls)
+		}
+		if len(base.moveCalls) != 1 || base.moveCalls[0].MessageID != "fresh-1" {
+			t.Fatalf("expected move only for fresh-1, got %+v", base.moveCalls)
+		}
+		decs, err := d.ForUser(user.ID).ListDecisions(ctx, db.DecisionQuery{Limit: 10})
+		if err != nil || len(decs) != 1 || decs[0].ImmutableMsgID != "fresh-1" {
+			t.Fatalf("expected 1 decision for fresh-1, got %+v err=%v", decs, err)
+		}
+	})
+
+	t.Run("errors_cleanly_if_nextLink_does_not_advance", func(t *testing.T) {
+		d := openTestDB(t)
+		wf, err := ir.Template("boss_jev")
+		if err != nil {
+			t.Fatal(err)
+		}
+		user, _ := seedUserAndVersion(t, d, false, wf)
+		ctx := context.Background()
+
+		const stuck = "https://graph.microsoft.com/v1.0/users/u1/mailFolders/Inbox/messages/delta?page=stuck"
+		cg := &chunkedDeltaGraph{
+			fakeGraph: newFakeGraph(),
+			chunks: map[string]graph.DeltaResult{
+				"":    {NextLink: stuck, SelectFingerprint: graph.DeltaSelectFingerprint()},
+				stuck: {NextLink: stuck, SelectFingerprint: graph.DeltaSelectFingerprint()},
+			},
+		}
+		exec, err := NewExecutor(ExecutorConfig{DB: d, Graph: cg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runner, err := NewRunner(RunnerConfig{
+			DB:                 d,
+			Graph:              cg,
+			Executor:           exec,
+			AllowEmptyCanaries: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := runner.TriggerUser(ctx, user.ID); err == nil || !strings.Contains(err.Error(), "did not advance") {
+			t.Fatalf("expected non-advancing nextLink error, got %v", err)
+		}
+	})
+}

@@ -143,6 +143,7 @@ func (e *Executor) ReplayDeferred(ctx context.Context, user db.User, wfVersion d
 				if pErr := e.graph.PatchMessage(ctx, mailboxID, msg.ID, graph.MessagePatch{
 					ExistingCategories: msg.Categories,
 					AddCategories:      []string{ProcessedCategory},
+					ETag:               msg.ETag,
 				}); pErr != nil {
 					if graph.IsNotFound(pErr) {
 						if cErr := repo.ClearFailure(ctx, FailureScopeInbox, f.ImmutableMsgID); cErr != nil {

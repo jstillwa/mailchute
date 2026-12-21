@@ -76,12 +76,21 @@ func improveChoiceDecider(d *ir.Decider) []string {
 				b.Description = "Pre-purchase vendor price quotes, hardware estimates, and renewal proposals before buying."
 			case containsAny(nameLower, "news", "digest", "read", "brief"):
 				b.Description = "Subscribed weekly digests, industry briefings, articles, and curated reading."
+			case containsAny(nameLower, "alert", "monitor", "incident", "outage", "pager", "security", "ops"):
+				b.Description = "Automated system alerts, monitoring alarms, outage notices, and security warnings from infrastructure tools."
+			case containsAny(nameLower, "support", "ticket", "help", "bug", "issue"):
+				b.Description = "Customer or internal help-desk requests, bug reports, and support ticket updates requiring triage."
+			case containsAny(nameLower, "hr", "recruit", "hiring", "candidat", "people", "benefit", "payroll"):
+				b.Description = "Recruiting updates, interview schedules, onboarding checklists, benefits notices, and HR policy emails."
+			case containsAny(nameLower, "legal", "contract", "nda", "compliance", "audit"):
+				b.Description = "Contract redlines, NDA reviews, compliance questionnaires, and legal sign-off requests."
 			default:
 				prefix := ""
 				if desc != "" {
 					prefix = strings.TrimSuffix(desc, ".") + ": "
 				}
-				b.Description = prefix + "Concrete emails specifically belonging to " + b.Name + " with clear identifying details."
+				name := strings.TrimSpace(b.Name)
+				b.Description = prefix + fmt.Sprintf("Direct messages, status updates, and requests about %s — look for %s-related subjects, senders, and details.", name, name)
 			}
 			notes = append(notes, fmt.Sprintf("Expanded %q into a concrete boundary description.", b.Name))
 		}
@@ -93,8 +102,19 @@ func improveChoiceDecider(d *ir.Decider) []string {
 				b.Example = "Your Amazon Business order #114-8921 has shipped — paid receipt attached."
 			case containsAny(nameLower, "quote", "estimat", "proposal"):
 				b.Example = "CDW Quote #Q-44108 for 6 monitors — pricing valid 30 days."
+			case containsAny(nameLower, "news", "digest", "read", "brief"):
+				b.Example = "Subject: Morning Tech Briefing — Top 5 cloud security stories this week. Weekly roundup with curated links."
+			case containsAny(nameLower, "alert", "monitor", "incident", "outage", "pager", "security", "ops"):
+				b.Example = "Subject: [Alert] Prod API latency > 2s in us-east-1 — Automated check triggered at 09:14 UTC; inspect service dashboard."
+			case containsAny(nameLower, "support", "ticket", "help", "bug", "issue"):
+				b.Example = "Subject: Ticket #4821 — VPN login failing after password reset. Hi team, I cannot connect to the corporate VPN since this morning."
+			case containsAny(nameLower, "hr", "recruit", "hiring", "candidat", "people", "benefit", "payroll"):
+				b.Example = "Subject: Interview schedule for Senior Backend Engineer — Candidate resume and 2:00 PM panel invite enclosed."
+			case containsAny(nameLower, "legal", "contract", "nda", "compliance", "audit"):
+				b.Example = "Subject: MSA redlines for Acme Corp — Please review Section 7 liability cap changes before Friday's signature deadline."
 			default:
-				b.Example = "Clear real-world subject and opening sentence that unmistakably belongs in " + b.Name + "."
+				name := strings.TrimSpace(b.Name)
+				b.Example = fmt.Sprintf("Subject: %s update — Q3 action items and next steps. Hi team, sharing the latest %s status and deliverables for review.", name, name)
 			}
 			notes = append(notes, fmt.Sprintf("Added a concrete example to %q (Jev's top accuracy lever).", b.Name))
 		}
@@ -322,6 +342,7 @@ func (c *DevCoach) GenerateSampleDeck(ctx context.Context, userID string, wf *ir
 	for i, p := range paths {
 		fromName := "Alex Vendor"
 		fromEmail := "notifications@vendor.example"
+		senderPinned := false
 		subject := "Update regarding your account"
 		body := "Hello, here is a general update for your review."
 		targetLabel := ir.BinInbox
@@ -346,6 +367,7 @@ func (c *DevCoach) GenerateSampleDeck(ctx context.Context, userID string, wf *ir
 						}
 						local := strings.Split(fromEmail, "@")[0]
 						fromName = upperFirstASCII(local)
+						senderPinned = true
 						subject = "Quick review on Q3 plan before 4pm?"
 						body = "Hi, can you take a quick look at the slides and reply before 4pm today?"
 					case ir.FieldDomain:
@@ -355,16 +377,21 @@ func (c *DevCoach) GenerateSampleDeck(ctx context.Context, userID string, wf *ir
 						}
 						fromEmail = "alerts@" + dom
 						fromName = dom
+						senderPinned = true
 						subject = "Automated update from " + dom
 						body = "Routine status notification from " + fromEmail + "."
 					case ir.FieldIsRSVP:
-						fromName = "Maya Patel"
-						fromEmail = "mpatel@example.com"
+						if !senderPinned {
+							fromName = "Maya Patel"
+							fromEmail = "mpatel@example.com"
+						}
 						subject = "Accepted: Weekly Team Sync"
 						body = "Maya Patel has accepted this meeting invitation for Tuesday at 10:00 AM."
 					case ir.FieldHasUnsubscribe:
-						fromName = "CloudScale Promo"
-						fromEmail = "hello@cloudscale.example"
+						if !senderPinned {
+							fromName = "CloudScale Promo"
+							fromEmail = "hello@cloudscale.example"
+						}
 						subject = "Special webinar invite for your team"
 						body = "Join our free webinar next week. Unsubscribe anytime at the link below."
 					default:
@@ -372,22 +399,31 @@ func (c *DevCoach) GenerateSampleDeck(ctx context.Context, userID string, wf *ir
 						if label == "" {
 							label = "Alert"
 						}
-						fromName = "Billing & Alerts"
-						fromEmail = "alerts@service.example"
+						if !senderPinned {
+							fromName = "Billing & Alerts"
+							fromEmail = "alerts@service.example"
+						}
 						subject = "Action Required: " + label
 						body = "Important notice: " + label + ". Please check right away."
 					}
-				} else if n.Rule.Field == ir.FieldFrom && strings.EqualFold(fromEmail, firstVal) {
-					fromEmail = "team@external.example"
-					fromName = "External Sender"
+				} else if !senderPinned {
+					if n.Rule.Field == ir.FieldFrom && strings.EqualFold(fromEmail, firstVal) {
+						fromEmail = "team@external.example"
+						fromName = "External Sender"
+					} else if n.Rule.Field == ir.FieldDomain && firstVal != "" && strings.HasSuffix(strings.ToLower(fromEmail), "@"+strings.ToLower(strings.TrimPrefix(firstVal, "@"))) {
+						fromEmail = "team@external.example"
+						fromName = "External Sender"
+					}
 				}
 
 			case ir.TypeDecider:
 				switch n.Decider.Mode {
 				case ir.ModeChoice:
 					if br.ID == ir.BranchOther {
-						fromName = "Jordan Casey"
-						fromEmail = "jordan@partner.example"
+						if !senderPinned {
+							fromName = "Jordan Casey"
+							fromEmail = "jordan@partner.example"
+						}
 						subject = "Checking in about next quarter's lab visit"
 						body = "Hi, wanted to touch base about dates when you might be free next month."
 					} else {
@@ -397,8 +433,10 @@ func (c *DevCoach) GenerateSampleDeck(ctx context.Context, userID string, wf *ir
 								if nm == "" {
 									nm = "Bucket"
 								}
-								fromName = nm + " Sender"
-								fromEmail = alphaNumLower(nm) + "@sender.example"
+								if !senderPinned {
+									fromName = nm + " Sender"
+									fromEmail = alphaNumLower(nm) + "@sender.example"
+								}
 								if strings.TrimSpace(b.Example) != "" {
 									subject = truncateRunes(b.Example, 72)
 								} else {
@@ -419,8 +457,10 @@ func (c *DevCoach) GenerateSampleDeck(ctx context.Context, userID string, wf *ir
 					}
 				case ir.ModeScale:
 					if br.ID == ir.BranchHigh {
-						fromName = "Operations Alert"
-						fromEmail = "ops-alert@service.example"
+						if !senderPinned {
+							fromName = "Operations Alert"
+							fromEmail = "ops-alert@service.example"
+						}
 						subject = "Urgent: Production issue — deadline today"
 						if lvCount := len(n.Decider.Levels); lvCount > 0 {
 							body = n.Decider.Levels[lvCount-1]
@@ -428,8 +468,10 @@ func (c *DevCoach) GenerateSampleDeck(ctx context.Context, userID string, wf *ir
 							body = "Urgent outage or declined payment needing action right now."
 						}
 					} else {
-						fromName = "Office Info"
-						fromEmail = "info@example.com"
+						if !senderPinned {
+							fromName = "Office Info"
+							fromEmail = "info@example.com"
+						}
 						subject = "Routine weekly update"
 						if len(n.Decider.Levels) > 0 {
 							body = n.Decider.Levels[0]
@@ -535,18 +577,21 @@ func (c *DevCoach) BuildRuleTurn(ctx context.Context, userID string, req Assista
 	}
 
 	var combined strings.Builder
+	userTurns := make([]string, 0, len(req.History)+1)
 	for _, t := range req.History {
 		if t.Role == "user" {
+			userTurns = append(userTurns, t.Content)
 			combined.WriteString(" ")
 			combined.WriteString(t.Content)
 		}
 	}
+	userTurns = append(userTurns, msg)
 	combined.WriteString(" ")
 	combined.WriteString(msg)
 	allText := strings.ToLower(combined.String())
 
 	// 1. Resolve target department, group, or people from the cached GAL summary.
-	deptName, deptCount := matchGALDepartment(allText, req.GALSummary.Departments)
+	deptName, deptCount := matchGALDepartmentTurns(allText, userTurns, req.GALSummary.Departments)
 	groupID, groupName, groupCount := matchGALGroup(allText, req.GALSummary.Groups)
 	matchedEmails := matchGALPeople(allText, req.GALSummary.Users)
 
@@ -728,9 +773,14 @@ func (c *DevCoach) BuildRuleTurn(ctx context.Context, userID string, req Assista
 }
 
 func matchGALDepartment(allText string, depts []db.GALDepartment) (string, int) {
-	// Prefer exact longest department matches first; require explicit context
+	return matchGALDepartmentTurns(allText, nil, depts)
+}
+
+func matchGALDepartmentTurns(allText string, userTurns []string, depts []db.GALDepartment) (string, int) {
+	// Prefer exact longest department matches first; require either an explicit
+	// quick-reply/segment match, uppercase acronym token, or contextual phrase
 	// for 2-letter acronyms like "it" so common pronouns ("if it is important")
-	// never shadow longer matches like "Software Engineering".
+	// never shadow longer matches or trigger false positives.
 	bestName, bestCount, bestLen := "", 0, 0
 	for _, d := range depts {
 		low := strings.ToLower(strings.TrimSpace(d.Name))
@@ -738,7 +788,7 @@ func matchGALDepartment(allText string, depts []db.GALDepartment) (string, int) 
 			continue
 		}
 		if len(low) <= 2 {
-			if containsAny(allText, low+" team", low+" department", low+" dept", "from "+low+" ", "the "+low+" ") {
+			if matchesShortDept(allText, userTurns, d.Name, low) {
 				if len(low) > bestLen {
 					bestName, bestCount, bestLen = d.Name, d.MemberCount, len(low)
 				}
@@ -776,6 +826,89 @@ func matchGALDepartment(allText string, depts []db.GALDepartment) (string, int) 
 		}
 	}
 	return "", 0
+}
+
+func matchesShortDept(allText string, userTurns []string, rawName, low string) bool {
+	// 1. Contextual phrases with word boundaries (handles end-of-string "from it").
+	for _, phrase := range []string{
+		low + " team",
+		low + " department",
+		low + " dept",
+		"from " + low,
+		"the " + low,
+		"dept:" + low,
+	} {
+		if containsWordPhrase(allText, phrase) {
+			return true
+		}
+	}
+
+	// 2. Standalone quick-reply turn or comma/semicolon/newline-separated segment
+	//    (e.g. "IT", "it", "HR, At top of tree", "At top of tree, QA").
+	upper := strings.ToUpper(strings.TrimSpace(rawName))
+	for _, turn := range userTurns {
+		trimmed := strings.TrimSpace(turn)
+		if strings.EqualFold(trimmed, low) {
+			return true
+		}
+		for _, seg := range strings.FieldsFunc(trimmed, func(r rune) bool {
+			return r == ',' || r == ';' || r == '\n'
+		}) {
+			if strings.EqualFold(strings.TrimSpace(seg), low) {
+				return true
+			}
+		}
+		// 3. Explicit ALL-CAPS acronym token inside a mixed-case sentence
+		//    (e.g. "Archive QA notifications"), while ignoring all-caps shouting.
+		if upper != "" && hasLowerRune(trimmed) {
+			for _, tok := range strings.FieldsFunc(trimmed, func(r rune) bool {
+				return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+			}) {
+				if tok == upper {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func containsWordPhrase(text, phrase string) bool {
+	if phrase == "" {
+		return false
+	}
+	start := 0
+	for {
+		idx := strings.Index(text[start:], phrase)
+		if idx < 0 {
+			return false
+		}
+		abs := start + idx
+		end := abs + len(phrase)
+		leftOK := abs == 0
+		if !leftOK {
+			r, _ := utf8.DecodeLastRuneInString(text[:abs])
+			leftOK = !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		}
+		rightOK := end == len(text)
+		if !rightOK {
+			r, _ := utf8.DecodeRuneInString(text[end:])
+			rightOK = !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		}
+		if leftOK && rightOK {
+			return true
+		}
+		start = abs + 1
+	}
+}
+
+func hasLowerRune(s string) bool {
+	for _, r := range s {
+		if unicode.IsLower(r) {
+			return true
+		}
+	}
+	return false
 }
 
 func matchGALGroup(allText string, groups []db.GALGroup) (string, string, int) {

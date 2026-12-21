@@ -26,6 +26,8 @@ const (
 	MaxRawBodyBytes = 2 << 20
 	MaxBodyRunes    = 4000
 
+	maxCategoryPatchRetries = 3
+
 	// DeltaSelectFields contains no spaces so Graph never rejects the query with a control-character error.
 	DeltaSelectFields = "id,parentFolderId,internetMessageId,conversationId,subject,from,sender,toRecipients,ccRecipients,receivedDateTime,isRead,isDraft,hasAttachments,flag,categories,bodyPreview,internetMessageHeaders"
 )
@@ -50,6 +52,7 @@ type InternetMessageHeader struct {
 
 type MessageSummary struct {
 	ID                     string                  `json:"id"`
+	ETag                   string                  `json:"@odata.etag,omitempty"`
 	ParentFolderID         string                  `json:"parentFolderId"`
 	InternetMessageID      string                  `json:"internetMessageId"`
 	ConversationID         string                  `json:"conversationId"`
@@ -195,6 +198,7 @@ func matchesBaseDomain(d, base string) bool {
 type DeltaResult struct {
 	Messages          []MessageSummary
 	RemovedIDs        []string
+	NextLink          string
 	DeltaLink         string
 	SelectFingerprint string
 }
@@ -210,6 +214,7 @@ type MessagePatch struct {
 	ExistingCategories []string
 	AddCategories      []string
 	RemoveCategories   []string
+	ETag               string
 }
 
 func DeltaSelectFingerprint() string {
@@ -245,14 +250,17 @@ func (c *Client) DeltaInbox(ctx context.Context, mailboxID, deltaLink string) (D
 	res := DeltaResult{
 		SelectFingerprint: DeltaSelectFingerprint(),
 	}
+	deltaHeaders := http.Header{
+		"Prefer": []string{DeltaMaxPageSizePreferHeader},
+	}
 
-	for page := 0; page < maxPaginationPages; page++ {
+	for page := 0; page < deltaPageChunkLimit; page++ {
 		var wirePage struct {
 			Value     []deltaWireMessage `json:"value"`
 			NextLink  string             `json:"@odata.nextLink"`
 			DeltaLink string             `json:"@odata.deltaLink"`
 		}
-		if err := c.doJSON(ctx, mailboxID, http.MethodGet, nextURL, nil, &wirePage); err != nil {
+		if err := c.doJSONWithHeaders(ctx, mailboxID, http.MethodGet, nextURL, deltaHeaders, nil, &wirePage); err != nil {
 			if IsNeedsResync(err) {
 				return DeltaResult{}, fmt.Errorf("%w: %w", ErrResyncRequired, err)
 			}
@@ -274,6 +282,10 @@ func (c *Client) DeltaInbox(ctx context.Context, mailboxID, deltaLink string) (D
 				return DeltaResult{}, err
 			}
 			nextURL = nl
+			if page+1 == deltaPageChunkLimit {
+				res.NextLink = nextURL
+				return res, nil
+			}
 			continue
 		}
 
@@ -286,7 +298,8 @@ func (c *Client) DeltaInbox(ctx context.Context, mailboxID, deltaLink string) (D
 		return res, nil
 	}
 
-	return DeltaResult{}, fmt.Errorf("graph: DeltaInbox exceeded %d pagination pages", maxPaginationPages)
+	res.NextLink = nextURL
+	return res, nil
 }
 
 func (c *Client) GetMessage(ctx context.Context, mailboxID, messageID string) (MessageSummary, error) {
@@ -805,35 +818,65 @@ func (c *Client) PatchMessage(ctx context.Context, mailboxID, messageID string, 
 		return nil
 	}
 
-	var wire patchMessageWirePayload
-	wire.IsRead = patch.IsRead
+	var baseWire patchMessageWirePayload
+	baseWire.IsRead = patch.IsRead
 
 	if patch.FlagStatus != nil {
 		fs := strings.TrimSpace(*patch.FlagStatus)
 		if fs == "" {
 			return errors.New("graph: FlagStatus cannot be empty when set")
 		}
-		wire.Flag = &FollowupFlag{FlagStatus: fs}
+		baseWire.Flag = &FollowupFlag{FlagStatus: fs}
 	}
 
-	if hasCategoryMutations {
-		base := patch.ExistingCategories
-		if base == nil {
-			catURL := c.endpointURL("/v1.0/users/" + escapedMailbox + "/messages/" + escapedMsg + "?$select=id,categories")
+	reqURL := c.endpointURL("/v1.0/users/" + escapedMailbox + "/messages/" + escapedMsg)
+	if !hasCategoryMutations {
+		return c.doJSON(ctx, mailboxID, http.MethodPatch, reqURL, baseWire, nil)
+	}
+
+	catURL := c.endpointURL("/v1.0/users/" + escapedMailbox + "/messages/" + escapedMsg + "?$select=id,categories")
+	for attempt := 0; attempt <= maxCategoryPatchRetries; attempt++ {
+		var base []string
+		var etag string
+		if attempt == 0 && patch.ExistingCategories != nil {
+			base = patch.ExistingCategories
+			etag = strings.TrimSpace(patch.ETag)
+		} else {
 			var current struct {
+				ETag       string   `json:"@odata.etag"`
 				Categories []string `json:"categories"`
 			}
 			if err := c.doJSON(ctx, mailboxID, http.MethodGet, catURL, nil, &current); err != nil {
 				return err
 			}
 			base = current.Categories
+			etag = strings.TrimSpace(current.ETag)
 		}
+
+		wire := baseWire
 		merged := MergeCategories(base, patch.AddCategories, patch.RemoveCategories)
 		wire.Categories = &merged
+
+		var headers http.Header
+		if etag != "" {
+			headers = http.Header{"If-Match": []string{etag}}
+		}
+		err := c.doJSONWithHeaders(ctx, mailboxID, http.MethodPatch, reqURL, headers, wire, nil)
+		if err == nil {
+			return nil
+		}
+		if isPreconditionFailed(err) && attempt < maxCategoryPatchRetries {
+			continue
+		}
+		return err
 	}
 
-	reqURL := c.endpointURL("/v1.0/users/" + escapedMailbox + "/messages/" + escapedMsg)
-	return c.doJSON(ctx, mailboxID, http.MethodPatch, reqURL, wire, nil)
+	return nil
+}
+
+func isPreconditionFailed(err error) bool {
+	var ge *GraphError
+	return errors.As(err, &ge) && ge.Status == http.StatusPreconditionFailed
 }
 
 func MergeCategories(existing, add, remove []string) []string {

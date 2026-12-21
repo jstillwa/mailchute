@@ -30,12 +30,7 @@ func (e *Executor) ProcessMessage(
 		return err
 	}
 
-	// Poison guard: skip already-quarantined poison messages.
-	if f, fErr := repo.Failure(ctx, FailureScopeInbox, msg.ID); fErr == nil && f.Kind == db.FailurePoison && f.Attempts >= MaxPoisonAttempts {
-		return nil
-	}
-
-	// Freshness & human-action guards.
+	// Freshness & human-action guards (O(1) in-memory checks before any DB or Graph call).
 	if msg.IsDraft || hasCategory(msg.Categories, ProcessedCategory) {
 		return nil
 	}
@@ -43,6 +38,11 @@ func (e *Executor) ProcessMessage(
 		return nil
 	}
 	if msg.IsRead || msg.IsFlagged() {
+		return nil
+	}
+
+	// Poison guard: skip already-quarantined poison messages.
+	if f, fErr := repo.Failure(ctx, FailureScopeInbox, msg.ID); fErr == nil && f.Kind == db.FailurePoison && f.Attempts >= MaxPoisonAttempts {
 		return nil
 	}
 

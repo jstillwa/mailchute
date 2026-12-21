@@ -57,6 +57,14 @@ type NewUser struct {
 	InRBACGroup   bool
 }
 
+// ErrADImmutableIDConflict reports an attempt to overwrite an already-bound
+// real AD immutable ID or bind an ID already owned by another user.
+var ErrADImmutableIDConflict = errors.New("db: AD immutable id conflict")
+
+// unboundADImmutablePrefix marks cloud-only users that do not yet have an
+// on-premises AD immutable ID while satisfying the UNIQUE NOT NULL column.
+const unboundADImmutablePrefix = "cloud:"
+
 const userColumns = `id, okta_issuer, okta_sub, ad_immutable_id, COALESCE(entra_oid, ''), email, display_name,
 	is_admin, in_rbac_group, sorting_enabled, dry_run_only, enabled_at, tutorial_seen_at, created_at, updated_at`
 
@@ -71,20 +79,40 @@ func scanUser(row interface{ Scan(...any) error }) (User, error) {
 	if err != nil {
 		return User{}, fmt.Errorf("db: scan user: %w", err)
 	}
+	if strings.HasPrefix(u.ADImmutableID, unboundADImmutablePrefix) {
+		u.ADImmutableID = ""
+	}
 	u.EnabledAt, u.CreatedAt, u.UpdatedAt = fromMillis(enabled), fromMillis(created), fromMillis(updated)
 	return u, nil
 }
 
-// CreateUser inserts a user with a random ID.
+// CreateUser inserts a user with a random ID. Cloud-only users may omit
+// ADImmutableID as long as EntraOID is provided; the DB stores an internal
+// unique sentinel and returns ADImmutableID as "" until BindADImmutableID binds
+// a real on-premises immutable ID.
 func (d *DB) CreateUser(ctx context.Context, nu NewUser) (User, error) {
-	if nu.OktaIssuer == "" || nu.OktaSub == "" || nu.ADImmutableID == "" {
-		return User{}, errors.New("db: okta issuer, okta sub, and AD immutable id are required")
+	nu.OktaIssuer = strings.TrimSpace(nu.OktaIssuer)
+	nu.OktaSub = strings.TrimSpace(nu.OktaSub)
+	nu.ADImmutableID = strings.TrimSpace(nu.ADImmutableID)
+	nu.EntraOID = strings.TrimSpace(nu.EntraOID)
+	if nu.OktaIssuer == "" || nu.OktaSub == "" {
+		return User{}, errors.New("db: okta issuer and okta sub are required")
+	}
+	if strings.HasPrefix(nu.ADImmutableID, unboundADImmutablePrefix) {
+		return User{}, errors.New("db: reserved AD immutable id prefix")
+	}
+	if nu.ADImmutableID == "" && nu.EntraOID == "" {
+		return User{}, errors.New("db: AD immutable id or Entra oid is required")
+	}
+	storedAD := nu.ADImmutableID
+	if storedAD == "" {
+		storedAD = unboundADImmutablePrefix + nu.EntraOID
 	}
 	id := rand.Text()
 	now := d.now().UnixMilli()
 	_, err := d.exec(ctx, `INSERT INTO users (id, okta_issuer, okta_sub, ad_immutable_id, entra_oid, email, display_name,
 		is_admin, in_rbac_group, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, nu.OktaIssuer, nu.OktaSub, nu.ADImmutableID, nullString(nu.EntraOID), nu.Email, nu.DisplayName,
+		id, nu.OktaIssuer, nu.OktaSub, storedAD, nullString(nu.EntraOID), nu.Email, nu.DisplayName,
 		boolInt(nu.IsAdmin), boolInt(nu.InRBACGroup), now, now)
 	if err != nil {
 		return User{}, fmt.Errorf("db: create user: %w", err)
@@ -210,6 +238,46 @@ func (r *UserRepo) SetIsAdmin(ctx context.Context, isAdmin bool) error {
 // SetDisplayName updates the user's display name.
 func (r *UserRepo) SetDisplayName(ctx context.Context, displayName string) error {
 	return r.updateUser(ctx, `display_name = ?`, displayName)
+}
+
+// BindADImmutableID performs a one-time binding of an on-premises AD immutable
+// ID onto a cloud-only user (or a row whose ad_immutable_id still holds its
+// entra_oid fallback). Re-binding to the same value is idempotent; attempting
+// to change an already-bound value or claim another user's value returns
+// ErrADImmutableIDConflict.
+func (r *UserRepo) BindADImmutableID(ctx context.Context, adImmutableID string) error {
+	if err := r.check(); err != nil {
+		return err
+	}
+	adImmutableID = strings.TrimSpace(adImmutableID)
+	if adImmutableID == "" || strings.HasPrefix(adImmutableID, unboundADImmutablePrefix) {
+		return errors.New("db: valid AD immutable id is required")
+	}
+	res, err := r.d.exec(ctx, `UPDATE users
+		SET ad_immutable_id = ?, updated_at = ?
+		WHERE id = ?
+		  AND (ad_immutable_id = ''
+		       OR ad_immutable_id GLOB 'cloud:*'
+		       OR (entra_oid IS NOT NULL AND ad_immutable_id = entra_oid)
+		       OR ad_immutable_id = ?)`,
+		adImmutableID, r.d.now().UnixMilli(), r.userID, adImmutableID)
+	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			return fmt.Errorf("%w: %v", ErrADImmutableIDConflict, err)
+		}
+		return fmt.Errorf("db: bind AD immutable id: %w", err)
+	}
+	n, err := rowsAffected(res)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	if _, err := r.d.UserByID(ctx, r.userID); err != nil {
+		return err
+	}
+	return ErrADImmutableIDConflict
 }
 
 // MarkTutorialSeen records when the user dismissed the first-load welcome tour.

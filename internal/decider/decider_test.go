@@ -1117,3 +1117,115 @@ func TestScaleValidationWrongTypeAndAllZeroProbabilities(t *testing.T) {
 		})
 	}
 }
+
+func TestChoiceModeUsesQuestionPromptOverTitle(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		title    string
+		question string
+		want     string
+	}{
+		{
+			name:     "prefers_explicit_question_over_title",
+			title:    "Sort Incoming Mail",
+			question: "Classify this message strictly by vendor billing intent.",
+			want:     "Classify this message strictly by vendor billing intent.",
+		},
+		{
+			name:     "falls_back_to_title_when_question_empty",
+			title:    "Sort Incoming Mail",
+			question: "   ",
+			want:     "Sort Incoming Mail",
+		},
+		{
+			name:     "falls_back_to_default_when_both_empty",
+			title:    "",
+			question: "",
+			want:     "Which folder should this email be filed in?",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			q := Question{
+				Key:      "folder",
+				Mode:     ir.ModeChoice,
+				Title:    tc.title,
+				Question: tc.question,
+				Buckets:  sampleBuckets(),
+			}
+
+			jevQ, err := buildJevQuestion(q)
+			if err != nil {
+				t.Fatalf("buildJevQuestion: %v", err)
+			}
+			if jevQ.Instructions != tc.want {
+				t.Fatalf("buildJevQuestion instructions = %q, want %q", jevQ.Instructions, tc.want)
+			}
+
+			gemQ, err := buildGeminiQuestion(q)
+			if err != nil {
+				t.Fatalf("buildGeminiQuestion: %v", err)
+			}
+			if gemQ.Instructions != tc.want {
+				t.Fatalf("buildGeminiQuestion instructions = %q, want %q", gemQ.Instructions, tc.want)
+			}
+
+			var observedTypeSafe string
+			tsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body struct {
+					Questions map[string]struct {
+						Instructions string `json:"instructions"`
+					} `json:"questions"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode typesafe request: %v", err)
+				}
+				observedTypeSafe = body.Questions["folder"].Instructions
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"model":"jev-1.14.0","answers":{"folder":{"type":"choice","choice":"Invoices","confidence":0.95,"probabilities":{"Invoices":0.95}}}}`))
+			}))
+			defer tsSrv.Close()
+
+			tsClient, err := NewTypeSafeClient(TypeSafeConfig{APIKey: "k", BaseURL: tsSrv.URL, Sleep: noSleep})
+			if err != nil {
+				t.Fatalf("NewTypeSafeClient: %v", err)
+			}
+			if _, err := tsClient.Decide(context.Background(), Request{Email: sampleEmailState(), Question: q}); err != nil {
+				t.Fatalf("TypeSafeClient.Decide: %v", err)
+			}
+			if observedTypeSafe != tc.want {
+				t.Fatalf("TypeSafe wire instructions = %q, want %q", observedTypeSafe, tc.want)
+			}
+
+			var observedGoogle string
+			gSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body struct {
+					Questions map[string]struct {
+						Instructions string `json:"instructions"`
+					} `json:"questions"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode google request: %v", err)
+				}
+				observedGoogle = body.Questions["folder"].Instructions
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"answers":{"folder":{"type":"choice","choice":"Invoices","confidence":0.95,"probabilities":{"Invoices":0.95}}}}`))
+			}))
+			defer gSrv.Close()
+
+			gClient, err := NewGoogleClient(GoogleConfig{APIKey: "k", BaseURL: gSrv.URL, Sleep: noSleep})
+			if err != nil {
+				t.Fatalf("NewGoogleClient: %v", err)
+			}
+			if _, err := gClient.Decide(context.Background(), Request{Email: sampleEmailState(), Question: q}); err != nil {
+				t.Fatalf("GoogleClient.Decide: %v", err)
+			}
+			if observedGoogle != tc.want {
+				t.Fatalf("Google wire instructions = %q, want %q", observedGoogle, tc.want)
+			}
+		})
+	}
+}

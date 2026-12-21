@@ -84,6 +84,7 @@ type jiraLabelsCapEntry struct {
 }
 
 type jiraProvider struct {
+	logger              *slog.Logger
 	putCapMu            sync.Mutex
 	putCapCache         map[string]time.Time
 	labelsCapMu         sync.Mutex
@@ -93,7 +94,23 @@ type jiraProvider struct {
 
 // NewJiraProvider returns a Provider for Jira Cloud (scoped and classic REST v3 APIs).
 func NewJiraProvider() Provider {
-	return &jiraProvider{}
+	return NewJiraProviderWithLogger(nil)
+}
+
+// NewJiraProviderWithLogger returns a Jira Cloud Provider that emits operational
+// warnings through logger (defaulting to slog.Default() when logger is nil).
+func NewJiraProviderWithLogger(logger *slog.Logger) Provider {
+	return &jiraProvider{logger: logger}
+}
+
+func (p *jiraProvider) log(ctx context.Context) *slog.Logger {
+	if p != nil && p.logger != nil {
+		return p.logger
+	}
+	if l := providerLoggerFromContext(ctx); l != nil {
+		return l
+	}
+	return slog.Default()
 }
 
 func (p *jiraProvider) ID() string                     { return "jira" }
@@ -1001,7 +1018,7 @@ func (p *jiraProvider) deliverJSM(
 				if hse.status != http.StatusBadRequest && hse.status != http.StatusForbidden && hse.status != http.StatusNotFound {
 					return classifyHTTPStatus(hse.status, hse.hdr, "jira")
 				}
-				slog.Warn("jsm dedup search fallback",
+				p.log(ctx).Warn("jsm dedup search fallback",
 					"project_key", projectKey,
 					"delivery_id", em.DeliveryID,
 					"status", hse.status,
@@ -1093,7 +1110,7 @@ func (p *jiraProvider) deliverJSM(
 			if perr != nil {
 				cancel()
 				failures := p.jsmDedupPutFailures.Add(1)
-				slog.Warn("jsm dedup label put failed",
+				p.log(ctx).Warn("jsm dedup label put failed",
 					"project_key", projectKey,
 					"issue_key", issueKey,
 					"delivery_id", em.DeliveryID,
@@ -1108,7 +1125,7 @@ func (p *jiraProvider) deliverJSM(
 				if derr != nil || putResp.StatusCode < 200 || putResp.StatusCode > 299 {
 					failures := p.jsmDedupPutFailures.Add(1)
 					if derr == nil {
-						slog.Warn("jsm dedup label put failed",
+						p.log(ctx).Warn("jsm dedup label put failed",
 							"project_key", projectKey,
 							"issue_key", issueKey,
 							"delivery_id", em.DeliveryID,
@@ -1117,7 +1134,7 @@ func (p *jiraProvider) deliverJSM(
 						)
 						if putResp.StatusCode == http.StatusBadRequest || putResp.StatusCode == http.StatusForbidden || putResp.StatusCode == http.StatusNotFound {
 							p.cachePUTDisabled(capKey, time.Now())
-							slog.Warn("jsm dedup label put disabled cached",
+							p.log(ctx).Warn("jsm dedup label put disabled cached",
 								"project_key", projectKey,
 								"issue_key", issueKey,
 								"delivery_id", em.DeliveryID,
@@ -1125,7 +1142,7 @@ func (p *jiraProvider) deliverJSM(
 							)
 						}
 					} else {
-						slog.Warn("jsm dedup label put failed",
+						p.log(ctx).Warn("jsm dedup label put failed",
 							"project_key", projectKey,
 							"issue_key", issueKey,
 							"delivery_id", em.DeliveryID,

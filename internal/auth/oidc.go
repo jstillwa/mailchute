@@ -385,13 +385,14 @@ func (o *OIDCHandler) CompleteCallback(ctx context.Context, w http.ResponseWrite
 	if err != nil {
 		return "", fmt.Errorf("auth: resolve directory user: %w", err)
 	}
-	if strings.TrimSpace(profile.ID) == "" {
+	profileID := strings.TrimSpace(profile.ID)
+	if profileID == "" {
 		return "", fmt.Errorf("%w: directory profile missing Entra oid", ErrIdentityMismatch)
 	}
 
 	inRBAC := true
 	if o.rbacGroupID != "" {
-		member, gErr := o.resolver.CheckGroupMember(ctx, profile.ID, o.rbacGroupID)
+		member, gErr := o.resolver.CheckGroupMember(ctx, profileID, o.rbacGroupID)
 		if gErr != nil {
 			return "", fmt.Errorf("auth: check RBAC group: %w", gErr)
 		}
@@ -404,9 +405,6 @@ func (o *OIDCHandler) CompleteCallback(ctx context.Context, w http.ResponseWrite
 	switch {
 	case errors.Is(err, db.ErrNotFound):
 		adImmutable := strings.TrimSpace(profile.OnPremisesImmutableID)
-		if adImmutable == "" {
-			adImmutable = strings.TrimSpace(profile.ID)
-		}
 		email := strings.TrimSpace(claims.Email)
 		if email == "" {
 			email = lookupUPN
@@ -419,7 +417,7 @@ func (o *OIDCHandler) CompleteCallback(ctx context.Context, w http.ResponseWrite
 			OktaIssuer:    idToken.Issuer,
 			OktaSub:       idToken.Subject,
 			ADImmutableID: adImmutable,
-			EntraOID:      profile.ID,
+			EntraOID:      profileID,
 			Email:         email,
 			DisplayName:   display,
 			IsAdmin:       isAdmin,
@@ -434,14 +432,24 @@ func (o *OIDCHandler) CompleteCallback(ctx context.Context, w http.ResponseWrite
 
 	default:
 		// Enforce immutable Okta (issuer, sub) -> Entra oid + onPremisesImmutableId binding.
-		if user.EntraOID == "" || profile.ID != user.EntraOID {
+		if user.EntraOID == "" || profileID != user.EntraOID {
 			return "", fmt.Errorf("%w: Entra oid changed", ErrIdentityMismatch)
 		}
-		liveAD := strings.TrimSpace(profile.OnPremisesImmutableID)
-		if liveAD != "" && user.ADImmutableID != "" && liveAD != user.ADImmutableID {
-			return "", fmt.Errorf("%w: AD immutable id changed", ErrIdentityMismatch)
-		}
 		repo := o.db.ForUser(user.ID)
+		liveAD := strings.TrimSpace(profile.OnPremisesImmutableID)
+		if liveAD != "" {
+			switch {
+			case user.ADImmutableID == "" || user.ADImmutableID == user.EntraOID:
+				if err := repo.BindADImmutableID(ctx, liveAD); err != nil {
+					if errors.Is(err, db.ErrADImmutableIDConflict) {
+						return "", fmt.Errorf("%w: AD immutable id conflict", ErrIdentityMismatch)
+					}
+					return "", err
+				}
+			case liveAD != user.ADImmutableID:
+				return "", fmt.Errorf("%w: AD immutable id changed", ErrIdentityMismatch)
+			}
+		}
 		if err := repo.SetIsAdmin(ctx, isAdmin); err != nil {
 			return "", err
 		}

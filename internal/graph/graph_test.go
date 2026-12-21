@@ -378,8 +378,12 @@ func TestImmutableIDHeaderOnAllMailAndSubscriptionCalls(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		prefer := r.Header.Get("Prefer")
-		if prefer != ImmutableIDPreferHeader {
-			t.Errorf("request %s %s missing exact Prefer header: got %q, want %q", r.Method, r.URL.Path, prefer, ImmutableIDPreferHeader)
+		wantPrefer := ImmutableIDPreferHeader
+		if strings.HasSuffix(r.URL.Path, "/messages/delta") {
+			wantPrefer = ImmutableIDPreferHeader + ", " + DeltaMaxPageSizePreferHeader
+		}
+		if prefer != wantPrefer {
+			t.Errorf("request %s %s missing exact Prefer header: got %q, want %q", r.Method, r.URL.Path, prefer, wantPrefer)
 		}
 		mu.Lock()
 		recordedPaths = append(recordedPaths, r.Method+" "+r.URL.Path)
@@ -2115,4 +2119,400 @@ func TestCertAuthenticatorRemembersWorkingFallbackCert(t *testing.T) {
 			t.Fatalf("subsequent Token() retried retired current cert instead of preferring next")
 		}
 	}
+}
+
+func TestDeltaInboxPreferMaxPageSizeAndResumableNextLinkChunks(t *testing.T) {
+	t.Parallel()
+
+	const totalPages = 125 // > 2 * deltaPageChunkLimit (50): spans 3 chunks (50, 50, 25).
+	wantPrefer := ImmutableIDPreferHeader + ", " + DeltaMaxPageSizePreferHeader
+
+	var srvURL string
+	var totalReqs atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		totalReqs.Add(1)
+		if got := r.Header.Get("Prefer"); got != wantPrefer {
+			t.Errorf("request %s Prefer = %q, want %q", r.URL.String(), got, wantPrefer)
+		}
+		pageNum := 1
+		if p := r.URL.Query().Get("page"); p != "" {
+			if _, err := fmt.Sscanf(p, "%d", &pageNum); err != nil {
+				t.Errorf("bad page param %q: %v", p, err)
+			}
+		} else if gotSel := r.URL.Query().Get("$select"); gotSel != DeltaSelectFields {
+			t.Errorf("initial delta request $select = %q, want %q", gotSel, DeltaSelectFields)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if pageNum < totalPages {
+			_, _ = fmt.Fprintf(w, `{"value":[{"id":"msg-%d","@odata.etag":"W/\"etag-%d\"","subject":"Page %d"}],"@odata.nextLink":%q}`,
+				pageNum, pageNum, pageNum, fmt.Sprintf("%s/v1.0/users/u1/mailFolders/Inbox/messages/delta?page=%d", srvURL, pageNum+1))
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"value":[{"id":"msg-%d","@odata.etag":"W/\"etag-%d\"","subject":"Page %d"}],"@odata.deltaLink":%q}`,
+			pageNum, pageNum, pageNum, srvURL+"/v1.0/users/u1/mailFolders/Inbox/messages/delta?$deltatoken=final")
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	c := newTestClient(t, srv, nil)
+	ctx := context.Background()
+
+	// Chunk 1: pages 1..50 -> NextLink points to page 51, DeltaLink empty, err nil.
+	res1, err := c.DeltaInbox(ctx, "u1", "")
+	if err != nil {
+		t.Fatalf("chunk 1 DeltaInbox: %v", err)
+	}
+	if len(res1.Messages) != deltaPageChunkLimit {
+		t.Fatalf("chunk 1 got %d messages, want %d", len(res1.Messages), deltaPageChunkLimit)
+	}
+	if res1.DeltaLink != "" {
+		t.Fatalf("chunk 1 expected empty DeltaLink, got %q", res1.DeltaLink)
+	}
+	wantNext1 := srvURL + "/v1.0/users/u1/mailFolders/Inbox/messages/delta?page=51"
+	if res1.NextLink != wantNext1 {
+		t.Fatalf("chunk 1 NextLink = %q, want %q", res1.NextLink, wantNext1)
+	}
+	if res1.Messages[0].ETag != `W/"etag-1"` {
+		t.Fatalf("expected @odata.etag parsed on MessageSummary, got %q", res1.Messages[0].ETag)
+	}
+
+	// Chunk 2: pages 51..100 -> NextLink points to page 101, DeltaLink empty, err nil.
+	res2, err := c.DeltaInbox(ctx, "u1", res1.NextLink)
+	if err != nil {
+		t.Fatalf("chunk 2 DeltaInbox: %v", err)
+	}
+	if len(res2.Messages) != deltaPageChunkLimit {
+		t.Fatalf("chunk 2 got %d messages, want %d", len(res2.Messages), deltaPageChunkLimit)
+	}
+	if res2.DeltaLink != "" {
+		t.Fatalf("chunk 2 expected empty DeltaLink, got %q", res2.DeltaLink)
+	}
+	wantNext2 := srvURL + "/v1.0/users/u1/mailFolders/Inbox/messages/delta?page=101"
+	if res2.NextLink != wantNext2 {
+		t.Fatalf("chunk 2 NextLink = %q, want %q", res2.NextLink, wantNext2)
+	}
+
+	// Chunk 3: pages 101..125 -> NextLink empty, DeltaLink populated, err nil.
+	res3, err := c.DeltaInbox(ctx, "u1", res2.NextLink)
+	if err != nil {
+		t.Fatalf("chunk 3 DeltaInbox: %v", err)
+	}
+	if len(res3.Messages) != totalPages-2*deltaPageChunkLimit {
+		t.Fatalf("chunk 3 got %d messages, want %d", len(res3.Messages), totalPages-2*deltaPageChunkLimit)
+	}
+	if res3.NextLink != "" {
+		t.Fatalf("chunk 3 expected empty NextLink, got %q", res3.NextLink)
+	}
+	if !strings.Contains(res3.DeltaLink, "$deltatoken=final") {
+		t.Fatalf("chunk 3 DeltaLink = %q, want final token", res3.DeltaLink)
+	}
+	if got := int(totalReqs.Load()); got != totalPages {
+		t.Fatalf("total delta GET requests = %d, want %d", got, totalPages)
+	}
+
+	// Chunk boundary must still validate @odata.nextLink against SSRF before returning it.
+	t.Run("rejects_untrusted_nextLink_at_chunk_boundary", func(t *testing.T) {
+		var boundaryURL string
+		boundarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			pageNum := 1
+			if p := r.URL.Query().Get("page"); p != "" {
+				_, _ = fmt.Sscanf(p, "%d", &pageNum)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			next := fmt.Sprintf("%s/v1.0/users/u1/mailFolders/Inbox/messages/delta?page=%d", boundaryURL, pageNum+1)
+			if pageNum == deltaPageChunkLimit {
+				next = "https://evil.example.com/v1.0/steal-token"
+			}
+			_, _ = fmt.Fprintf(w, `{"value":[{"id":"b-%d"}],"@odata.nextLink":%q}`, pageNum, next)
+		}))
+		defer boundarySrv.Close()
+		boundaryURL = boundarySrv.URL
+
+		bc := newTestClient(t, boundarySrv, nil)
+		if _, err := bc.DeltaInbox(ctx, "u1", ""); !errors.Is(err, ErrUntrustedGraphURL) {
+			t.Fatalf("expected ErrUntrustedGraphURL at chunk boundary, got %v", err)
+		}
+	})
+}
+
+func TestPatchMessageCategoryIfMatchAnd412Retry(t *testing.T) {
+	t.Parallel()
+
+	t.Run("sends_if_match_and_retries_412_preserving_concurrent_categories", func(t *testing.T) {
+		var mu sync.Mutex
+		version := 1
+		liveCats := []string{"Existing"}
+		liveETag := `W/"etag-v1"`
+		var seenIfMatch []string
+		var finalCats []string
+		var getCount, patchCount int
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.Method {
+			case http.MethodGet:
+				getCount++
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"@odata.etag": liveETag,
+					"id":          "m1",
+					"categories":  liveCats,
+				})
+			case http.MethodPatch:
+				patchCount++
+				gotMatch := r.Header.Get("If-Match")
+				seenIfMatch = append(seenIfMatch, gotMatch)
+
+				// Simulate two concurrent external category updates before our first two PATCHes land.
+				if version <= 2 {
+					version++
+					liveCats = append(liveCats, fmt.Sprintf("Concurrent-%d", version-1))
+					liveETag = fmt.Sprintf(`W/"etag-v%d"`, version)
+					w.WriteHeader(http.StatusPreconditionFailed)
+					_, _ = w.Write([]byte(`{"error":{"code":"ErrorIrresolvableConflict","message":"ETag mismatch"}}`))
+					return
+				}
+				if gotMatch != liveETag {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					_, _ = w.Write([]byte(`{"error":{"code":"ErrorIrresolvableConflict"}}`))
+					return
+				}
+				var body patchMessageWirePayload
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode patch body: %v", err)
+				}
+				if body.Categories != nil {
+					finalCats = append([]string(nil), (*body.Categories)...)
+				}
+				_, _ = w.Write([]byte(`{"id":"m1"}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c := newTestClient(t, srv, nil)
+		err := c.PatchMessage(context.Background(), "u1", "m1", MessagePatch{
+			AddCategories: []string{"Triage:Processed", "Invoices"},
+		})
+		if err != nil {
+			t.Fatalf("PatchMessage with 412 retries: %v", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if getCount != 3 || patchCount != 3 {
+			t.Fatalf("expected 3 GETs and 3 PATCHes across 2 conflicts, got gets=%d patches=%d", getCount, patchCount)
+		}
+		wantMatches := []string{`W/"etag-v1"`, `W/"etag-v2"`, `W/"etag-v3"`}
+		if strings.Join(seenIfMatch, "|") != strings.Join(wantMatches, "|") {
+			t.Fatalf("If-Match headers = %v, want %v", seenIfMatch, wantMatches)
+		}
+		wantCats := "Existing,Concurrent-1,Concurrent-2,Triage:Processed,Invoices"
+		if strings.Join(finalCats, ",") != wantCats {
+			t.Fatalf("final merged categories = %q, want %q", strings.Join(finalCats, ","), wantCats)
+		}
+	})
+
+	t.Run("recovers_when_caller_supplied_etag_is_stale", func(t *testing.T) {
+		var getCount, patchCount atomic.Int32
+		var finalCats []string
+		var mu sync.Mutex
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.Method {
+			case http.MethodGet:
+				getCount.Add(1)
+				_, _ = w.Write([]byte(`{"@odata.etag":"W/\"fresh\"","id":"m1","categories":["Orig","AddedByUser"]}`))
+			case http.MethodPatch:
+				n := patchCount.Add(1)
+				if n == 1 {
+					if r.Header.Get("If-Match") != `W/"stale"` {
+						t.Errorf("first PATCH If-Match = %q, want stale", r.Header.Get("If-Match"))
+					}
+					w.WriteHeader(http.StatusPreconditionFailed)
+					_, _ = w.Write([]byte(`{"error":{"code":"ErrorIrresolvableConflict"}}`))
+					return
+				}
+				if r.Header.Get("If-Match") != `W/"fresh"` {
+					t.Errorf("retry PATCH If-Match = %q, want fresh", r.Header.Get("If-Match"))
+				}
+				var body patchMessageWirePayload
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
+				if body.Categories != nil {
+					finalCats = append([]string(nil), (*body.Categories)...)
+				}
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"id":"m1"}`))
+			}
+		}))
+		defer srv.Close()
+
+		c := newTestClient(t, srv, nil)
+		err := c.PatchMessage(context.Background(), "u1", "m1", MessagePatch{
+			ExistingCategories: []string{"Orig"},
+			AddCategories:      []string{"Triage:Processed"},
+			ETag:               `W/"stale"`,
+		})
+		if err != nil {
+			t.Fatalf("PatchMessage stale caller etag recovery: %v", err)
+		}
+		if getCount.Load() != 1 || patchCount.Load() != 2 {
+			t.Fatalf("expected 1 GET (only on retry) and 2 PATCHes, got gets=%d patches=%d", getCount.Load(), patchCount.Load())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if got := strings.Join(finalCats, ","); got != "Orig,AddedByUser,Triage:Processed" {
+			t.Fatalf("final categories = %q, want Orig,AddedByUser,Triage:Processed", got)
+		}
+	})
+
+	t.Run("stops_after_bounded_412_retries_and_does_not_retry_404", func(t *testing.T) {
+		var patch412Count, patch404Count atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodGet {
+				_, _ = w.Write([]byte(`{"@odata.etag":"W/\"v1\"","id":"m","categories":["A"]}`))
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/m-412") {
+				patch412Count.Add(1)
+				w.WriteHeader(http.StatusPreconditionFailed)
+				_, _ = w.Write([]byte(`{"error":{"code":"ErrorIrresolvableConflict"}}`))
+				return
+			}
+			patch404Count.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":"ErrorItemNotFound"}}`))
+		}))
+		defer srv.Close()
+
+		c := newTestClient(t, srv, nil)
+		err := c.PatchMessage(context.Background(), "u1", "m-412", MessagePatch{AddCategories: []string{"B"}})
+		var ge *GraphError
+		if !errors.As(err, &ge) || ge.Status != http.StatusPreconditionFailed {
+			t.Fatalf("expected 412 GraphError after exhausting retries, got %v", err)
+		}
+		wantAttempts := int32(1 + maxCategoryPatchRetries)
+		if got := patch412Count.Load(); got != wantAttempts {
+			t.Fatalf("expected %d bounded PATCH attempts on persistent 412, got %d", wantAttempts, got)
+		}
+
+		err = c.PatchMessage(context.Background(), "u1", "m-404", MessagePatch{AddCategories: []string{"B"}})
+		if !IsNotFound(err) {
+			t.Fatalf("expected IsNotFound on 404, got %v", err)
+		}
+		if got := patch404Count.Load(); got != 1 {
+			t.Fatalf("expected 1 PATCH attempt on non-412 404, got %d", got)
+		}
+	})
+}
+
+func TestCertAuthenticatorValidityGapDetection(t *testing.T) {
+	t.Parallel()
+
+	fixedNow := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+
+	newAuth := func(t *testing.T, curNB, curNA time.Time, hasNext bool, nxtNB, nxtNA time.Time) *CertAuthenticator {
+		t.Helper()
+		curCert, curKey := generateTestCertPEM(t, "cur", curNB, curNA)
+		cfg := CertAuthConfig{
+			TenantID:                 "00000000-0000-0000-0000-000000000001",
+			ClientID:                 "00000000-0000-0000-0000-000000000002",
+			CurrentCertPEM:           curCert,
+			CurrentKeyPEM:            curKey,
+			DisableInstanceDiscovery: true,
+			Now:                      func() time.Time { return fixedNow },
+		}
+		if hasNext {
+			nxtCert, nxtKey := generateTestCertPEM(t, "next", nxtNB, nxtNA)
+			cfg.NextCertPEM = nxtCert
+			cfg.NextKeyPEM = nxtKey
+		}
+		auth, err := NewCertAuthenticator(cfg)
+		if err != nil {
+			t.Fatalf("NewCertAuthenticator: %v", err)
+		}
+		return auth
+	}
+
+	t.Run("flags_validity_gap_even_when_current_has_over_60_days_left", func(t *testing.T) {
+		// Current valid until +90d; Next starts at +100d -> 10-day validity gap!
+		auth := newAuth(t,
+			fixedNow.Add(-24*time.Hour), fixedNow.Add(90*24*time.Hour+time.Hour),
+			true,
+			fixedNow.Add(100*24*time.Hour+time.Hour), fixedNow.Add(365*24*time.Hour+time.Hour),
+		)
+		gap, hasGap := auth.CertValidityGap()
+		if !hasGap || gap != 10*24*time.Hour {
+			t.Fatalf("CertValidityGap() = (%v, %v), want (10d, true)", gap, hasGap)
+		}
+		days, lvl := auth.CertExpiryAlert()
+		if days != 90 {
+			t.Fatalf("expected coverage horizon capped at current.NotAfter (90d), got %d", days)
+		}
+		if lvl != CertAlertGap {
+			t.Fatalf("expected CertAlertGap instead of seamless CertAlertNone, got %s", lvl)
+		}
+	})
+
+	t.Run("does_not_mask_expiring_current_when_next_has_gap", func(t *testing.T) {
+		// Current expires in 5d; Next starts in 10d -> must NOT extend horizon to 180d.
+		auth := newAuth(t,
+			fixedNow.Add(-24*time.Hour), fixedNow.Add(5*24*time.Hour+time.Hour),
+			true,
+			fixedNow.Add(10*24*time.Hour+time.Hour), fixedNow.Add(180*24*time.Hour+time.Hour),
+		)
+		if gap, hasGap := auth.CertValidityGap(); !hasGap || gap != 5*24*time.Hour {
+			t.Fatalf("CertValidityGap() = (%v, %v), want (5d, true)", gap, hasGap)
+		}
+		days, lvl := auth.CertExpiryAlert()
+		if days != 5 || lvl != CertAlert7Days {
+			t.Fatalf("expected (5, CertAlert7Days) with gap, got (%d, %s)", days, lvl)
+		}
+	})
+
+	t.Run("reports_expired_when_now_is_inside_validity_gap", func(t *testing.T) {
+		auth := newAuth(t,
+			fixedNow.Add(-30*24*time.Hour), fixedNow.Add(-24*time.Hour),
+			true,
+			fixedNow.Add(2*24*time.Hour), fixedNow.Add(180*24*time.Hour),
+		)
+		days, lvl := auth.CertExpiryAlert()
+		if days >= 0 || lvl != CertAlertExpired {
+			t.Fatalf("expected negative days and CertAlertExpired inside gap, got (%d, %s)", days, lvl)
+		}
+	})
+
+	t.Run("contiguous_boundary_without_gap_extends_horizon_seamlessly", func(t *testing.T) {
+		boundary := fixedNow.Add(30*24*time.Hour + time.Hour)
+		auth := newAuth(t,
+			fixedNow.Add(-24*time.Hour), boundary,
+			true,
+			boundary, fixedNow.Add(180*24*time.Hour+time.Hour),
+		)
+		if gap, hasGap := auth.CertValidityGap(); hasGap || gap != 0 {
+			t.Fatalf("expected no gap on contiguous boundary, got (%v, %v)", gap, hasGap)
+		}
+		days, lvl := auth.CertExpiryAlert()
+		if days != 180 || lvl != CertAlertNone {
+			t.Fatalf("expected seamless (180, CertAlertNone), got (%d, %s)", days, lvl)
+		}
+	})
+
+	t.Run("not_yet_valid_cert_reports_expired_instead_of_positive_horizon", func(t *testing.T) {
+		auth := newAuth(t,
+			fixedNow.Add(5*24*time.Hour), fixedNow.Add(90*24*time.Hour),
+			false,
+			time.Time{}, time.Time{},
+		)
+		days, lvl := auth.CertExpiryAlert()
+		if days >= 0 || lvl != CertAlertExpired {
+			t.Fatalf("expected negative days and CertAlertExpired when cert is not yet valid, got (%d, %s)", days, lvl)
+		}
+	})
 }

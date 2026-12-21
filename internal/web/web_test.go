@@ -1226,19 +1226,22 @@ func TestGALSearchMultiSenderFromGroupAndAssistantFlow(t *testing.T) {
 	if turn2.Code != http.StatusOK || !strings.Contains(turn2.Body.String(), "Apply to Draft") {
 		t.Fatalf("assistant turn 2 expected ready proposal, got code=%d", turn2.Code)
 	}
+	proposalID := extractProposalID(t, turn2.Body.String())
 
 	// Stale revision on apply -> 409
 	applyStale := postFormA("/assistant/apply", url.Values{
 		"draft_revision": {"2"},
+		"proposal_id":    {proposalID},
 		"mode":           {"top"},
 	}, true)
 	if applyStale.Code != http.StatusConflict {
 		t.Fatalf("expected 409 on stale assistant apply, got %d", applyStale.Code)
 	}
 
-	// Valid revision 3 on apply -> 200 (rev 3 -> 4), splices ast_sw at root
+	// Valid revision 3 + proposal_id on apply -> 200 (rev 3 -> 4), splices ast_sw at root
 	applyOK := postFormA("/assistant/apply", url.Values{
 		"draft_revision": {"3"},
+		"proposal_id":    {proposalID},
 		"mode":           {"top"},
 	}, true)
 	if applyOK.Code != http.StatusOK || !strings.Contains(applyOK.Body.String(), "From Software Engineering") {

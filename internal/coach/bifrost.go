@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jstillwa/mailchute/internal/config"
+	"github.com/jstillwa/mailchute/internal/engine"
 	"github.com/jstillwa/mailchute/internal/ir"
 )
 
@@ -358,7 +359,10 @@ func (b *Bifrost) ImproveNode(ctx context.Context, userID string, wf *ir.Workflo
 }
 
 // GenerateSampleDeck generates 1-2 synthetic SampleEmails per reachable leaf of
-// wf (capped at 12 emails total) by sending only the Draft IR topology.
+// wf (capped at 12 emails total) by sending only the Draft IR topology. It
+// evaluates generated samples against wf's reachable outcomes (using engine.Trace
+// for deterministic rules and branch alignment for deciders) and retries once
+// with missing-branch feedback when any reachable outcome is uncovered.
 func (b *Bifrost) GenerateSampleDeck(ctx context.Context, userID string, wf *ir.Workflow) ([]SampleEmail, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -372,7 +376,8 @@ func (b *Bifrost) GenerateSampleDeck(ctx context.Context, userID string, wf *ir.
 	if wf == nil {
 		return nil, ErrInvalidWorkflow
 	}
-	irBytes, err := ir.Marshal(scrubWorkflowForCoach(wf))
+	scrubbed := scrubWorkflowForCoach(wf)
+	irBytes, err := ir.Marshal(scrubbed)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidWorkflow, err)
 	}
@@ -385,6 +390,56 @@ func (b *Bifrost) GenerateSampleDeck(ctx context.Context, userID string, wf *ir.
 		return nil, err
 	}
 
+	deck, err := decodeSampleDeck(content)
+	if err != nil {
+		return nil, err
+	}
+
+	outcomes := reachableSampleOutcomes(scrubbed)
+	if len(outcomes) == 0 {
+		return deck, nil
+	}
+
+	covered1, missing1 := evaluateSampleDeckCoverage(ctx, scrubbed, outcomes, deck)
+	if len(missing1) == 0 {
+		return deck, nil
+	}
+
+	feedback := formatMissingOutcomesFeedback(missing1, len(outcomes))
+	retryContent, retryErr := b.callChatCompletionsMessages(ctx, []chatMessage{
+		{Role: "system", Content: sampleDeckSystemPrompt},
+		{Role: "user", Content: string(irBytes)},
+		{Role: "assistant", Content: content},
+		{Role: "user", Content: feedback},
+	}, 0)
+	if retryErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return deck, nil
+	}
+	retryDeck, parseErr := decodeSampleDeck(retryContent)
+	if parseErr != nil {
+		return deck, nil
+	}
+
+	covered2, _ := evaluateSampleDeckCoverage(ctx, scrubbed, outcomes, retryDeck)
+	merged := mergeSampleDecks(ctx, scrubbed, outcomes, deck, retryDeck)
+	coveredMerged, _ := evaluateSampleDeckCoverage(ctx, scrubbed, outcomes, merged)
+
+	bestDeck := deck
+	bestCount := len(covered1)
+	if len(coveredMerged) > bestCount {
+		bestDeck = merged
+		bestCount = len(coveredMerged)
+	}
+	if len(covered2) >= bestCount {
+		bestDeck = retryDeck
+	}
+	return bestDeck, nil
+}
+
+func decodeSampleDeck(content string) ([]SampleEmail, error) {
 	var wire sampleDeckResponseWire
 	if err := decodeStrictJSON([]byte(content), &wire); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrBadProposal, err)
@@ -392,7 +447,6 @@ func (b *Bifrost) GenerateSampleDeck(ctx context.Context, userID string, wf *ir.
 	if len(wire.Emails) == 0 {
 		return nil, fmt.Errorf("%w: empty sample deck", ErrBadProposal)
 	}
-
 	return sanitizeSampleDeck(wire.Emails), nil
 }
 
@@ -401,12 +455,16 @@ func (b *Bifrost) callChatCompletions(ctx context.Context, systemPrompt, userPro
 }
 
 func (b *Bifrost) callChatCompletionsWithMaxTokens(ctx context.Context, systemPrompt, userPrompt string, maxTokens int) (string, error) {
+	return b.callChatCompletionsMessages(ctx, []chatMessage{
+		{Role: "system", Content: systemPrompt},
+		{Role: "user", Content: userPrompt},
+	}, maxTokens)
+}
+
+func (b *Bifrost) callChatCompletionsMessages(ctx context.Context, messages []chatMessage, maxTokens int) (string, error) {
 	payload, err := json.Marshal(chatCompletionRequest{
-		Model: b.model,
-		Messages: []chatMessage{
-			{Role: "system", Content: systemPrompt},
-			{Role: "user", Content: userPrompt},
-		},
+		Model:          b.model,
+		Messages:       messages,
 		Temperature:    0.2,
 		MaxTokens:      maxTokens,
 		ResponseFormat: &respFormat{Type: "json_object"},
@@ -696,4 +754,484 @@ func truncateRunes(s string, maxRunes int) string {
 		count++
 	}
 	return s
+}
+
+type sampleOutcomeEdge struct {
+	nodeID      ir.NodeID
+	nodeTitle   string
+	nodeType    ir.NodeType
+	ruleField   ir.RuleField
+	ruleValue   string
+	branchID    string
+	branchLabel string
+}
+
+type sampleOutcome struct {
+	key         string
+	edges       []sampleOutcomeEdge
+	leafNodeID  ir.NodeID
+	expectedBin string
+	pathLabel   string
+}
+
+func reachableSampleOutcomes(wf *ir.Workflow) []sampleOutcome {
+	if wf == nil || wf.RootID == "" || wf.Nodes[wf.RootID] == nil {
+		return nil
+	}
+
+	var out []sampleOutcome
+	var addOutcome func(edges []sampleOutcomeEdge, leafNodeID ir.NodeID, leafTitle, bin string)
+	addOutcome = func(edges []sampleOutcomeEdge, leafNodeID ir.NodeID, leafTitle, bin string) {
+		if len(out) >= MaxSampleEmails {
+			return
+		}
+		if bin == "" {
+			bin = ir.BinInbox
+		}
+		cp := make([]sampleOutcomeEdge, len(edges))
+		copy(cp, edges)
+		var keyParts []string
+		var labelParts []string
+		for _, e := range cp {
+			if e.nodeType == ir.TypeRule || e.nodeType == ir.TypeDecider {
+				keyParts = append(keyParts, fmt.Sprintf("%s:%s", e.nodeID, e.branchID))
+			}
+			part := strings.TrimSpace(e.nodeTitle)
+			if e.branchLabel != "" {
+				if part != "" {
+					part += ": " + e.branchLabel
+				} else {
+					part = e.branchLabel
+				}
+			}
+			if part != "" {
+				labelParts = append(labelParts, part)
+			}
+		}
+		if leafTitle != "" {
+			labelParts = append(labelParts, leafTitle)
+		} else {
+			labelParts = append(labelParts, "Open lane ("+bin+")")
+		}
+		key := strings.Join(keyParts, ">") + "|" + string(leafNodeID)
+		out = append(out, sampleOutcome{
+			key:         key,
+			edges:       cp,
+			leafNodeID:  leafNodeID,
+			expectedBin: bin,
+			pathLabel:   strings.Join(labelParts, " -> "),
+		})
+	}
+
+	var subtreeHasBranching func(id ir.NodeID, seen map[ir.NodeID]bool) bool
+	subtreeHasBranching = func(id ir.NodeID, seen map[ir.NodeID]bool) bool {
+		if id == "" || seen[id] {
+			return false
+		}
+		n := wf.Nodes[id]
+		if n == nil {
+			return false
+		}
+		if n.Type == ir.TypeRule || n.Type == ir.TypeDecider {
+			return true
+		}
+		seen[id] = true
+		defer delete(seen, id)
+		for _, br := range n.Branches() {
+			if subtreeHasBranching(br.Next, seen) {
+				return true
+			}
+		}
+		return false
+	}
+
+	var linearSubtreeBin func(id ir.NodeID, seen map[ir.NodeID]bool) string
+	linearSubtreeBin = func(id ir.NodeID, seen map[ir.NodeID]bool) string {
+		if id == "" || seen[id] {
+			return ""
+		}
+		n := wf.Nodes[id]
+		if n == nil {
+			return ""
+		}
+		seen[id] = true
+		defer delete(seen, id)
+		bin := ""
+		if n.Type == ir.TypeAction && n.Action != nil {
+			if b := n.Action.Bin(); b != "" {
+				bin = b
+			}
+		}
+		for _, br := range n.Branches() {
+			if sub := linearSubtreeBin(br.Next, seen); sub != "" {
+				bin = sub
+			}
+		}
+		return bin
+	}
+
+	var dfs func(nodeID ir.NodeID, acc []sampleOutcomeEdge, visited map[ir.NodeID]bool, depth int)
+	dfs = func(nodeID ir.NodeID, acc []sampleOutcomeEdge, visited map[ir.NodeID]bool, depth int) {
+		if len(out) >= MaxSampleEmails || depth > ir.MaxDepth+2 {
+			return
+		}
+		if nodeID == "" || wf.Nodes[nodeID] == nil {
+			if len(acc) > 0 {
+				addOutcome(acc, "", "", ir.BinInbox)
+			}
+			return
+		}
+		if visited[nodeID] {
+			return
+		}
+		node := wf.Nodes[nodeID]
+		if node.Type == ir.TypeAnd && node.And != nil {
+			hasBranch := false
+			for _, br := range node.And.Branches {
+				if subtreeHasBranching(br.NextID, make(map[ir.NodeID]bool)) {
+					hasBranch = true
+					break
+				}
+			}
+			if !hasBranch {
+				bin := linearSubtreeBin(node.ID, make(map[ir.NodeID]bool))
+				addOutcome(acc, node.ID, node.Title, bin)
+				return
+			}
+		}
+		branches := node.Branches()
+		if len(branches) == 0 {
+			bin := ir.BinInbox
+			if node.Type == ir.TypeAction && node.Action != nil && node.Action.Bin() != "" {
+				bin = node.Action.Bin()
+			}
+			addOutcome(acc, node.ID, node.Title, bin)
+			return
+		}
+		visited[nodeID] = true
+		for _, br := range branches {
+			if len(out) >= MaxSampleEmails {
+				break
+			}
+			edge := sampleOutcomeEdge{
+				nodeID:      node.ID,
+				nodeTitle:   node.Title,
+				nodeType:    node.Type,
+				branchID:    br.ID,
+				branchLabel: br.Label,
+			}
+			if node.Type == ir.TypeRule && node.Rule != nil {
+				edge.ruleField = node.Rule.Field
+				edge.ruleValue = node.Rule.Value
+			}
+			nextAcc := append(append([]sampleOutcomeEdge(nil), acc...), edge)
+			dfs(br.Next, nextAcc, visited, depth+1)
+		}
+		delete(visited, nodeID)
+	}
+
+	dfs(wf.RootID, nil, make(map[ir.NodeID]bool), 0)
+	return out
+}
+
+func evaluateSampleDeckCoverage(ctx context.Context, wf *ir.Workflow, outcomes []sampleOutcome, deck []SampleEmail) (map[string]bool, []sampleOutcome) {
+	covered := make(map[string]bool, len(outcomes))
+	if len(outcomes) == 0 || len(deck) == 0 {
+		return covered, append([]sampleOutcome(nil), outcomes...)
+	}
+	now := time.Now().UTC()
+	for _, sample := range deck {
+		res, err := traceSampleAgainstWorkflow(ctx, wf, outcomes, sample, now)
+		if err != nil {
+			continue
+		}
+		for _, o := range outcomes {
+			if !covered[o.key] && traceMatchesOutcome(res, o) {
+				covered[o.key] = true
+			}
+		}
+	}
+	var missing []sampleOutcome
+	for _, o := range outcomes {
+		if !covered[o.key] {
+			missing = append(missing, o)
+		}
+	}
+	return covered, missing
+}
+
+func traceSampleAgainstWorkflow(ctx context.Context, wf *ir.Workflow, outcomes []sampleOutcome, sample SampleEmail, now time.Time) (engine.Result, error) {
+	lowerText := strings.ToLower(sample.PathLabel + " " + sample.Subject + " " + sample.Body)
+	em := engine.Email{
+		FromAddress:    sample.FromEmail,
+		FromName:       sample.FromName,
+		Subject:        sample.Subject,
+		Body:           sample.Body,
+		HasAttachments: strings.Contains(lowerText, "attach") || strings.Contains(lowerText, ".pdf"),
+		ReceivedAt:     now,
+	}
+
+	// Support external-metadata rules (from_group, known_thread) when a sample
+	// explicitly targets a Yes outcome for that rule, while keeping all
+	// content/sender rules strictly evaluated by engine.Trace.
+	var deps engine.Deps
+	deps.Now = now
+	deps.GALMemberLookup = func(_ context.Context, ref, _ string) (bool, error) {
+		return sampleTargetsRuleYes(outcomes, ir.FieldFromGroup, ref, sample), nil
+	}
+	if sampleTargetsRuleYes(outcomes, ir.FieldKnownThread, "", sample) {
+		em.ConversationID = "synthetic-thread-" + sample.ID
+		deps.KnownThread = func(_ context.Context, _ string) (engine.ThreadRoute, bool, error) {
+			return engine.ThreadRoute{DestinationFolder: sample.ExpectedBin}, true, nil
+		}
+	}
+	deps.Decide = func(_ context.Context, node *ir.Node, _ engine.Email) (engine.DeciderAnswer, error) {
+		return selectSyntheticDeciderAnswer(node, outcomes, sample), nil
+	}
+	return engine.Trace(ctx, wf, em, deps)
+}
+
+func sampleTargetsRuleYes(outcomes []sampleOutcome, field ir.RuleField, value string, sample SampleEmail) bool {
+	labelLower := strings.ToLower(sample.PathLabel)
+	for _, o := range outcomes {
+		if !strings.EqualFold(o.expectedBin, sample.ExpectedBin) {
+			continue
+		}
+		for _, e := range o.edges {
+			if e.nodeType != ir.TypeRule || e.ruleField != field || e.branchID != ir.BranchYes {
+				continue
+			}
+			if value != "" && !strings.EqualFold(e.ruleValue, value) {
+				continue
+			}
+			if strings.Contains(labelLower, "yes") || strings.Contains(labelLower, strings.ToLower(e.nodeTitle)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func selectSyntheticDeciderAnswer(node *ir.Node, outcomes []sampleOutcome, sample SampleEmail) engine.DeciderAnswer {
+	branches := node.Branches()
+	if len(branches) == 0 || node.Decider == nil {
+		return engine.DeciderAnswer{}
+	}
+	pathSegs := splitPathSegments(sample.PathLabel)
+	contentLower := strings.ToLower(sample.Subject + " " + sample.Body)
+
+	// Count how many branches of this decider can lead to sample.ExpectedBin so
+	// unambiguous bin matches receive a higher score.
+	binBranchCount := 0
+	branchHasBin := make(map[string]bool, len(branches))
+	for _, br := range branches {
+		for _, o := range outcomes {
+			if outcomeHasEdge(o, node.ID, br.ID) && strings.EqualFold(o.expectedBin, sample.ExpectedBin) {
+				branchHasBin[br.ID] = true
+				binBranchCount++
+				break
+			}
+		}
+	}
+
+	bestIdx := 0
+	bestScore := -1
+	for i, br := range branches {
+		score := 0
+		if branchHasBin[br.ID] {
+			score += 100
+			if binBranchCount == 1 {
+				score += 30
+			}
+		}
+		brLabelLower := strings.ToLower(strings.TrimSpace(br.Label))
+		brIDLower := strings.ToLower(strings.TrimSpace(br.ID))
+		for _, seg := range pathSegs {
+			if seg == "" {
+				continue
+			}
+			if brLabelLower != "" && seg == brLabelLower {
+				score += 60
+				break
+			}
+			if brIDLower != "" && seg == brIDLower {
+				score += 50
+				break
+			}
+			if brLabelLower != "" && (strings.Contains(seg, brLabelLower) || (len(seg) >= 4 && strings.Contains(brLabelLower, seg))) {
+				score += 30
+				break
+			}
+		}
+		switch node.Decider.Mode {
+		case ir.ModeChoice:
+			for _, b := range node.Decider.Buckets {
+				if b.ID == br.ID {
+					if nm := strings.ToLower(strings.TrimSpace(b.Name)); len(nm) >= 3 && strings.Contains(contentLower, nm) {
+						score += 10
+					}
+					break
+				}
+			}
+		case ir.ModeScale:
+			if br.ID == ir.BranchHigh && (strings.Contains(contentLower, "urgent") || strings.Contains(contentLower, "outage") || strings.Contains(contentLower, "today") || strings.Contains(contentLower, "immediate")) {
+				score += 10
+			}
+			if br.ID == ir.BranchLow && (strings.Contains(contentLower, "routine") || strings.Contains(contentLower, "fyi") || strings.Contains(contentLower, "digest") || strings.Contains(contentLower, "weekly")) {
+				score += 10
+			}
+		}
+		if score > bestScore {
+			bestScore = score
+			bestIdx = i
+		}
+	}
+
+	chosen := branches[bestIdx]
+	switch node.Decider.Mode {
+	case ir.ModeChoice:
+		return engine.DeciderAnswer{BucketID: chosen.ID, Confidence: 0.99}
+	case ir.ModeYesNo:
+		if chosen.ID == ir.BranchYes {
+			return engine.DeciderAnswer{Probability: 0.99}
+		}
+		return engine.DeciderAnswer{Probability: 0.01}
+	case ir.ModeScale:
+		if chosen.ID == ir.BranchHigh {
+			return engine.DeciderAnswer{Rating: len(node.Decider.Levels)}
+		}
+		return engine.DeciderAnswer{Rating: 1}
+	default:
+		return engine.DeciderAnswer{}
+	}
+}
+
+func outcomeHasEdge(o sampleOutcome, nodeID ir.NodeID, branchID string) bool {
+	for _, e := range o.edges {
+		if e.nodeID == nodeID && e.branchID == branchID {
+			return true
+		}
+	}
+	return false
+}
+
+func splitPathSegments(label string) []string {
+	normalized := strings.NewReplacer("→", "|", "->", "|", ">", "|", "/", "|", ":", "|").Replace(strings.ToLower(label))
+	raw := strings.Split(normalized, "|")
+	out := make([]string, 0, len(raw))
+	for _, part := range raw {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func traceMatchesOutcome(res engine.Result, o sampleOutcome) bool {
+	stepBranches := make(map[ir.NodeID]string, len(res.Steps))
+	visitedNodes := make(map[ir.NodeID]bool, len(res.Steps))
+	for _, st := range res.Steps {
+		visitedNodes[st.NodeID] = true
+		if st.NodeType == ir.TypeRule || st.NodeType == ir.TypeDecider {
+			stepBranches[st.NodeID] = st.BranchID
+		}
+	}
+	for _, e := range o.edges {
+		if e.nodeType != ir.TypeRule && e.nodeType != ir.TypeDecider {
+			continue
+		}
+		if stepBranches[e.nodeID] != e.branchID {
+			return false
+		}
+	}
+	if o.leafNodeID != "" && !visitedNodes[o.leafNodeID] {
+		return false
+	}
+	return true
+}
+
+func formatMissingOutcomesFeedback(missing []sampleOutcome, total int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Your previous sample deck missed %d of %d reachable workflow outcomes:\n", len(missing), total)
+	for _, o := range missing {
+		var constraints []string
+		for _, e := range o.edges {
+			if e.nodeType != ir.TypeRule {
+				continue
+			}
+			val := strings.TrimSpace(e.ruleValue)
+			if e.branchID == ir.BranchYes {
+				if val != "" {
+					constraints = append(constraints, fmt.Sprintf("%s matches %q", e.ruleField, val))
+				} else {
+					constraints = append(constraints, fmt.Sprintf("%s is true", e.ruleField))
+				}
+			} else if val != "" {
+				constraints = append(constraints, fmt.Sprintf("%s does NOT match %q", e.ruleField, val))
+			}
+		}
+		if len(constraints) > 0 {
+			fmt.Fprintf(&b, "- Path: %q (expected_bin: %q; requires: %s)\n", o.pathLabel, o.expectedBin, strings.Join(constraints, "; "))
+		} else {
+			fmt.Fprintf(&b, "- Path: %q (expected_bin: %q)\n", o.pathLabel, o.expectedBin)
+		}
+	}
+	fmt.Fprintf(&b, "Return a complete STRICT JSON deck {\"emails\": [...]} (max %d emails total) covering all reachable outcomes, including every missing path listed above.", MaxSampleEmails)
+	return b.String()
+}
+
+func mergeSampleDecks(ctx context.Context, wf *ir.Workflow, outcomes []sampleOutcome, base, extra []SampleEmail) []SampleEmail {
+	now := time.Now().UTC()
+	out := make([]SampleEmail, 0, MaxSampleEmails)
+	usedIDs := make(map[string]bool, MaxSampleEmails)
+	covered := make(map[string]bool, len(outcomes))
+
+	appendSample := func(s SampleEmail) {
+		if len(out) >= MaxSampleEmails {
+			return
+		}
+		if usedIDs[s.ID] {
+			for n := len(out) + 1; ; n++ {
+				cand := fmt.Sprintf("sample_%d", n)
+				if !usedIDs[cand] {
+					s.ID = cand
+					break
+				}
+			}
+		}
+		usedIDs[s.ID] = true
+		out = append(out, s)
+	}
+
+	addUncovered := func(list []SampleEmail) []SampleEmail {
+		var leftovers []SampleEmail
+		for _, s := range list {
+			res, err := traceSampleAgainstWorkflow(ctx, wf, outcomes, s, now)
+			addsCoverage := false
+			if err == nil {
+				for _, o := range outcomes {
+					if !covered[o.key] && traceMatchesOutcome(res, o) {
+						covered[o.key] = true
+						addsCoverage = true
+					}
+				}
+			}
+			if addsCoverage {
+				appendSample(s)
+			} else {
+				leftovers = append(leftovers, s)
+			}
+		}
+		return leftovers
+	}
+
+	extraLeft := addUncovered(extra)
+	baseLeft := addUncovered(base)
+	for _, s := range append(extraLeft, baseLeft...) {
+		if len(out) >= MaxSampleEmails {
+			break
+		}
+		appendSample(s)
+	}
+	return out
 }

@@ -22,6 +22,8 @@ const (
 	DefaultRetentionDays      = db.DefaultRetentionDays
 	DefaultGALRefreshInterval = 1 * time.Hour
 	DefaultUserStagger        = 50 * time.Millisecond
+
+	maxDeltaChunksPerSweep = 20
 )
 
 type userFlightState struct {
@@ -764,21 +766,46 @@ func (r *Runner) sweepUser(ctx context.Context, userID string) error {
 		}
 	}
 
-	deltaRes, err := r.graph.DeltaInbox(ctx, mailboxID, deltaLink)
-	if err != nil {
-		if graph.IsNeedsResync(err) {
-			_ = repo.DeleteFolderDelta(ctx, "Inbox")
-			deltaRes, err = r.graph.DeltaInbox(ctx, mailboxID, "")
-		}
-		if err != nil {
-			return err
-		}
-	}
-
-	for _, msg := range deltaRes.Messages {
+	for chunk := 0; chunk < maxDeltaChunksPerSweep; chunk++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+
+		deltaRes, err := r.graph.DeltaInbox(ctx, mailboxID, deltaLink)
+		if err != nil {
+			if graph.IsNeedsResync(err) {
+				_ = repo.DeleteFolderDelta(ctx, "Inbox")
+				deltaLink = ""
+				deltaRes, err = r.graph.DeltaInbox(ctx, mailboxID, "")
+			}
+			if err != nil {
+				return err
+			}
+		}
+
+		for _, msg := range deltaRes.Messages {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			// Fast O(1) skip for historical or already-actioned messages during
+			// large-mailbox baseline crawls before hitting SQLite per message.
+			if msg.IsDraft || msg.IsRead || msg.IsFlagged() || hasCategory(msg.Categories, ProcessedCategory) ||
+				(!user.EnabledAt.IsZero() && !msg.ReceivedDateTime.IsZero() && msg.ReceivedDateTime.Before(user.EnabledAt)) {
+				continue
+			}
+			user, err = r.db.UserByID(ctx, userID)
+			if err != nil {
+				return err
+			}
+			if !user.SortingEnabled || !user.InRBACGroup {
+				return nil
+			}
+			if pErr := r.executor.ProcessMessage(ctx, user, wfVersion, msg, ProcessOptions{Source: "delta"}); pErr != nil {
+				// Do not advance delta cursor when an unexpected systemic failure occurs.
+				return pErr
+			}
+		}
+
 		user, err = r.db.UserByID(ctx, userID)
 		if err != nil {
 			return err
@@ -786,20 +813,45 @@ func (r *Runner) sweepUser(ctx context.Context, userID string) error {
 		if !user.SortingEnabled || !user.InRBACGroup {
 			return nil
 		}
-		if pErr := r.executor.ProcessMessage(ctx, user, wfVersion, msg, ProcessOptions{Source: "delta"}); pErr != nil {
-			// Do not advance delta cursor when an unexpected systemic failure occurs.
-			return pErr
-		}
-	}
 
-	if deltaRes.DeltaLink != "" {
-		if err := repo.SaveFolderDelta(ctx, db.FolderDelta{
-			FolderID:          "Inbox",
-			DeltaLink:         deltaRes.DeltaLink,
-			SelectFingerprint: deltaRes.SelectFingerprint,
-		}); err != nil {
-			return err
+		fp := deltaRes.SelectFingerprint
+		if fp == "" {
+			fp = expectedFP
 		}
+
+		if deltaRes.DeltaLink != "" {
+			if err := repo.SaveFolderDelta(ctx, db.FolderDelta{
+				FolderID:          "Inbox",
+				DeltaLink:         deltaRes.DeltaLink,
+				SelectFingerprint: fp,
+			}); err != nil {
+				return err
+			}
+			break
+		}
+
+		if deltaRes.NextLink != "" {
+			if deltaRes.NextLink == deltaLink {
+				return errors.New("mailrun: delta nextLink did not advance")
+			}
+			if err := repo.SaveFolderDelta(ctx, db.FolderDelta{
+				FolderID:          "Inbox",
+				DeltaLink:         deltaRes.NextLink,
+				SelectFingerprint: fp,
+			}); err != nil {
+				return err
+			}
+			deltaLink = deltaRes.NextLink
+			if chunk+1 == maxDeltaChunksPerSweep {
+				r.logger.Info("mailrun: delta catch-up paused at per-sweep chunk limit; will resume on next sweep",
+					"user_id", user.ID,
+					"chunks", maxDeltaChunksPerSweep,
+				)
+			}
+			continue
+		}
+
+		break
 	}
 
 	user, err = r.db.UserByID(ctx, userID)

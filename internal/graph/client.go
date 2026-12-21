@@ -22,6 +22,7 @@ import (
 const (
 	DefaultGraphBaseURL          = "https://graph.microsoft.com"
 	ImmutableIDPreferHeader      = `IdType="ImmutableId"`
+	DeltaMaxPageSizePreferHeader = "odata.maxpagesize=200"
 	DefaultGlobalConcurrency     = 8
 	DefaultPerMailboxConcurrency = 2
 	DefaultMaxAttempts           = 6
@@ -33,6 +34,7 @@ const (
 	maxMetadataResponseBytes = 8 << 20
 	maxErrorBodyBytes        = 64 << 10
 	maxPaginationPages       = 200
+	deltaPageChunkLimit      = 50
 )
 
 var (
@@ -455,15 +457,19 @@ func (c *Client) releaseMailboxRef(key string, gate *mailboxGate) {
 }
 
 func (c *Client) doJSON(ctx context.Context, mailboxID, method, rawURL string, reqBody any, respDest any) error {
-	return c.doJSONWithPolicy(ctx, mailboxID, method, rawURL, reqBody, respDest, true)
+	return c.doJSONWithPolicy(ctx, mailboxID, method, rawURL, nil, reqBody, respDest, true)
+}
+
+func (c *Client) doJSONWithHeaders(ctx context.Context, mailboxID, method, rawURL string, extraHeaders http.Header, reqBody any, respDest any) error {
+	return c.doJSONWithPolicy(ctx, mailboxID, method, rawURL, extraHeaders, reqBody, respDest, true)
 }
 
 func (c *Client) doJSONNoAmbiguousRetry(ctx context.Context, mailboxID, method, rawURL string, reqBody any, respDest any) error {
-	return c.doJSONWithPolicy(ctx, mailboxID, method, rawURL, reqBody, respDest, false)
+	return c.doJSONWithPolicy(ctx, mailboxID, method, rawURL, nil, reqBody, respDest, false)
 }
 
-func (c *Client) doJSONWithPolicy(ctx context.Context, mailboxID, method, rawURL string, reqBody any, respDest any, retryAmbiguous bool) error {
-	data, _, err := c.doRawWithPolicy(ctx, mailboxID, method, rawURL, reqBody, maxMetadataResponseBytes, false, retryAmbiguous)
+func (c *Client) doJSONWithPolicy(ctx context.Context, mailboxID, method, rawURL string, extraHeaders http.Header, reqBody any, respDest any, retryAmbiguous bool) error {
+	data, _, err := c.doRawWithPolicy(ctx, mailboxID, method, rawURL, extraHeaders, reqBody, maxMetadataResponseBytes, false, retryAmbiguous)
 	if err != nil {
 		return err
 	}
@@ -493,7 +499,7 @@ func (c *Client) doRaw(
 	maxBytes int64,
 	truncateAtLimit bool,
 ) ([]byte, int, error) {
-	return c.doRawWithPolicy(ctx, mailboxID, method, rawURL, reqBody, maxBytes, truncateAtLimit, true)
+	return c.doRawWithPolicy(ctx, mailboxID, method, rawURL, nil, reqBody, maxBytes, truncateAtLimit, true)
 }
 
 func (c *Client) doRawWithPolicy(
@@ -501,6 +507,7 @@ func (c *Client) doRawWithPolicy(
 	mailboxID string,
 	method string,
 	rawURL string,
+	extraHeaders http.Header,
 	reqBody any,
 	maxBytes int64,
 	truncateAtLimit bool,
@@ -538,6 +545,7 @@ func (c *Client) doRawWithPolicy(
 			targetURL,
 			scrubbedPath,
 			token,
+			extraHeaders,
 			bodyBytes,
 			maxBytes,
 			truncateAtLimit,
@@ -565,6 +573,7 @@ func (c *Client) doSingleAttempt(
 	targetURL string,
 	scrubbedPath string,
 	token string,
+	extraHeaders http.Header,
 	bodyBytes []byte,
 	maxBytes int64,
 	truncateAtLimit bool,
@@ -591,6 +600,34 @@ func (c *Client) doSingleAttempt(
 	req.Header.Set("Accept", "application/json")
 	if bodyBytes != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, vals := range extraHeaders {
+		if strings.EqualFold(k, "Authorization") {
+			continue
+		}
+		if strings.EqualFold(k, "Prefer") {
+			preferParts := []string{ImmutableIDPreferHeader}
+			for _, v := range vals {
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					preferParts = append(preferParts, trimmed)
+				}
+			}
+			req.Header.Set("Prefer", strings.Join(preferParts, ", "))
+			continue
+		}
+		first := true
+		for _, v := range vals {
+			trimmed := strings.TrimSpace(v)
+			if trimmed == "" {
+				continue
+			}
+			if first {
+				req.Header.Set(k, trimmed)
+				first = false
+			} else {
+				req.Header.Add(k, trimmed)
+			}
+		}
 	}
 
 	if err := ctx.Err(); err != nil {

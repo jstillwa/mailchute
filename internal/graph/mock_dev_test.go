@@ -147,8 +147,10 @@ func TestMockMailClientConcurrentAndFullLifecycle(t *testing.T) {
 	}
 
 	// Subscriptions CRUD + concurrent race hammer.
+	const workers = 16
+	errCh := make(chan error, workers*8)
 	var wg sync.WaitGroup
-	for i := 0; i < 16; i++ {
+	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
@@ -158,9 +160,15 @@ func TestMockMailClientConcurrentAndFullLifecycle(t *testing.T) {
 				InternetMessageID: fmt.Sprintf("<%s@example.com>", msgID),
 				Subject:           "Concurrent",
 			}, "text", "Hello")
-			_, _ = mock.WalkFolders(ctx, "oid-user-1")
-			_, _ = mock.DeltaInbox(ctx, "oid-user-1", "")
-			_ = mock.PatchMessage(ctx, "oid-user-1", msgID, MessagePatch{AddCategories: []string{"Tag"}})
+			if _, err := mock.WalkFolders(ctx, "oid-user-1"); err != nil {
+				errCh <- fmt.Errorf("worker %d WalkFolders: %w", idx, err)
+			}
+			if _, err := mock.DeltaInbox(ctx, "oid-user-1", ""); err != nil {
+				errCh <- fmt.Errorf("worker %d DeltaInbox: %w", idx, err)
+			}
+			if err := mock.PatchMessage(ctx, "oid-user-1", msgID, MessagePatch{AddCategories: []string{"Tag"}}); err != nil {
+				errCh <- fmt.Errorf("worker %d PatchMessage: %w", idx, err)
+			}
 			sub, sErr := mock.CreateSubscription(ctx, CreateSubscriptionRequest{
 				Resource:           "users/oid-user-1/mailFolders('Inbox')/messages",
 				ChangeType:         "created",
@@ -168,14 +176,76 @@ func TestMockMailClientConcurrentAndFullLifecycle(t *testing.T) {
 				ExpirationDateTime: time.Now().Add(24 * time.Hour),
 				ClientState:        "cs",
 			})
-			if sErr == nil {
-				_, _ = mock.RenewSubscription(ctx, sub.ID, time.Now().Add(48*time.Hour))
-				_, _ = mock.ListSubscriptions(ctx)
-				_ = mock.DeleteSubscription(ctx, sub.ID)
+			if sErr != nil {
+				errCh <- fmt.Errorf("worker %d CreateSubscription: %w", idx, sErr)
+				return
+			}
+			if _, err := mock.RenewSubscription(ctx, sub.ID, time.Now().Add(48*time.Hour)); err != nil {
+				errCh <- fmt.Errorf("worker %d RenewSubscription(%s): %w", idx, sub.ID, err)
+			}
+			if _, err := mock.ListSubscriptions(ctx); err != nil {
+				errCh <- fmt.Errorf("worker %d ListSubscriptions: %w", idx, err)
+			}
+			if err := mock.DeleteSubscription(ctx, sub.ID); err != nil {
+				errCh <- fmt.Errorf("worker %d DeleteSubscription(%s): %w", idx, sub.ID, err)
 			}
 		}(i)
 	}
 	wg.Wait()
+	close(errCh)
+	for opErr := range errCh {
+		t.Errorf("concurrent mock operation failed: %v", opErr)
+	}
+	subs, err := mock.ListSubscriptions(ctx)
+	if err != nil {
+		t.Fatalf("ListSubscriptions after concurrent hammer: %v", err)
+	}
+	if len(subs) != 0 {
+		t.Fatalf("expected all concurrent subscriptions deleted, got %d remaining: %+v", len(subs), subs)
+	}
+}
+
+func TestMockMailClientReturnToInboxClearsStaleRemoval(t *testing.T) {
+	t.Parallel()
+
+	mock := NewMockMailClient("grp-dev")
+	mock.SeedUser(UserProfile{
+		ID:                "oid-ret-1",
+		UserPrincipalName: "ret@example.com",
+		Mail:              "ret@example.com",
+		AccountEnabled:    true,
+	}, true)
+	receipts := mock.SeedFolder("oid-ret-1", Folder{DisplayName: "Receipts", Path: "Receipts"})
+	mock.SeedMessage("oid-ret-1", MessageSummary{
+		ID:                "msg-ret-1",
+		InternetMessageID: "<msg-ret-1@example.com>",
+		Subject:           "Roundtrip",
+	}, "text", "Hello")
+
+	ctx := context.Background()
+	delta1, err := mock.DeltaInbox(ctx, "oid-ret-1", "")
+	if err != nil || len(delta1.Messages) != 1 || delta1.Messages[0].ID != "msg-ret-1" {
+		t.Fatalf("initial DeltaInbox: err=%v res=%+v", err, delta1)
+	}
+
+	// Move out of Inbox (records removal), then move back to Inbox before next delta poll.
+	if _, err := mock.MoveMessage(ctx, "oid-ret-1", "msg-ret-1", receipts.ID); err != nil {
+		t.Fatalf("MoveMessage out of Inbox: %v", err)
+	}
+	if _, err := mock.MoveMessage(ctx, "oid-ret-1", "msg-ret-1", "inbox"); err != nil {
+		t.Fatalf("MoveMessage back to Inbox: %v", err)
+	}
+
+	delta2, err := mock.DeltaInbox(ctx, "oid-ret-1", delta1.DeltaLink)
+	if err != nil {
+		t.Fatalf("DeltaInbox after return to Inbox: %v", err)
+	}
+	if len(delta2.Messages) != 1 || delta2.Messages[0].ID != "msg-ret-1" {
+		t.Fatalf("expected msg-ret-1 present in delta Messages after returning to Inbox, got %+v", delta2.Messages)
+	}
+	if len(delta2.RemovedIDs) != 0 {
+		t.Fatalf("expected stale removal record cleared when message returns to Inbox, got RemovedIDs=%+v", delta2.RemovedIDs)
+	}
 }
 
 func TestMockMailClientMoveWebLinkAndGetWebLink(t *testing.T) {

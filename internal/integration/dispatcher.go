@@ -62,6 +62,7 @@ type Dispatcher struct {
 	hourlyUserQuota int
 	disallowBody    bool
 	logger          *slog.Logger
+	customLogger    bool
 	notifyCh        chan struct{}
 	inFlight        atomic.Int64
 	quotaMu         sync.Mutex
@@ -97,6 +98,7 @@ func NewDispatcher(cfg DispatcherConfig) (*Dispatcher, error) {
 		quota = DefaultHourlyUserQuota
 	}
 	logger := cfg.Logger
+	customLogger := logger != nil
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -111,6 +113,7 @@ func NewDispatcher(cfg DispatcherConfig) (*Dispatcher, error) {
 		hourlyUserQuota: quota,
 		disallowBody:    cfg.DisallowBody,
 		logger:          logger,
+		customLogger:    customLogger,
 		notifyCh:        make(chan struct{}, 1),
 		inFlightQuota:   make(map[string]int),
 	}, nil
@@ -401,7 +404,11 @@ func (d *Dispatcher) processDelivery(runCtx context.Context, item db.ClaimedDeli
 	}
 	payload.PriorClaimed = dl.EverClaimed
 
-	res, derr := provider.Deliver(runCtx, d.client, conn.ConfigJSON, secJSON, payload, dl.Attempts)
+	deliverCtx := runCtx
+	if d.customLogger {
+		deliverCtx = withProviderLogger(runCtx, d.logger)
+	}
+	res, derr := provider.Deliver(deliverCtx, d.client, conn.ConfigJSON, secJSON, payload, dl.Attempts)
 	if derr == nil {
 		commit(func(cctx context.Context) error {
 			return d.db.MarkDeliveryDelivered(cctx, dl.ID, res.ExternalURL)

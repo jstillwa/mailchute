@@ -4701,3 +4701,93 @@ func TestJSMDeliver201ResponseReadOrParseFailureIsNonRetryable(t *testing.T) {
 		}
 	})
 }
+
+func TestJiraProviderInjectedLoggerAndDefaultFallback(t *testing.T) {
+	newWarnTransport := func() *SafeHTTPClient {
+		return NewSafeHTTPClient(SafeClientConfig{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/search/jql"):
+					return makeHTTPResp(http.StatusForbidden, []byte(`{"errorMessages":["no search"]}`), nil), nil
+				case r.Method == http.MethodPost:
+					return makeHTTPResp(http.StatusCreated, []byte(`{"issueKey":"ITHELP-980"}`), nil), nil
+				case r.Method == http.MethodPut:
+					return makeHTTPResp(http.StatusNotFound, []byte(`{"errorMessages":["no put"]}`), nil), nil
+				default:
+					return makeHTTPResp(http.StatusNotFound, nil, nil), nil
+				}
+			}),
+		})
+	}
+
+	t.Run("registry_injected_logger_receives_warnings_without_using_default_logger", func(t *testing.T) {
+		readDefaultLogs := captureDefaultSlogJSON(t)
+
+		var mu sync.Mutex
+		var buf bytes.Buffer
+		injectedLogger := slog.New(slog.NewJSONHandler(&syncBuffer{mu: &mu, buf: &buf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+		reg := NewDefaultRegistry(DefaultRegistryConfig{Logger: injectedLogger})
+		p, ok := reg.Get("jira")
+		if !ok {
+			t.Fatal("jira provider missing from default registry")
+		}
+		cfg, sec := makeJiraTestConfig(t, "inj-reg.atlassian.net", "https://inj-reg.atlassian.net/rest/api/3", nil)
+
+		if _, err := p.Deliver(context.Background(), newWarnTransport(), cfg, sec, DeliveryPayload{
+			Email: sampleEmailContext(),
+			Node: NodeConfig{
+				NodeID: "n_inj_reg",
+				Params: map[string]string{"project_key": "ITHELP", "service_desk_id": "2", "request_type_id": "1"},
+			},
+		}, 1); err != nil {
+			t.Fatalf("Deliver: %v", err)
+		}
+
+		mu.Lock()
+		injectedRaw := buf.String()
+		mu.Unlock()
+		defaultRaw := readDefaultLogs()
+
+		if defaultRaw != "" {
+			t.Fatalf("injected JiraProvider must not log to slog.Default(), got:\n%s", defaultRaw)
+		}
+		records := parseSlogJSONLines(t, injectedRaw)
+		var sawFallback, sawPutFail, sawPutDisabled bool
+		for _, rec := range records {
+			switch rec["msg"] {
+			case "jsm dedup search fallback":
+				sawFallback = true
+			case "jsm dedup label put failed":
+				sawPutFail = true
+			case "jsm dedup label put disabled cached":
+				sawPutDisabled = true
+			}
+		}
+		if !sawFallback || !sawPutFail || !sawPutDisabled {
+			t.Fatalf("missing expected warnings in injected logger (fallback=%v putFail=%v putDisabled=%v):\n%s",
+				sawFallback, sawPutFail, sawPutDisabled, injectedRaw)
+		}
+	})
+
+	t.Run("nil_logger_defaults_to_slog_default", func(t *testing.T) {
+		readDefaultLogs := captureDefaultSlogJSON(t)
+
+		p := NewJiraProviderWithLogger(nil)
+		cfg, sec := makeJiraTestConfig(t, "nil-log.atlassian.net", "https://nil-log.atlassian.net/rest/api/3", nil)
+		if _, err := p.Deliver(context.Background(), newWarnTransport(), cfg, sec, DeliveryPayload{
+			Email: sampleEmailContext(),
+			Node: NodeConfig{
+				NodeID: "n_nil_log",
+				Params: map[string]string{"project_key": "ITHELP", "service_desk_id": "2", "request_type_id": "1"},
+			},
+		}, 1); err != nil {
+			t.Fatalf("Deliver: %v", err)
+		}
+
+		defaultRaw := readDefaultLogs()
+		if !strings.Contains(defaultRaw, "jsm dedup search fallback") || !strings.Contains(defaultRaw, "jsm dedup label put failed") {
+			t.Fatalf("expected nil-logger JiraProvider to fall back to slog.Default(), got:\n%s", defaultRaw)
+		}
+	})
+}

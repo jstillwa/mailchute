@@ -1,10 +1,14 @@
 package web
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/jstillwa/mailchute/internal/coach"
@@ -12,7 +16,10 @@ import (
 	"github.com/jstillwa/mailchute/internal/ir"
 )
 
-const maxAssistantHistoryTurns = 20
+const (
+	maxAssistantHistoryTurns         = 20
+	maxAssistantProposalSummaryRunes = 600
+)
 
 type persistedAssistantState struct {
 	SourceRevision int64                     `json:"source_revision"`
@@ -40,6 +47,114 @@ func decodeAssistantState(raw []byte) persistedAssistantState {
 	}
 	st.Turns = trimAssistantTurns(st.Turns)
 	return st
+}
+
+func assistantProposalID(p *coach.AssistantSubtree) string {
+	if p == nil {
+		return ""
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:16])
+}
+
+func formatAssistantTurnContent(resp *coach.AssistantResponse) string {
+	if resp == nil {
+		return ""
+	}
+	var parts []string
+	if reply := strings.TrimSpace(resp.Reply); reply != "" {
+		parts = append(parts, reply)
+	}
+	if len(resp.Questions) > 0 {
+		qParts := make([]string, 0, len(resp.Questions))
+		for _, q := range resp.Questions {
+			prompt := strings.TrimSpace(q.Prompt)
+			if prompt == "" {
+				continue
+			}
+			var opts []string
+			for _, qr := range q.QuickReplies {
+				if trimmed := strings.TrimSpace(qr); trimmed != "" {
+					opts = append(opts, trimmed)
+				}
+			}
+			if len(opts) > 0 {
+				prompt += " [" + strings.Join(opts, " / ") + "]"
+			}
+			qParts = append(qParts, prompt)
+		}
+		if len(qParts) > 0 {
+			parts = append(parts, "Questions: "+strings.Join(qParts, "; "))
+		}
+	}
+	if resp.Proposal != nil {
+		if pSummary := summarizeAssistantProposal(resp.Proposal); pSummary != "" {
+			parts = append(parts, "Proposed rule: "+pSummary)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func summarizeAssistantProposal(p *coach.AssistantSubtree) string {
+	if p == nil {
+		return ""
+	}
+	var details []string
+	if mode := strings.TrimSpace(p.Mode); mode != "" {
+		placement := mode
+		if p.TargetNodeID != "" {
+			placement += " " + string(p.TargetNodeID)
+			if p.TargetBranchID != "" {
+				placement += ":" + p.TargetBranchID
+			}
+		}
+		details = append(details, "placement: "+placement)
+	}
+	if len(p.Nodes) > 0 {
+		ids := make([]string, 0, len(p.Nodes))
+		for id := range p.Nodes {
+			ids = append(ids, string(id))
+		}
+		sort.Strings(ids)
+		steps := make([]string, 0, len(ids))
+		for _, idStr := range ids {
+			n := p.Nodes[ir.NodeID(idStr)]
+			if n == nil {
+				continue
+			}
+			title := strings.TrimSpace(n.Title)
+			nodeSum := strings.TrimSpace(summarizeNode(n, db.GALSummary{}))
+			switch {
+			case title != "" && nodeSum != "":
+				steps = append(steps, title+" ("+nodeSum+")")
+			case title != "":
+				steps = append(steps, title)
+			case nodeSum != "":
+				steps = append(steps, nodeSum)
+			}
+		}
+		if len(steps) > 0 {
+			details = append(details, "steps: "+strings.Join(steps, "; "))
+		}
+	}
+
+	out := strings.TrimSpace(p.Summary)
+	if len(details) > 0 {
+		detailText := strings.Join(details, "; ")
+		if out != "" {
+			out += " (" + detailText + ")"
+		} else {
+			out = detailText
+		}
+	}
+	if runes := []rune(out); len(runes) > maxAssistantProposalSummaryRunes {
+		out = string(runes[:maxAssistantProposalSummaryRunes-1]) + "…"
+	}
+	return out
 }
 
 func (s *Server) handleAssistantMessage(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
@@ -89,7 +204,7 @@ func (s *Server) handleAssistantMessage(w http.ResponseWriter, r *http.Request, 
 
 	st.Turns = append(st.Turns,
 		coach.AssistantTurn{Role: "user", Content: prompt},
-		coach.AssistantTurn{Role: "assistant", Content: resp.Reply},
+		coach.AssistantTurn{Role: "assistant", Content: formatAssistantTurnContent(resp)},
 	)
 	st.Turns = trimAssistantTurns(st.Turns)
 	st.LastQuestions = resp.Questions
@@ -130,6 +245,18 @@ func (s *Server) handleAssistantApply(w http.ResponseWriter, r *http.Request, us
 	}
 	if expectedRev != dr.Revision || (st.SourceRevision != 0 && st.SourceRevision != dr.Revision) {
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusConflict, "", "Draft changed after the assistant built this rule — please ask again or reset.", "")
+		return
+	}
+	submittedProposalID := strings.TrimSpace(r.FormValue("proposal_id"))
+	actualProposalID := assistantProposalID(st.LastProposal)
+	if submittedProposalID == "" || subtle.ConstantTimeCompare([]byte(submittedProposalID), []byte(actualProposalID)) != 1 {
+		const conflictMsg = "A newer assistant rule proposal replaced this one — review the current proposal below and click Apply again."
+		s.renderBoardView(w, r, user, sess, boardRenderOpts{
+			Status:         http.StatusConflict,
+			ErrMsg:         conflictMsg,
+			AssistantOpen:  true,
+			AssistantError: conflictMsg,
+		})
 		return
 	}
 

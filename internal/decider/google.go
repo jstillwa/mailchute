@@ -164,7 +164,10 @@ func (c *GoogleClient) Decide(ctx context.Context, req Request) (Response, error
 func buildGeminiQuestion(q Question) (jevQuestionWire, error) {
 	switch q.Mode {
 	case ir.ModeChoice:
-		instructions := strings.TrimSpace(q.Title)
+		instructions := strings.TrimSpace(q.Question)
+		if instructions == "" {
+			instructions = strings.TrimSpace(q.Title)
+		}
 		if instructions == "" {
 			instructions = "Which folder should this email be filed in?"
 		}

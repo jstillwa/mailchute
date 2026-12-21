@@ -56,6 +56,44 @@ jobs:
           go build ./cmd/mailchute
           go build -tags devmode ./cmd/mailchute
 
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.27"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Verify Chrome availability
+        run: |
+          command -v google-chrome
+          google-chrome --version
+
+      - name: Syntax check E2E test
+        run: node --check tests/e2e/board_scroll_test.mjs
+
+      - name: Warm devmode build cache
+        run: |
+          # Pre-warms module and build caches so board_scroll_test.mjs stays under its 60s internal build timeout on cold runners.
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          go build -tags devmode -o "$tmp_dir/mailchute" ./cmd/mailchute
+
+      - name: Run browser E2E suite
+        run: |
+          timeout --signal=TERM --kill-after=10s 240 node tests/e2e/board_scroll_test.mjs
+
   secrets:
     runs-on: ubuntu-latest
     steps:

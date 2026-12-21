@@ -33,6 +33,7 @@ type CertAlertLevel string
 
 const (
 	CertAlertNone    CertAlertLevel = "none"
+	CertAlertGap     CertAlertLevel = "validity_gap"
 	CertAlert60Days  CertAlertLevel = "warn_60d"
 	CertAlert30Days  CertAlertLevel = "warn_30d"
 	CertAlert7Days   CertAlertLevel = "critical_7d"
@@ -288,20 +289,65 @@ func (a *CertAuthenticator) Token(ctx context.Context) (string, error) {
 	return "", firstErr
 }
 
-// CertExpiryDays returns whole days remaining until active certificate coverage expires.
-// When an overlapping next certificate is loaded without a validity gap, the coverage horizon extends to next.NotAfter.
+// CertValidityGap reports whether a future validity gap exists between the
+// current and next certificates (for example, next.NotBefore > current.NotAfter
+// while current has not yet expired).
+func (a *CertAuthenticator) CertValidityGap() (time.Duration, bool) {
+	if a.next == nil {
+		return 0, false
+	}
+	now := a.now()
+	cur := a.current.leaf
+	nxt := a.next.leaf
+	if now.Before(cur.NotAfter) && nxt.NotBefore.After(cur.NotAfter) {
+		return nxt.NotBefore.Sub(cur.NotAfter), true
+	}
+	if now.Before(nxt.NotAfter) && cur.NotBefore.After(nxt.NotAfter) {
+		return cur.NotBefore.Sub(nxt.NotAfter), true
+	}
+	return 0, false
+}
+
+// CertExpiryDays returns whole days remaining until continuous active certificate
+// coverage from now expires. Coverage extends across current and next only when
+// their validity windows overlap or meet without a gap.
 func (a *CertAuthenticator) CertExpiryDays() int {
 	now := a.now()
-	horizon := a.current.leaf.NotAfter
-
-	if a.next != nil {
-		switch {
-		case !now.Before(a.current.leaf.NotAfter):
-			if !now.Before(a.next.leaf.NotBefore) {
-				horizon = a.next.leaf.NotAfter
+	var active []certSlot
+	if a.current.isValidAt(now) {
+		active = append(active, a.current)
+	}
+	if a.next != nil && a.next.isValidAt(now) {
+		active = append(active, *a.next)
+	}
+	if len(active) == 0 {
+		latestExpired := a.current.leaf.NotAfter
+		hasExpired := !now.Before(a.current.leaf.NotAfter)
+		if a.next != nil && !now.Before(a.next.leaf.NotAfter) {
+			if !hasExpired || a.next.leaf.NotAfter.After(latestExpired) {
+				latestExpired = a.next.leaf.NotAfter
+				hasExpired = true
 			}
-		case !a.next.leaf.NotBefore.After(a.current.leaf.NotAfter) && a.next.leaf.NotAfter.After(horizon):
-			horizon = a.next.leaf.NotAfter
+		}
+		if hasExpired {
+			return min(daysUntil(now, latestExpired), -1)
+		}
+		return -1
+	}
+
+	horizon := active[0].leaf.NotAfter
+	for _, s := range active[1:] {
+		if s.leaf.NotAfter.After(horizon) {
+			horizon = s.leaf.NotAfter
+		}
+	}
+
+	for _, s := range []*certSlot{&a.current, a.next} {
+		if s == nil {
+			continue
+		}
+		if !s.leaf.NotBefore.After(horizon) && s.leaf.NotAfter.After(horizon) {
+			horizon = s.leaf.NotAfter
 		}
 	}
 
@@ -331,6 +377,9 @@ func (a *CertAuthenticator) CertExpiryAlert() (int, CertAlertLevel) {
 	case days <= 60:
 		return days, CertAlert60Days
 	default:
+		if _, hasGap := a.CertValidityGap(); hasGap {
+			return days, CertAlertGap
+		}
 		return days, CertAlertNone
 	}
 }

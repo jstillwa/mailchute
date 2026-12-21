@@ -229,6 +229,15 @@ func (m *mockOIDCServer) issueFromAuthorizeRedirect(t *testing.T, authRedirectUR
 	return code
 }
 
+func (m *mockOIDCServer) overrideIssuedNonce(code, nonce string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if issued, ok := m.issuedCodes[code]; ok {
+		issued.Nonce = nonce
+		m.issuedCodes[code] = issued
+	}
+}
+
 func signRS256JWT(t *testing.T, key *rsa.PrivateKey, kid string, claims map[string]any) string {
 	t.Helper()
 	hdrBytes, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": kid})
@@ -1226,5 +1235,353 @@ func TestSessionManagerDedicatedCSRFSecretAndFallback(t *testing.T) {
 	reqFallback.Header.Set("X-CSRF-Token", tokNil)
 	if err := smA.VerifyCSRF(reqFallback, sess); !errors.Is(err, ErrCSRFInvalid) {
 		t.Fatalf("VerifyCSRF accepted SESSION_SECRET fallback token when dedicated CSRFSecret configured: err=%v", err)
+	}
+}
+
+func TestOIDCCloudOnlyUserAndOneTimeADImmutableIDBinding(t *testing.T) {
+	now := time.Now().UTC()
+	mockIdP := newMockOIDCServer(t, func() time.Time { return now })
+	mockIdP.idTokenGroups = []string{"Everyone"}
+
+	database := openAuthTestDB(t)
+	baseURL, _ := url.Parse("https://mailchute.example.com")
+	sessions, err := NewSessionManager(SessionConfig{
+		DB:      database,
+		BaseURL: baseURL,
+		Secret:  []byte("0123456789abcdef0123456789abcdef"),
+		Now:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resolver := &fakeResolver{
+		inGroup: true,
+		profiles: map[string]graph.UserProfile{
+			"cloud1@example.com": {
+				ID:                    "entra-oid-cloud-1",
+				UserPrincipalName:     "cloud1@example.com",
+				DisplayName:           "Cloud One",
+				OnPremisesImmutableID: "",
+			},
+			"cloud2@example.com": {
+				ID:                    "entra-oid-cloud-2",
+				UserPrincipalName:     "cloud2@example.com",
+				DisplayName:           "Cloud Two",
+				OnPremisesImmutableID: "",
+			},
+			"legacy@example.com": {
+				ID:                    "entra-oid-legacy",
+				UserPrincipalName:     "legacy@example.com",
+				DisplayName:           "Legacy Cloud",
+				OnPremisesImmutableID: "ad-imm-legacy-synced",
+			},
+		},
+	}
+
+	oidcHandler, err := NewOIDCHandler(context.Background(), OIDCConfig{
+		IssuerURL:    mockIdP.srv.URL,
+		ClientID:     "test-client-id",
+		ClientSecret: "test-client-secret",
+		BaseURL:      baseURL,
+		AdminGroup:   "Permission - mailchute - Admin",
+		RBACGroupID:  "grp-mailchute",
+		DB:           database,
+		Sessions:     sessions,
+		Resolver:     resolver,
+		HTTPClient:   mockIdP.srv.Client(),
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	doLogin := func(sub, email, name string) *httptest.ResponseRecorder {
+		lr := httptest.NewRecorder()
+		oidcHandler.HandleLogin(lr, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
+		sc := lr.Result().Cookies()[0]
+		au, _ := url.Parse(lr.Header().Get("Location"))
+		code := mockIdP.issueFromAuthorizeRedirect(t, lr.Header().Get("Location"), sub, email, email, name)
+		cbReq := httptest.NewRequest(http.MethodGet, "/auth/callback?code="+url.QueryEscape(code)+"&state="+url.QueryEscape(au.Query().Get("state")), nil)
+		cbReq.AddCookie(sc)
+		cbRec := httptest.NewRecorder()
+		oidcHandler.HandleCallback(cbRec, cbReq)
+		return cbRec
+	}
+
+	// 1. Two cloud-only users log in with empty onPremisesImmutableId; both succeed
+	//    with ADImmutableID left empty (never overwritten with entra_oid).
+	if rec := doLogin("okta-cloud-1", "cloud1@example.com", "Cloud One"); rec.Code != http.StatusFound {
+		t.Fatalf("cloud1 initial login status = %d, want 302", rec.Code)
+	}
+	if rec := doLogin("okta-cloud-2", "cloud2@example.com", "Cloud Two"); rec.Code != http.StatusFound {
+		t.Fatalf("cloud2 initial login status = %d, want 302", rec.Code)
+	}
+
+	u1, err := database.UserByOkta(context.Background(), mockIdP.srv.URL, "okta-cloud-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u1.EntraOID != "entra-oid-cloud-1" || u1.ADImmutableID != "" {
+		t.Fatalf("cloud1 user = {EntraOID:%q ADImmutableID:%q}, want {entra-oid-cloud-1, \"\"}", u1.EntraOID, u1.ADImmutableID)
+	}
+	u2, err := database.UserByOkta(context.Background(), mockIdP.srv.URL, "okta-cloud-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u2.EntraOID != "entra-oid-cloud-2" || u2.ADImmutableID != "" {
+		t.Fatalf("cloud2 user = {EntraOID:%q ADImmutableID:%q}, want {entra-oid-cloud-2, \"\"}", u2.EntraOID, u2.ADImmutableID)
+	}
+
+	// 2. Re-login while still cloud-only succeeds and keeps ADImmutableID empty.
+	if rec := doLogin("okta-cloud-1", "cloud1@example.com", "Cloud One"); rec.Code != http.StatusFound {
+		t.Fatalf("cloud1 re-login status = %d, want 302", rec.Code)
+	}
+	u1, _ = database.UserByOkta(context.Background(), mockIdP.srv.URL, "okta-cloud-1")
+	if u1.ADImmutableID != "" {
+		t.Fatalf("cloud1 ADImmutableID after cloud-only re-login = %q, want empty", u1.ADImmutableID)
+	}
+
+	// 3. Entra OID mismatch for cloud-only user is strictly rejected with 403.
+	resolver.mu.Lock()
+	resolver.profiles["cloud1@example.com"] = graph.UserProfile{
+		ID:                    "entra-oid-HIJACKED",
+		UserPrincipalName:     "cloud1@example.com",
+		DisplayName:           "Cloud One",
+		OnPremisesImmutableID: "",
+	}
+	resolver.mu.Unlock()
+	if rec := doLogin("okta-cloud-1", "cloud1@example.com", "Cloud One"); rec.Code != http.StatusForbidden {
+		t.Fatalf("cloud1 Entra OID hijack status = %d, want 403", rec.Code)
+	}
+
+	// 4. Cloud-only user transitions to AD-synced ("": -> "ad-imm-cloud-1"): succeeds once and binds.
+	resolver.mu.Lock()
+	resolver.profiles["cloud1@example.com"] = graph.UserProfile{
+		ID:                    "entra-oid-cloud-1",
+		UserPrincipalName:     "cloud1@example.com",
+		DisplayName:           "Cloud One",
+		OnPremisesImmutableID: "ad-imm-cloud-1",
+	}
+	resolver.mu.Unlock()
+	if rec := doLogin("okta-cloud-1", "cloud1@example.com", "Cloud One"); rec.Code != http.StatusFound {
+		t.Fatalf("cloud1 transition to AD-synced status = %d, want 302", rec.Code)
+	}
+	u1, _ = database.UserByOkta(context.Background(), mockIdP.srv.URL, "okta-cloud-1")
+	if u1.ADImmutableID != "ad-imm-cloud-1" {
+		t.Fatalf("cloud1 ADImmutableID after one-time binding = %q, want ad-imm-cloud-1", u1.ADImmutableID)
+	}
+
+	// 5. Re-login with same bound AD immutable ID succeeds.
+	if rec := doLogin("okta-cloud-1", "cloud1@example.com", "Cloud One"); rec.Code != http.StatusFound {
+		t.Fatalf("cloud1 re-login with same AD immutable ID status = %d, want 302", rec.Code)
+	}
+
+	// 6. Once bound, any different AD immutable ID is strictly rejected with 403 and no session cookie.
+	resolver.mu.Lock()
+	resolver.profiles["cloud1@example.com"] = graph.UserProfile{
+		ID:                    "entra-oid-cloud-1",
+		UserPrincipalName:     "cloud1@example.com",
+		DisplayName:           "Cloud One",
+		OnPremisesImmutableID: "ad-imm-DIFFERENT",
+	}
+	resolver.mu.Unlock()
+	mismatchRec := doLogin("okta-cloud-1", "cloud1@example.com", "Cloud One")
+	if mismatchRec.Code != http.StatusForbidden {
+		t.Fatalf("cloud1 post-bind AD mismatch status = %d, want 403", mismatchRec.Code)
+	}
+	for _, c := range mismatchRec.Result().Cookies() {
+		if c.Name == "__Host-mailchute_session" {
+			t.Fatalf("AD mismatch must not mint session cookie: %+v", c)
+		}
+	}
+
+	// 7. Another cloud-only user cannot bind an AD immutable ID already owned by cloud1.
+	resolver.mu.Lock()
+	resolver.profiles["cloud2@example.com"] = graph.UserProfile{
+		ID:                    "entra-oid-cloud-2",
+		UserPrincipalName:     "cloud2@example.com",
+		DisplayName:           "Cloud Two",
+		OnPremisesImmutableID: "ad-imm-cloud-1",
+	}
+	resolver.mu.Unlock()
+	if rec := doLogin("okta-cloud-2", "cloud2@example.com", "Cloud Two"); rec.Code != http.StatusForbidden {
+		t.Fatalf("cloud2 colliding AD immutable ID status = %d, want 403", rec.Code)
+	}
+
+	// 8. Legacy pre-fix cloud-only row (where entra_oid was stored into ad_immutable_id)
+	//    transitions cleanly on first AD-synced login and then enforces strict immutability.
+	if _, err := database.CreateUser(context.Background(), db.NewUser{
+		OktaIssuer:    mockIdP.srv.URL,
+		OktaSub:       "okta-legacy",
+		ADImmutableID: "entra-oid-legacy",
+		EntraOID:      "entra-oid-legacy",
+		Email:         "legacy@example.com",
+		DisplayName:   "Legacy Cloud",
+		InRBACGroup:   true,
+	}); err != nil {
+		t.Fatalf("seed legacy row: %v", err)
+	}
+	if rec := doLogin("okta-legacy", "legacy@example.com", "Legacy Cloud"); rec.Code != http.StatusFound {
+		t.Fatalf("legacy cloud-only row upgrade status = %d, want 302", rec.Code)
+	}
+	uLeg, _ := database.UserByOkta(context.Background(), mockIdP.srv.URL, "okta-legacy")
+	if uLeg.ADImmutableID != "ad-imm-legacy-synced" {
+		t.Fatalf("legacy user ADImmutableID = %q, want ad-imm-legacy-synced", uLeg.ADImmutableID)
+	}
+	resolver.mu.Lock()
+	resolver.profiles["legacy@example.com"] = graph.UserProfile{
+		ID:                    "entra-oid-legacy",
+		UserPrincipalName:     "legacy@example.com",
+		DisplayName:           "Legacy Cloud",
+		OnPremisesImmutableID: "ad-imm-legacy-WRONG",
+	}
+	resolver.mu.Unlock()
+	if rec := doLogin("okta-legacy", "legacy@example.com", "Legacy Cloud"); rec.Code != http.StatusForbidden {
+		t.Fatalf("legacy user post-upgrade mismatch status = %d, want 403", rec.Code)
+	}
+}
+
+func TestOIDCCallbackRejectsStateAndNonceMismatch(t *testing.T) {
+	now := time.Now().UTC()
+	mockIdP := newMockOIDCServer(t, func() time.Time { return now })
+	mockIdP.idTokenGroups = []string{"Everyone"}
+
+	database, dbPath := openAuthTestDBWithPath(t)
+	baseURL, _ := url.Parse("https://mailchute.example.com")
+	sessions, err := NewSessionManager(SessionConfig{
+		DB:      database,
+		BaseURL: baseURL,
+		Secret:  []byte("0123456789abcdef0123456789abcdef"),
+		Now:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver := &fakeResolver{
+		inGroup: true,
+		profiles: map[string]graph.UserProfile{
+			"alice@example.com": {
+				ID:                    "entra-oid-alice",
+				UserPrincipalName:     "alice@example.com",
+				DisplayName:           "Alice",
+				OnPremisesImmutableID: "ad-imm-alice",
+			},
+		},
+	}
+	oidcHandler, err := NewOIDCHandler(context.Background(), OIDCConfig{
+		IssuerURL:    mockIdP.srv.URL,
+		ClientID:     "test-client-id",
+		ClientSecret: "test-client-secret",
+		BaseURL:      baseURL,
+		AdminGroup:   "Permission - mailchute - Admin",
+		RBACGroupID:  "grp-mailchute",
+		DB:           database,
+		Sessions:     sessions,
+		Resolver:     resolver,
+		HTTPClient:   mockIdP.srv.Client(),
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+
+	countSessions := func(t *testing.T) int {
+		t.Helper()
+		var n int
+		if err := rawDB.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&n); err != nil {
+			t.Fatalf("count sessions: %v", err)
+		}
+		return n
+	}
+
+	assertNoSessionCookie := func(t *testing.T, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == "__Host-mailchute_session" {
+				t.Fatalf("rejected callback must not set session cookie: %+v", c)
+			}
+		}
+	}
+
+	t.Run("state_mismatch_returns_400_and_creates_no_session", func(t *testing.T) {
+		lr := httptest.NewRecorder()
+		oidcHandler.HandleLogin(lr, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
+		sc := lr.Result().Cookies()[0]
+		code := mockIdP.issueFromAuthorizeRedirect(t, lr.Header().Get("Location"), "okta-sub-1", "alice@example.com", "alice@example.com", "Alice")
+
+		cbReq := httptest.NewRequest(http.MethodGet, "/auth/callback?code="+url.QueryEscape(code)+"&state=forged-state-value", nil)
+		cbReq.AddCookie(sc)
+		cbRec := httptest.NewRecorder()
+		oidcHandler.HandleCallback(cbRec, cbReq)
+		if cbRec.Code != http.StatusBadRequest {
+			t.Fatalf("state mismatch status = %d, want 400", cbRec.Code)
+		}
+		assertNoSessionCookie(t, cbRec)
+
+		// Also verify typed error via CompleteCallback.
+		cbReq2 := httptest.NewRequest(http.MethodGet, "/auth/callback?code="+url.QueryEscape(code)+"&state=forged-state-value", nil)
+		cbReq2.AddCookie(sc)
+		if _, err := oidcHandler.CompleteCallback(context.Background(), httptest.NewRecorder(), cbReq2); !errors.Is(err, ErrInvalidAuthState) {
+			t.Fatalf("CompleteCallback(state mismatch) err = %v, want ErrInvalidAuthState", err)
+		}
+		if got := countSessions(t); got != 0 {
+			t.Fatalf("sessions count after state mismatch = %d, want 0", got)
+		}
+		if users, err := database.ListUsers(context.Background()); err != nil || len(users) != 0 {
+			t.Fatalf("users after state mismatch = %d (err=%v), want 0", len(users), err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name        string
+		tamperNonce string
+	}{
+		{name: "id_token_wrong_nonce", tamperNonce: "wrong-nonce-from-attacker"},
+		{name: "id_token_empty_nonce", tamperNonce: ""},
+	} {
+		t.Run(tc.name+"_returns_401_and_creates_no_session", func(t *testing.T) {
+			lr := httptest.NewRecorder()
+			oidcHandler.HandleLogin(lr, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
+			sc := lr.Result().Cookies()[0]
+			au, _ := url.Parse(lr.Header().Get("Location"))
+			code := mockIdP.issueFromAuthorizeRedirect(t, lr.Header().Get("Location"), "okta-sub-1", "alice@example.com", "alice@example.com", "Alice")
+			mockIdP.overrideIssuedNonce(code, tc.tamperNonce)
+
+			cbReq := httptest.NewRequest(http.MethodGet, "/auth/callback?code="+url.QueryEscape(code)+"&state="+url.QueryEscape(au.Query().Get("state")), nil)
+			cbReq.AddCookie(sc)
+			cbRec := httptest.NewRecorder()
+			oidcHandler.HandleCallback(cbRec, cbReq)
+			if cbRec.Code != http.StatusUnauthorized {
+				t.Fatalf("%s status = %d, want 401", tc.name, cbRec.Code)
+			}
+			assertNoSessionCookie(t, cbRec)
+
+			// Verify typed error via CompleteCallback with a fresh login state.
+			lr2 := httptest.NewRecorder()
+			oidcHandler.HandleLogin(lr2, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
+			sc2 := lr2.Result().Cookies()[0]
+			au2, _ := url.Parse(lr2.Header().Get("Location"))
+			code2 := mockIdP.issueFromAuthorizeRedirect(t, lr2.Header().Get("Location"), "okta-sub-1", "alice@example.com", "alice@example.com", "Alice")
+			mockIdP.overrideIssuedNonce(code2, tc.tamperNonce)
+
+			cbReq2 := httptest.NewRequest(http.MethodGet, "/auth/callback?code="+url.QueryEscape(code2)+"&state="+url.QueryEscape(au2.Query().Get("state")), nil)
+			cbReq2.AddCookie(sc2)
+			if _, err := oidcHandler.CompleteCallback(context.Background(), httptest.NewRecorder(), cbReq2); !errors.Is(err, ErrOIDCFailed) {
+				t.Fatalf("CompleteCallback(%s) err = %v, want ErrOIDCFailed", tc.name, err)
+			}
+			if got := countSessions(t); got != 0 {
+				t.Fatalf("sessions count after %s = %d, want 0", tc.name, got)
+			}
+			if users, err := database.ListUsers(context.Background()); err != nil || len(users) != 0 {
+				t.Fatalf("users after %s = %d (err=%v), want 0", tc.name, len(users), err)
+			}
+		})
 	}
 }

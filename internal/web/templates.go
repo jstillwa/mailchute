@@ -315,6 +315,7 @@ type assistantPanelVM struct {
 	Turns               []coach.AssistantTurn
 	Questions           []coach.AssistantQuestion
 	HasProposal         bool
+	ProposalID          string
 	ProposalMode        string
 	ProposalTargetTitle string
 	ProposalSum         string
@@ -333,19 +334,20 @@ type branchVM struct {
 
 type activityVM struct {
 	pageChrome
-	Query             activityQueryVM
-	TSVExportURL      string
-	Decisions         []activityRowVM
-	HasRestorableLive bool
-	TotalCount        int64
-	StartRow          int
-	EndRow            int
-	Page              int
-	TotalPages        int
-	HasPrev           bool
-	HasNext           bool
-	PrevURL           string
-	NextURL           string
+	Query                 activityQueryVM
+	TSVExportURL          string
+	DeliveryStatusWarning string
+	Decisions             []activityRowVM
+	HasRestorableLive     bool
+	TotalCount            int64
+	StartRow              int
+	EndRow                int
+	Page                  int
+	TotalPages            int
+	HasPrev               bool
+	HasNext               bool
+	PrevURL               string
+	NextURL               string
 }
 
 type activityQueryVM struct {
@@ -981,6 +983,7 @@ func buildAssistantVM(dr db.Draft, wf *ir.Workflow, csrfTok string, forceOpen bo
 
 	if st.LastProposal != nil {
 		vm.HasProposal = true
+		vm.ProposalID = assistantProposalID(st.LastProposal)
 		vm.ProposalMode = st.LastProposal.Mode
 		if vm.ProposalMode == "" {
 			vm.ProposalMode = "top"
@@ -1074,6 +1077,8 @@ type storedDeckState struct {
 }
 
 type storedDropTrace struct {
+	DraftRevision       int64                  `json:"draft_revision,omitempty"`
+	IRDigest            string                 `json:"ir_digest,omitempty"`
 	Email               coach.SampleEmail      `json:"email"`
 	Steps               []engine.TraceStep     `json:"steps"`
 	Folder              string                 `json:"folder"`

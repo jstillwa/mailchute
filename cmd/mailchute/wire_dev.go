@@ -64,6 +64,7 @@ func wireApp(ctx context.Context, cfg *config.Config, database *db.DB, logger *s
 	})
 	intRegistry := integration.NewDefaultRegistry(integration.DefaultRegistryConfig{
 		WebhookAllowedHosts: cfg.IntegrationWebhookAllowedHosts,
+		Logger:              logger,
 	})
 	dispatcher, err := integration.NewDispatcher(integration.DispatcherConfig{
 		DB:           database,

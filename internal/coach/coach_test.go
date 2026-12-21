@@ -1104,3 +1104,263 @@ func TestBuildAssistantUserPromptBoundsAndPrioritization(t *testing.T) {
 		}
 	})
 }
+
+func TestBifrostGenerateSampleDeckCoverageAndRetry(t *testing.T) {
+	t.Parallel()
+
+	newRuleWorkflow := func(t *testing.T) *ir.Workflow {
+		t.Helper()
+		wf := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "r_boss",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"r_boss": {
+					ID:    "r_boss",
+					Type:  ir.TypeRule,
+					Title: "From Boss",
+					Rule:  &ir.Rule{Field: ir.FieldFrom, Value: "boss@acme.example", YesNextID: "a_boss", NoNextID: "r_inv"},
+				},
+				"a_boss": {
+					ID:     "a_boss",
+					Type:   ir.TypeAction,
+					Title:  "Keep Boss Mail",
+					Action: &ir.Action{Placement: ir.PlacementKeepInbox, Flag: true},
+				},
+				"r_inv": {
+					ID:    "r_inv",
+					Type:  ir.TypeRule,
+					Title: "Invoice Subject",
+					Rule:  &ir.Rule{Field: ir.FieldSubjectContains, Value: "invoice", YesNextID: "a_inv", NoNextID: "a_other"},
+				},
+				"a_inv": {
+					ID:     "a_inv",
+					Type:   ir.TypeAction,
+					Title:  "Move to Receipts",
+					Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Receipts"},
+				},
+				"a_other": {
+					ID:     "a_other",
+					Type:   ir.TypeAction,
+					Title:  "Archive Rest",
+					Action: &ir.Action{Placement: ir.PlacementArchive},
+				},
+			},
+		}
+		if err := ir.Validate(wf); err != nil {
+			t.Fatalf("fixture workflow invalid: %v", err)
+		}
+		return wf
+	}
+
+	t.Run("full_coverage_on_first_attempt_does_not_retry", func(t *testing.T) {
+		wf := newRuleWorkflow(t)
+		var calls int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			content, _ := json.Marshal(map[string]any{
+				"emails": []SampleEmail{
+					{ID: "s1", FromName: "Boss", FromEmail: "boss@acme.example", Subject: "Q3 priorities", Body: "Please review.", PathLabel: "From Boss: Yes", ExpectedBin: ir.BinInbox},
+					{ID: "s2", FromName: "Billing", FromEmail: "billing@vendor.example", Subject: "Monthly invoice #104", Body: "Attached invoice.", PathLabel: "From Boss: No -> Invoice Subject: Yes", ExpectedBin: "Receipts"},
+					{ID: "s3", FromName: "Newsletter", FromEmail: "news@digest.example", Subject: "Weekly update", Body: "Read our blog.", PathLabel: "From Boss: No -> Invoice Subject: No", ExpectedBin: ir.BinArchive},
+				},
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": string(content)}}},
+			})
+		}))
+		defer srv.Close()
+
+		b, err := NewBifrost(BifrostConfig{BaseURL: srv.URL, APIKey: "k"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		deck, err := b.GenerateSampleDeck(context.Background(), "u1", wf)
+		if err != nil {
+			t.Fatalf("GenerateSampleDeck: %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("HTTP calls = %d, want 1 when attempt 1 already covers every reachable outcome", calls)
+		}
+		if len(deck) != 3 {
+			t.Fatalf("deck len = %d, want 3", len(deck))
+		}
+	})
+
+	t.Run("retries_once_with_missing_rule_branch_feedback_when_sender_mismatches_rule", func(t *testing.T) {
+		wf := newRuleWorkflow(t)
+		var calls int
+		var feedbackMsg string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			var req chatCompletionRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode request: %v", err)
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			// Messages[1] must remain valid Draft IR JSON on both attempt 1 and retry.
+			if _, err := ir.Parse([]byte(req.Messages[1].Content)); err != nil {
+				t.Errorf("attempt %d: Messages[1] must remain valid Draft IR: %v", calls, err)
+				http.Error(w, "bad ir", http.StatusBadRequest)
+				return
+			}
+			if calls == 1 {
+				// Attempt 1 claims PathLabel "From Boss: Yes", but uses the wrong sender
+				// so engine.Trace actually sends it down the No branch, leaving a_boss uncovered!
+				content, _ := json.Marshal(map[string]any{
+					"emails": []SampleEmail{
+						{ID: "s1", FromName: "Wrong Sender", FromEmail: "someone@other.example", Subject: "Hi", Body: "General message.", PathLabel: "From Boss: Yes", ExpectedBin: ir.BinInbox},
+						{ID: "s2", FromName: "Billing", FromEmail: "billing@vendor.example", Subject: "Monthly invoice #104", Body: "Attached.", PathLabel: "Invoice Subject: Yes", ExpectedBin: "Receipts"},
+					},
+				})
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{"message": map[string]any{"content": string(content)}}},
+				})
+				return
+			}
+			if len(req.Messages) < 4 {
+				t.Errorf("retry expected 4 messages (system, ir, assistant, feedback), got %d", len(req.Messages))
+				http.Error(w, "missing feedback", http.StatusBadRequest)
+				return
+			}
+			feedbackMsg = req.Messages[3].Content
+			content, _ := json.Marshal(map[string]any{
+				"emails": []SampleEmail{
+					{ID: "s1", FromName: "Boss", FromEmail: "boss@acme.example", Subject: "Q3 priorities", Body: "Please review.", PathLabel: "From Boss: Yes", ExpectedBin: ir.BinInbox},
+					{ID: "s2", FromName: "Billing", FromEmail: "billing@vendor.example", Subject: "Monthly invoice #104", Body: "Attached invoice.", PathLabel: "From Boss: No -> Invoice Subject: Yes", ExpectedBin: "Receipts"},
+					{ID: "s3", FromName: "Newsletter", FromEmail: "news@digest.example", Subject: "Weekly update", Body: "Read our blog.", PathLabel: "From Boss: No -> Invoice Subject: No", ExpectedBin: ir.BinArchive},
+				},
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": string(content)}}},
+			})
+		}))
+		defer srv.Close()
+
+		b, err := NewBifrost(BifrostConfig{BaseURL: srv.URL, APIKey: "k"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		deck, err := b.GenerateSampleDeck(context.Background(), "u1", wf)
+		if err != nil {
+			t.Fatalf("GenerateSampleDeck: %v", err)
+		}
+		if calls != 2 {
+			t.Fatalf("HTTP calls = %d, want 2 (1 initial + 1 coverage retry)", calls)
+		}
+		if !strings.Contains(feedbackMsg, "From Boss") || !strings.Contains(feedbackMsg, "boss@acme.example") {
+			t.Fatalf("expected retry feedback to name missing From Boss branch and constraint, got:\n%s", feedbackMsg)
+		}
+		var sawBoss bool
+		for _, em := range deck {
+			if em.FromEmail == "boss@acme.example" {
+				sawBoss = true
+			}
+		}
+		if !sawBoss {
+			t.Fatalf("expected retried deck to include boss@acme.example sample, got %+v", deck)
+		}
+	})
+
+	t.Run("retries_once_for_multi_leaf_decider_and_merges_supplemental_retry", func(t *testing.T) {
+		wf, err := ir.Template("boss_jev")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var calls int
+		var feedbackMsg string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			var req chatCompletionRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			if calls == 1 {
+				// Covers only 2 of the boss_jev branches (Boss Yes + Receipts).
+				content, _ := json.Marshal(map[string]any{
+					"emails": []SampleEmail{
+						{ID: "s1", FromName: "Boss", FromEmail: "elena@example.com", Subject: "Quick sync", Body: "Let's chat.", PathLabel: "Is this from my boss?: Yes", ExpectedBin: ir.BinInbox},
+						{ID: "s2", FromName: "Stripe", FromEmail: "receipts@stripe.example", Subject: "Paid receipt", Body: "Order paid.", PathLabel: "Receipts & Bills", ExpectedBin: "Receipts & Bills"},
+					},
+				})
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{"message": map[string]any{"content": string(content)}}},
+				})
+				return
+			}
+			feedbackMsg = req.Messages[len(req.Messages)-1].Content
+			// Simulate model returning ONLY supplemental missing emails instead of repeating attempt 1.
+			content, _ := json.Marshal(map[string]any{
+				"emails": []SampleEmail{
+					{ID: "s1", FromName: "CDW", FromEmail: "quotes@cdw.example", Subject: "Monitor Quote #Q-1", Body: "Approve quote?", PathLabel: "Quotes & Estimates -> Yes", ExpectedBin: ir.BinInbox},
+					{ID: "s2", FromName: "TechDigest", FromEmail: "news@digest.example", Subject: "Weekly tech roundup", Body: "Unsubscribe anytime.", PathLabel: "Newsletters", ExpectedBin: "Newsletters"},
+				},
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": string(content)}}},
+			})
+		}))
+		defer srv.Close()
+
+		b, err := NewBifrost(BifrostConfig{BaseURL: srv.URL, APIKey: "k"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		deck, err := b.GenerateSampleDeck(context.Background(), "u1", wf)
+		if err != nil {
+			t.Fatalf("GenerateSampleDeck: %v", err)
+		}
+		if calls != 2 {
+			t.Fatalf("HTTP calls = %d, want 2", calls)
+		}
+		if !strings.Contains(feedbackMsg, "Newsletters") || !strings.Contains(feedbackMsg, "Quotes") {
+			t.Fatalf("expected retry feedback to list missing decider branches, got:\n%s", feedbackMsg)
+		}
+		bins := make(map[string]bool)
+		ids := make(map[string]bool)
+		for _, em := range deck {
+			bins[em.ExpectedBin] = true
+			if ids[em.ID] {
+				t.Fatalf("merged deck contains duplicate ID %q: %+v", em.ID, deck)
+			}
+			ids[em.ID] = true
+		}
+		if !bins["Receipts & Bills"] || !bins["Newsletters"] || !bins[ir.BinInbox] {
+			t.Fatalf("expected merged deck to retain attempt 1 + supplemental attempt 2 bins, got bins=%v deck=%+v", bins, deck)
+		}
+	})
+
+	t.Run("degrades_gracefully_to_attempt_1_when_retry_fails", func(t *testing.T) {
+		wf := newRuleWorkflow(t)
+		var calls int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			if calls == 1 {
+				content, _ := json.Marshal(map[string]any{
+					"emails": []SampleEmail{
+						{ID: "s1", FromName: "Boss", FromEmail: "boss@acme.example", Subject: "Hi", Body: "Need review.", PathLabel: "From Boss: Yes", ExpectedBin: ir.BinInbox},
+					},
+				})
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{"message": map[string]any{"content": string(content)}}},
+				})
+				return
+			}
+			http.Error(w, "transient retry failure", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		b, err := NewBifrost(BifrostConfig{BaseURL: srv.URL, APIKey: "k"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		deck, err := b.GenerateSampleDeck(context.Background(), "u1", wf)
+		if err != nil {
+			t.Fatalf("expected graceful fallback to attempt 1 deck on retry error, got err=%v", err)
+		}
+		if calls != 2 || len(deck) != 1 || deck[0].FromEmail != "boss@acme.example" {
+			t.Fatalf("calls=%d deck=%+v, want 2 calls and attempt 1 fallback deck", calls, deck)
+		}
+	})
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -146,6 +147,7 @@ func NewRegistry(providers ...Provider) *Registry {
 // DefaultRegistryConfig configures NewDefaultRegistry.
 type DefaultRegistryConfig struct {
 	WebhookAllowedHosts []string
+	Logger              *slog.Logger
 }
 
 // NewDefaultRegistry returns a Registry containing webhook, slack, teams, and jira.
@@ -154,8 +156,25 @@ func NewDefaultRegistry(cfg DefaultRegistryConfig) *Registry {
 		NewWebhookProvider(cfg.WebhookAllowedHosts),
 		NewSlackProvider(),
 		NewTeamsProvider(),
-		NewJiraProvider(),
+		NewJiraProviderWithLogger(cfg.Logger),
 	)
+}
+
+type providerLoggerCtxKey struct{}
+
+func withProviderLogger(ctx context.Context, logger *slog.Logger) context.Context {
+	if logger == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, providerLoggerCtxKey{}, logger)
+}
+
+func providerLoggerFromContext(ctx context.Context) *slog.Logger {
+	if ctx == nil {
+		return nil
+	}
+	l, _ := ctx.Value(providerLoggerCtxKey{}).(*slog.Logger)
+	return l
 }
 
 // Get returns the provider for id, if registered.

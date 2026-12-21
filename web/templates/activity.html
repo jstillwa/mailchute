@@ -40,6 +40,12 @@
     <button class="button-primary button-sm" type="submit" title="Refresh the activity table using these filters.">Apply filter</button>
   </form>
 
+  {{if .DeliveryStatusWarning}}
+  <div class="banner banner--warn" role="status">
+    <span>{{.DeliveryStatusWarning}}</span>
+  </div>
+  {{end}}
+
   {{if .Decisions}}
   <form id="restore-form" method="post" action="/activity/restore" class="form-actions">
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">

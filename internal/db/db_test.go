@@ -334,6 +334,93 @@ func TestUsers(t *testing.T) {
 	}
 }
 
+func TestCloudOnlyUserAndBindADImmutableID(t *testing.T) {
+	d, _ := openTest(t)
+
+	// Missing both ADImmutableID and EntraOID is rejected.
+	if _, err := d.CreateUser(ctx, NewUser{OktaIssuer: "https://idp", OktaSub: "no-anchor"}); err == nil {
+		t.Fatal("expected error when both ADImmutableID and EntraOID are empty")
+	}
+	// Reserved internal sentinel prefix is rejected from callers.
+	if _, err := d.CreateUser(ctx, NewUser{OktaIssuer: "https://idp", OktaSub: "bad-prefix", ADImmutableID: "cloud:fake", EntraOID: "oid-bad"}); err == nil {
+		t.Fatal("expected error for reserved cloud: ADImmutableID prefix")
+	}
+
+	// Multiple cloud-only users coexist cleanly with empty ADImmutableID.
+	c1, err := d.CreateUser(ctx, NewUser{
+		OktaIssuer:  "https://idp",
+		OktaSub:     "cloud-1",
+		EntraOID:    "oid-cloud-1",
+		Email:       "c1@example.com",
+		InRBACGroup: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(cloud-1): %v", err)
+	}
+	if c1.ADImmutableID != "" || c1.EntraOID != "oid-cloud-1" {
+		t.Fatalf("cloud-1 = %+v, want empty ADImmutableID", c1)
+	}
+	c2, err := d.CreateUser(ctx, NewUser{
+		OktaIssuer:  "https://idp",
+		OktaSub:     "cloud-2",
+		EntraOID:    "oid-cloud-2",
+		Email:       "c2@example.com",
+		InRBACGroup: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(cloud-2): %v", err)
+	}
+	if c2.ADImmutableID != "" || c2.EntraOID != "oid-cloud-2" {
+		t.Fatalf("cloud-2 = %+v, want empty ADImmutableID", c2)
+	}
+
+	// One-time binding succeeds and is idempotent for the same value.
+	r1 := d.ForUser(c1.ID)
+	if err := r1.BindADImmutableID(ctx, "ad-real-1"); err != nil {
+		t.Fatalf("BindADImmutableID(first): %v", err)
+	}
+	got1, err := r1.User(ctx)
+	if err != nil || got1.ADImmutableID != "ad-real-1" {
+		t.Fatalf("after bind: user=%+v err=%v", got1, err)
+	}
+	if err := r1.BindADImmutableID(ctx, "ad-real-1"); err != nil {
+		t.Fatalf("BindADImmutableID(idempotent): %v", err)
+	}
+
+	// Attempting to overwrite with a different value fails with ErrADImmutableIDConflict.
+	if err := r1.BindADImmutableID(ctx, "ad-other"); !errors.Is(err, ErrADImmutableIDConflict) {
+		t.Fatalf("BindADImmutableID(mismatch) err = %v, want ErrADImmutableIDConflict", err)
+	}
+	// Attempting to bind an ID already owned by c1 onto c2 fails with ErrADImmutableIDConflict.
+	if err := d.ForUser(c2.ID).BindADImmutableID(ctx, "ad-real-1"); !errors.Is(err, ErrADImmutableIDConflict) {
+		t.Fatalf("BindADImmutableID(collision) err = %v, want ErrADImmutableIDConflict", err)
+	}
+	// Missing user returns ErrNotFound.
+	if err := d.ForUser("missing-user").BindADImmutableID(ctx, "ad-missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("BindADImmutableID(missing) err = %v, want ErrNotFound", err)
+	}
+
+	// Legacy row where ad_immutable_id == entra_oid upgrades cleanly once, then rejects changes.
+	leg, err := d.CreateUser(ctx, NewUser{
+		OktaIssuer:    "https://idp",
+		OktaSub:       "legacy-cloud",
+		ADImmutableID: "oid-legacy",
+		EntraOID:      "oid-legacy",
+		Email:         "leg@example.com",
+		InRBACGroup:   true,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(legacy): %v", err)
+	}
+	rLeg := d.ForUser(leg.ID)
+	if err := rLeg.BindADImmutableID(ctx, "ad-legacy-real"); err != nil {
+		t.Fatalf("BindADImmutableID(legacy upgrade): %v", err)
+	}
+	if err := rLeg.BindADImmutableID(ctx, "ad-legacy-other"); !errors.Is(err, ErrADImmutableIDConflict) {
+		t.Fatalf("BindADImmutableID(post-upgrade mismatch) err = %v, want ErrADImmutableIDConflict", err)
+	}
+}
+
 func TestSessions(t *testing.T) {
 	d, clk := openTest(t)
 	u := newUser(t, d)

@@ -131,8 +131,8 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	s.jiraMetaCache = newJiraMetaCache(func() time.Time { return s.now() })
 
-	s.uiHandler = s.withSecurityAndRecovery(s.buildUIMux())
-	s.hooksHandler = s.buildHooksMux()
+	s.uiHandler = s.withAccessLog("ui", s.withSecurityAndRecovery(s.buildUIMux()))
+	s.hooksHandler = s.withAccessLog("hooks", s.buildHooksMux())
 	return s, nil
 }
 

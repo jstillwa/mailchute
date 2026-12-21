@@ -645,6 +645,9 @@ func (m *MockMailClient) MoveMessage(ctx context.Context, mailboxID, messageID, 
 
 	if wasInInbox && resolvedDestID != inboxID {
 		mb.removedAtSeq[origID] = mb.seq
+	} else if resolvedDestID == inboxID {
+		delete(mb.removedAtSeq, origID)
+		delete(mb.removedAtSeq, newID)
 	}
 
 	msg.summary.ParentFolderID = resolvedDestID

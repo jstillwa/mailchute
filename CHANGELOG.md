@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-21
+
+### Added
+
+- **Browser E2E CI job**: added an `e2e` job to `.github/workflows/ci.yml` (reusing 40-character SHA-pinned actions with `persist-credentials: false`) that verifies `google-chrome`, pre-warms the `-tags devmode` build cache in a trap-cleaned temporary directory, and runs the 16-scenario headless Chrome suite (`tests/e2e/board_scroll_test.mjs`).
+- **Structured HTTP access logging**: wrapped both `uiHandler` and `hooksHandler` with `withAccessLog` (`slog.Info` `"http request"` with `surface`, `method`, path-only `path`, `status`, and `duration_ms`), emitting `/health` and `/readyz` probes at `Debug` only.
+- **Complete Help guide card coverage**: updated `web/templates/help.html` to document all five board card types (`Rule Check`, `AI Step`, `Action`, `Do All (AND)`, and `Integration`).
+
+### Changed
+
+- **Resumable Graph delta sync for large mailboxes**: updated `internal/graph.DeltaInbox` to combine `Prefer: IdType="ImmutableId", odata.maxpagesize=200` and return bounded resumable `@odata.nextLink` chunks (50 pages per chunk) instead of failing at the 200-page ceiling; updated `internal/mailrun.Runner.sweepUser` to persist intermediate `NextLink` cursors in `folder_deltas`, loop monotonically with stuck-link detection, and skip pre-`EnabledAt`, draft, read, flagged, and already-processed historical mail in O(1) before per-message Graph, AI, or SQLite calls.
+- **Choice decider prompt precedence**: updated `internal/decider` (`typesafe.go` and `google.go`) so choice-mode prompts prefer the node's explicit `Question` text before falling back to `Title`.
+- **Sample deck coverage and offline coach ergonomics**: updated `BifrostCoach.GenerateSampleDeck` to check generated samples against reachable workflow outcomes and retry once with missing-branch feedback; replaced placeholder instructions in offline `DevCoach` with concrete examples, preserved earlier `from`/`domain` sender constraints across scale and choice sample generation, and resolved 2-letter department quick replies (`IT`, `HR`, `QA`) without false-matching lowercase `"it"`.
+- **Injected logger for Jira integration provider**: added `Logger` to `internal/integration.DefaultRegistryConfig` and `NewJiraProviderWithLogger` (wired through `cmd/mailchute/wire_prod.go` and `wire_dev.go`), replacing direct package-level `slog.Warn` calls in `jira.go`.
+
+### Fixed
+
+- **Conflict-safe Graph category updates and certificate gap detection**: parsed `@odata.etag` on `MessageSummary` and sent `If-Match` on `PatchMessage` with bounded retries (up to 3) on HTTP 412 Precondition Failed by re-reading and re-merging live categories; updated `internal/graph` certificate checks (`CertExpiryDays`, `CertExpiryAlert`, `CertAlertGap`, `CertValidityGap`) to flag validity gaps where `next.NotBefore > current.NotAfter`; cleared stale removal records in `mock_dev.go` when a message returns to Inbox and asserted concurrent lifecycle errors in `mock_dev_test.go`.
+- **Cloud-only user identity binding and OIDC negative tests**: stopped storing `entra_oid` into `ad_immutable_id` for cloud-only users (using a zero-migration internal `cloud:` sentinel mapped back to `""` in `internal/db/repo_users.go`) and added `UserRepo.BindADImmutableID` for one-time unbound-to-real binding while rejecting mismatches with `403`; added explicit negative tests for OIDC state mismatch and ID-token nonce mismatch (`internal/auth/auth_test.go`).
+- **Board concurrency, Assistant staleness and history, Testbench trace freshness, and Activity warnings**: preserved submitted `draft_revision` across `jira_refresh` and validation re-renders so stale saves trigger `409` conflicts; mapped `ir.ErrBranchOccupied` on action updates to the `placement` field with plain-English copy; bound `POST /assistant/apply` to a deterministic SHA-256 `proposal_id` rejecting stale-tab applies with `409` while persisting clarifying questions and concise proposal summaries in assistant history; stored `draft_revision` and `ir_digest` in `storedDropTrace` so step mode re-evaluates after draft edits; logged Activity delivery-status query failures and surfaced a non-fatal warning banner on `activity.html`.
+- **Build-info and periodic scrub test fidelity**: extracted injectable `resolveBuildInfoWith` in `cmd/mailchute/main.go` so `version_test.go` exercises real `vcs.time` parsing, and eliminated the poll-vs-defer race in `TestDispatcherPeriodicScrubExpiredDeliveryPayloads` so periodic ticker scrubbing is proven after startup scrub completion.
+
 ## [1.5.0] - 2026-12-20
 
 ### Added
@@ -106,7 +128,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Vendor-neutral `ORG_NAME`, `LLM_BASE_URL`, and `LLM_API_KEY` configuration with `BIFROST_*` fallback compatibility.
 - Multi-stage non-root Docker image (`deploy/Dockerfile`), CI workflow, and GHCR release workflow.
 
-[Unreleased]: https://github.com/jstillwa/mailchute/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/jstillwa/mailchute/compare/v1.5.1...HEAD
+[1.5.1]: https://github.com/jstillwa/mailchute/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/jstillwa/mailchute/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/jstillwa/mailchute/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/jstillwa/mailchute/compare/v1.2.1...v1.3.0
