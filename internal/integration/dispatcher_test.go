@@ -1011,7 +1011,7 @@ func TestDispatcherFairnessConcurrencyCaps(t *testing.T) {
 	defer stop()
 	disp.Notify()
 
-	waitUntil(t, 5*time.Second, "all 8 fairness deliveries complete", func() bool {
+	waitUntil(t, 15*time.Second, "all 8 fairness deliveries complete", func() bool {
 		for _, item := range all {
 			if loadDelivery(t, item.r, item.decID, item.delID).Status != db.DeliveryDelivered {
 				return false

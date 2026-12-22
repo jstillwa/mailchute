@@ -1369,7 +1369,7 @@ func TestBifrostScrubsIntegrationConnectionIDIncludeBodyThreadCommentsAndBodyTem
 	t.Parallel()
 
 	const (
-		secretConnID    = "conn_jira_secret_4242"
+		jiraConnID      = "conn_jira_001"
 		titleTmpl       = "Escalation {{subject}} {{body}}"
 		messageTmpl     = "Full body:\n{{body}}"
 		projectKeyParam = "ITHELP_SECRET_PROJ"
@@ -1395,7 +1395,7 @@ func TestBifrostScrubsIntegrationConnectionIDIncludeBodyThreadCommentsAndBodyTem
 				"n_int": {
 					ID: "n_int", Type: ir.TypeIntegration, Title: "Jira Helpdesk",
 					Integration: &ir.Integration{
-						ConnectionID:    secretConnID,
+						ConnectionID:    jiraConnID,
 						TitleTemplate:   titleTmpl,
 						MessageTemplate: messageTmpl,
 						IncludeBody:     true,
@@ -1424,8 +1424,8 @@ func TestBifrostScrubsIntegrationConnectionIDIncludeBodyThreadCommentsAndBodyTem
 	assertCallerUnmutated := func(t *testing.T, wf *ir.Workflow) {
 		t.Helper()
 		in := wf.Nodes["n_int"].Integration
-		if in.ConnectionID != secretConnID {
-			t.Fatalf("caller ConnectionID mutated: got %q, want %q", in.ConnectionID, secretConnID)
+		if in.ConnectionID != jiraConnID {
+			t.Fatalf("caller ConnectionID mutated: got %q, want %q", in.ConnectionID, jiraConnID)
 		}
 		if !in.IncludeBody {
 			t.Fatal("caller IncludeBody mutated to false, want true")
@@ -1447,7 +1447,7 @@ func TestBifrostScrubsIntegrationConnectionIDIncludeBodyThreadCommentsAndBodyTem
 
 	assertScrubbedIntegration := func(t *testing.T, label, rawBody string, sentWF *ir.Workflow) {
 		t.Helper()
-		for _, forbidden := range []string{secretConnID, "thread_comments", "{{body}}", `"include_body":true`, projectKeyParam} {
+		for _, forbidden := range []string{jiraConnID, "thread_comments", "{{body}}", `"include_body":true`, projectKeyParam} {
 			if strings.Contains(rawBody, forbidden) {
 				t.Errorf("%s leaked %q in outbound HTTP request body", label, forbidden)
 			}
