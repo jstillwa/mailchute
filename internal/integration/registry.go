@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jstillwa/mailchute/internal/config"
+	"github.com/jstillwa/mailchute/internal/db"
 )
 
 var (
@@ -66,20 +67,23 @@ type TestResult struct {
 
 // EmailContext contains email and routing metadata used for delivery payloads and templates.
 type EmailContext struct {
-	From           string
-	FromName       string
-	Subject        string
-	BodyPreview    string
-	Body           string
-	Folder         string
-	MatchedPath    string
-	WebLink        string
-	ReceivedAt     time.Time
-	WorkflowName   string
-	NodeTitle      string
-	DeliveryID     string
-	ImmutableMsgID string
-	IncludeBody    bool
+	From              string
+	FromName          string
+	Subject           string
+	BodyPreview       string
+	Body              string
+	UniqueBody        string
+	Folder            string
+	MatchedPath       string
+	WebLink           string
+	ReceivedAt        time.Time
+	WorkflowName      string
+	NodeTitle         string
+	DeliveryID        string
+	ImmutableMsgID    string
+	ConversationID    string
+	InternetMessageID string
+	IncludeBody       bool
 }
 
 // NodeConfig carries per-node delivery settings from the workflow IR.
@@ -92,21 +96,43 @@ type NodeConfig struct {
 	Params          map[string]string
 }
 
+// ThreadLinkContext carries an existing Jira/JSM issue link hydrated at dispatch time.
+type ThreadLinkContext struct {
+	Origin   string
+	IssueKey string
+	IsJSM    bool
+}
+
 // DeliveryPayload is the encrypted outbox payload passed to Provider.Deliver.
 type DeliveryPayload struct {
 	Email        EmailContext
 	Node         NodeConfig
 	AllowBody    bool
+	FollowThread bool `json:"follow_thread,omitempty"`
 	PriorClaimed bool
+	ThreadLink   *ThreadLinkContext `json:"-"`
 }
 
 // DeliverResult captures the scrubbed outcome of one delivery attempt.
 type DeliverResult struct {
-	ExternalURL    string
-	Permanent      bool
-	ConnErrorClass ConnErrorClass
-	RetryAfter     time.Duration
-	ScrubbedError  string
+	ExternalURL           string
+	DeliveryKind          string
+	TargetIssueKey        string
+	ThreadLinkUpsert      *db.IntegrationThreadLinkUpsert
+	DeleteStaleLink       bool
+	OverflowBody          []byte
+	OverflowIsJSM         bool
+	OverflowServiceDeskID string
+	Permanent             bool
+	ConnErrorClass        ConnErrorClass
+	RetryAfter            time.Duration
+	ScrubbedError         string
+}
+
+// OverflowAttacher is optionally implemented by providers that upload a best-effort
+// overflow body attachment after a delivery has been durably committed.
+type OverflowAttacher interface {
+	AttachOverflowBody(ctx context.Context, client *SafeHTTPClient, configJSON, secretsJSON []byte, issueKey string, isJSM bool, serviceDeskID string, body []byte) error
 }
 
 // Provider defines the contract implemented by each outbound integration.
@@ -316,6 +342,7 @@ func effectiveEmailContext(p DeliveryPayload) EmailContext {
 	em.IncludeBody = p.Node.IncludeBody && p.AllowBody
 	if !em.IncludeBody {
 		em.Body = ""
+		em.UniqueBody = ""
 	}
 	return em
 }

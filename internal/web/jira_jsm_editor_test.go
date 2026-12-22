@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/jstillwa/mailchute/internal/auth"
 	"github.com/jstillwa/mailchute/internal/config"
 	"github.com/jstillwa/mailchute/internal/db"
 	"github.com/jstillwa/mailchute/internal/integration"
@@ -45,18 +46,20 @@ type mockAtlassianSpace struct {
 type mockAtlassianServer struct {
 	mu sync.Mutex
 
-	projectSearchStatus int
-	serviceDeskStatus   int
-	requestTypeStatus   int
-	upstreamErr         error
-	truncateSpaces      bool
-	spaces              []mockAtlassianSpace
-	lookupSpaces        map[string]mockAtlassianSpace
-	hostSpaces          map[string][]mockAtlassianSpace
-	extraIssueTypes     map[string][]map[string]any
-	hostIssueTypes      map[string]map[string][]map[string]any
-	recordedDeadlines   []time.Time
-	recordedPaths       []string
+	projectSearchStatus     int
+	serviceDeskStatus       int
+	requestTypeStatus       int
+	upstreamErr             error
+	truncateSpaces          bool
+	spaces                  []mockAtlassianSpace
+	lookupSpaces            map[string]mockAtlassianSpace
+	hostSpaces              map[string][]mockAtlassianSpace
+	extraIssueTypes         map[string][]map[string]any
+	hostIssueTypes          map[string]map[string][]map[string]any
+	customRequestTypes      map[string][]map[string]string
+	customRequestTypeFields map[string]string
+	recordedDeadlines       []time.Time
+	recordedPaths           []string
 
 	projectSearchCalls     atomic.Int32
 	projectLookupCalls     atomic.Int32
@@ -82,10 +85,12 @@ func newMockAtlassianServer() *mockAtlassianServer {
 			{Key: "ZAM", Name: "IT Agent Meta", ProjectTypeKey: "software"},
 			{Key: "ALT", Name: "Alt Engineering", ProjectTypeKey: "software"},
 		},
-		lookupSpaces:    make(map[string]mockAtlassianSpace),
-		hostSpaces:      make(map[string][]mockAtlassianSpace),
-		extraIssueTypes: make(map[string][]map[string]any),
-		hostIssueTypes:  make(map[string]map[string][]map[string]any),
+		lookupSpaces:            make(map[string]mockAtlassianSpace),
+		hostSpaces:              make(map[string][]mockAtlassianSpace),
+		extraIssueTypes:         make(map[string][]map[string]any),
+		hostIssueTypes:          make(map[string]map[string][]map[string]any),
+		customRequestTypes:      make(map[string][]map[string]string),
+		customRequestTypeFields: make(map[string]string),
 	}
 }
 
@@ -166,6 +171,18 @@ func (m *mockAtlassianServer) setHostIssueTypes(host, projectKey string, items [
 func (m *mockAtlassianServer) setUpstreamErr(err error) {
 	m.mu.Lock()
 	m.upstreamErr = err
+	m.mu.Unlock()
+}
+
+func (m *mockAtlassianServer) setCustomRequestTypes(serviceDeskID string, vals []map[string]string) {
+	m.mu.Lock()
+	m.customRequestTypes[serviceDeskID] = vals
+	m.mu.Unlock()
+}
+
+func (m *mockAtlassianServer) setCustomRequestTypeFields(serviceDeskID, requestTypeID, rawJSON string) {
+	m.mu.Lock()
+	m.customRequestTypeFields[serviceDeskID+":"+requestTypeID] = rawJSON
 	m.mu.Unlock()
 }
 
@@ -554,30 +571,35 @@ func (m *mockAtlassianServer) handleRequestTypes(req *http.Request, serviceDeskI
 
 	m.mu.Lock()
 	status := m.requestTypeStatus
+	customVals, hasCustom := m.customRequestTypes[serviceDeskID]
 	m.mu.Unlock()
 	if status != 0 {
 		return jsonHTTPResponse(status, fmt.Sprintf(`{"message":"requesttype status %d"}`, status)), nil
 	}
 
 	var vals []map[string]string
-	switch serviceDeskID {
-	case "2":
-		vals = []map[string]string{
-			{"id": "1", "serviceDeskId": "2", "name": "Get IT help", "description": "General IT assistance"},
-			{"id": "30", "serviceDeskId": "2", "name": "Password Reset", "description": "Reset account password"},
-		}
-	case "77":
-		vals = []map[string]string{
-			{"id": "382", "serviceDeskId": "77", "name": "Component Request", "description": "Select affected components"},
-			{"id": "385", "serviceDeskId": "77", "name": "Asset Access Request", "description": "Requires CMDB asset"},
-		}
-	case "44":
-		vals = []map[string]string{
-			{"id": "100", "serviceDeskId": "44", "name": "Sample Intake", "description": "Clinical sample intake"},
-		}
-	case "205":
-		vals = []map[string]string{
-			{"id": "2051", "serviceDeskId": "205", "name": "Desk 205 Access", "description": "Truncated desk request"},
+	if hasCustom {
+		vals = customVals
+	} else {
+		switch serviceDeskID {
+		case "2":
+			vals = []map[string]string{
+				{"id": "1", "serviceDeskId": "2", "name": "Get IT help", "description": "General IT assistance"},
+				{"id": "30", "serviceDeskId": "2", "name": "Password Reset", "description": "Reset account password"},
+			}
+		case "77":
+			vals = []map[string]string{
+				{"id": "382", "serviceDeskId": "77", "name": "Component Request", "description": "Select affected components"},
+				{"id": "385", "serviceDeskId": "77", "name": "Asset Access Request", "description": "Requires CMDB asset"},
+			}
+		case "44":
+			vals = []map[string]string{
+				{"id": "100", "serviceDeskId": "44", "name": "Sample Intake", "description": "Clinical sample intake"},
+			}
+		case "205":
+			vals = []map[string]string{
+				{"id": "2051", "serviceDeskId": "205", "name": "Desk 205 Access", "description": "Truncated desk request"},
+			}
 		}
 	}
 
@@ -595,6 +617,13 @@ func (m *mockAtlassianServer) handleRequestTypeFields(req *http.Request, service
 	m.requestTypeFieldsCalls.Add(1)
 	if err := m.recordHop(req); err != nil {
 		return nil, err
+	}
+
+	m.mu.Lock()
+	customBody, hasCustom := m.customRequestTypeFields[serviceDeskID+":"+requestTypeID]
+	m.mu.Unlock()
+	if hasCustom {
+		return jsonHTTPResponse(http.StatusOK, customBody), nil
 	}
 
 	switch serviceDeskID + ":" + requestTypeID {
@@ -928,6 +957,32 @@ func assertHasErrorNotice(t *testing.T, container *html.Node, label string) {
 	t.Fatalf("%s: notice element text %q does not indicate an error or unavailable state", label, strings.Join(noticeTexts, " | "))
 }
 
+func splitHTMXInclude(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func isAllowedThreadCommentsIncludeSelector(sel, nodeID string) bool {
+	if sel == "#jira-tc-"+nodeID {
+		return true
+	}
+	if strings.HasPrefix(sel, "#jira-tc") && strings.HasSuffix(sel, "-"+nodeID) {
+		return true
+	}
+	low := strings.ToLower(sel)
+	if strings.Contains(low, "param_thread_comments") &&
+		!strings.Contains(low, "csrf_token") &&
+		!strings.Contains(low, "closest form") {
+		return true
+	}
+	return false
+}
+
 func assertJiraPickerHTMXAttrs(t *testing.T, ctrl *html.Node, nodeID, label string) {
 	t.Helper()
 	hxGet, ok := htmlAttr(ctrl, "hx-get")
@@ -946,21 +1001,39 @@ func assertJiraPickerHTMXAttrs(t *testing.T, ctrl *html.Node, nodeID, label stri
 		t.Fatalf("%s hx-include = %q must be scoped and exclude csrf_token (never closest form)", label, gotInclude)
 	}
 	name, _ := htmlAttr(ctrl, "name")
-	var wantInclude string
-	switch name {
-	case "connection_id":
-		wantInclude = "this"
-	case "param_project_key":
-		wantInclude = "#conn-" + nodeID + ", #pk-" + nodeID
-	case "param_request_type_id":
-		wantInclude = "#conn-" + nodeID + ", #pk-" + nodeID + ", #sd-" + nodeID + ", #rt-" + nodeID + ", #pm-" + nodeID
-	case "param_issue_type":
-		wantInclude = "#conn-" + nodeID + ", #pk-" + nodeID + ", #it-" + nodeID + ", #pm-" + nodeID
-	default:
-		t.Fatalf("%s unexpected picker control name %q", label, name)
-	}
-	if gotInclude != wantInclude {
-		t.Fatalf("%s hx-include = %q, want %q", label, gotInclude, wantInclude)
+	if name == "connection_id" {
+		if gotInclude != "this" {
+			t.Fatalf("%s hx-include = %q, want %q", label, gotInclude, "this")
+		}
+	} else {
+		var required []string
+		switch name {
+		case "param_project_key":
+			required = []string{"#conn-" + nodeID, "#pk-" + nodeID, "#jira-tc-" + nodeID}
+		case "param_request_type_id":
+			required = []string{"#conn-" + nodeID, "#pk-" + nodeID, "#sd-" + nodeID, "#rt-" + nodeID, "#pm-" + nodeID, "#jira-tc-" + nodeID}
+		case "param_issue_type":
+			required = []string{"#conn-" + nodeID, "#pk-" + nodeID, "#it-" + nodeID, "#pm-" + nodeID, "#jira-tc-" + nodeID}
+		default:
+			t.Fatalf("%s unexpected picker control name %q", label, name)
+		}
+		gotParts := splitHTMXInclude(gotInclude)
+		gotSet := make(map[string]bool, len(gotParts))
+		reqSet := make(map[string]bool, len(required))
+		for _, r := range required {
+			reqSet[r] = true
+		}
+		for _, p := range gotParts {
+			gotSet[p] = true
+			if !reqSet[p] && !isAllowedThreadCommentsIncludeSelector(p, nodeID) {
+				t.Fatalf("%s hx-include = %q contains unexpected selector %q", label, gotInclude, p)
+			}
+		}
+		for _, r := range required {
+			if !gotSet[r] {
+				t.Fatalf("%s hx-include = %q missing required selector %q", label, gotInclude, r)
+			}
+		}
 	}
 	if got, _ := htmlAttr(ctrl, "hx-sync"); got != "closest form:replace" {
 		t.Fatalf("%s hx-sync = %q, want %q", label, got, "closest form:replace")
@@ -1092,9 +1165,25 @@ func assertSwitchToJSMLink(t *testing.T, root *html.Node, nodeID string) {
 	if strings.Contains(lowInc, "closest form") || strings.Contains(lowInc, "csrf_token") {
 		t.Fatalf("Switch to JSM link hx-include = %q must be scoped and exclude csrf_token", hxInc)
 	}
-	if !strings.Contains(hxInc, "#conn-"+nodeID) || !strings.Contains(hxInc, "#pk-"+nodeID) {
-		t.Fatalf("Switch to JSM link hx-include = %q must include #conn-%s and #pk-%s", hxInc, nodeID, nodeID)
+	required := []string{"#conn-" + nodeID, "#pk-" + nodeID, "#jira-tc-" + nodeID}
+	gotParts := splitHTMXInclude(hxInc)
+	gotSet := make(map[string]bool, len(gotParts))
+	reqSet := make(map[string]bool, len(required))
+	for _, r := range required {
+		reqSet[r] = true
 	}
+	for _, p := range gotParts {
+		gotSet[p] = true
+		if !reqSet[p] && !isAllowedThreadCommentsIncludeSelector(p, nodeID) {
+			t.Fatalf("Switch to JSM link hx-include = %q contains unexpected selector %q", hxInc, p)
+		}
+	}
+	for _, r := range required {
+		if !gotSet[r] {
+			t.Fatalf("Switch to JSM link hx-include = %q missing required selector %q", hxInc, r)
+		}
+	}
+	assertHTMXIncludeCoversPresentMarker(t, root, link, nodeID, "Switch to JSM link")
 }
 
 // -----------------------------------------------------------------------------
@@ -4201,6 +4290,7 @@ func assertRetryButtonHTMXInclude(t *testing.T, root *html.Node, nodeID, label s
 		t.Fatalf("%s: expected Retry loading Jira options button in fragment", label)
 	}
 	wantIssueSel := "#it-" + nodeID
+	wantThreadSel := "#jira-tc-" + nodeID
 	for _, btn := range retryBtns {
 		hxGet, ok := htmlAttr(btn, "hx-get")
 		if !ok || !strings.HasPrefix(hxGet, "/integrations/jira-editor") {
@@ -4222,6 +4312,9 @@ func assertRetryButtonHTMXInclude(t *testing.T, root *html.Node, nodeID, label s
 		}
 		if !strings.Contains(hxInclude, wantIssueSel) {
 			t.Fatalf("%s: retry button hx-include = %q must include %q", label, hxInclude, wantIssueSel)
+		}
+		if !strings.Contains(hxInclude, wantThreadSel) {
+			t.Fatalf("%s: retry button hx-include = %q must include %q", label, hxInclude, wantThreadSel)
 		}
 		if !strings.Contains(hxInclude, "jsm_field_val_") {
 			t.Fatalf("%s: retry button hx-include = %q must include jsm_field_val_ inputs", label, hxInclude)
@@ -4601,5 +4694,2305 @@ func TestJiraJSMEditor_AriaErrorMessageIDRefsResolveAndRetryIncludesIssueTypeAnd
 		assertHasErrorNotice(t, container, "upstream 500 fragment")
 		assertNoDanglingAriaErrorMessage(t, container, "upstream 500 fragment")
 		assertRetryButtonHTMXInclude(t, container, "n1", "upstream 500 fragment")
+	})
+}
+
+// -----------------------------------------------------------------------------
+// 9. Thread Comments Checkbox, Outage Clear & Legacy Service Desk Guard (INV-3, OPUS-11, OPUS-16)
+// -----------------------------------------------------------------------------
+
+func isCheckboxChecked(root *html.Node, name string) (found bool, checked bool) {
+	for _, n := range findControlsByName(root, name) {
+		if n.Data != "input" {
+			continue
+		}
+		typ, _ := htmlAttr(n, "type")
+		if strings.EqualFold(typ, "checkbox") {
+			_, isChecked := htmlAttr(n, "checked")
+			return true, isChecked
+		}
+	}
+	return false, false
+}
+
+func isThreadCommentsEnabledInDOM(root *html.Node) bool {
+	if found, checked := isCheckboxChecked(root, "param_thread_comments"); found {
+		return checked
+	}
+	return hasHiddenToken(root, "param_thread_comments", "1")
+}
+
+func assertHTMXIncludeCoversPresentMarker(t *testing.T, container, ctrl *html.Node, nodeID, label string) {
+	t.Helper()
+	hxInclude, _ := htmlAttr(ctrl, "hx-include")
+	tcEl := elementByID(container, "jira-tc-"+nodeID)
+	if tcEl != nil && hasHiddenToken(tcEl, "param_thread_comments_present", "1") && strings.Contains(hxInclude, "#jira-tc-"+nodeID) {
+		return
+	}
+	for _, hidden := range findControlsByName(container, "param_thread_comments_present") {
+		if hiddenID, ok := htmlAttr(hidden, "id"); ok && hiddenID != "" && strings.Contains(hxInclude, "#"+hiddenID) {
+			return
+		}
+	}
+	if strings.Contains(hxInclude, "param_thread_comments_present") || strings.Contains(hxInclude, "param_thread_comments") {
+		return
+	}
+	t.Fatalf("%s hx-include=%q does not cover hidden param_thread_comments_present input", label, hxInclude)
+}
+
+func assertThreadCommentsControlAndCopy(t *testing.T, container *html.Node, nodeID, mode string) {
+	t.Helper()
+	tcEl := elementByID(container, "jira-tc-"+nodeID)
+	if tcEl == nil {
+		t.Fatalf("%s mode: missing #jira-tc-%s element inside #jira-editor-%s", mode, nodeID, nodeID)
+	}
+	foundCB, _ := isCheckboxChecked(container, "param_thread_comments")
+	if !foundCB {
+		t.Fatalf("%s mode: missing <input type=\"checkbox\" name=\"param_thread_comments\"> inside #jira-editor-%s", mode, nodeID)
+	}
+	var hasVal1 bool
+	for _, c := range findControlsByName(container, "param_thread_comments") {
+		if typ, _ := htmlAttr(c, "type"); strings.EqualFold(typ, "checkbox") {
+			if val, _ := htmlAttr(c, "value"); val == "1" {
+				hasVal1 = true
+			}
+		}
+	}
+	if !hasVal1 {
+		t.Fatalf("%s mode: param_thread_comments checkbox must have value=\"1\"", mode)
+	}
+	if !hasHiddenToken(container, "param_thread_comments_present", "1") {
+		t.Fatalf("%s mode: missing hidden input param_thread_comments_present=\"1\" inside #jira-editor-%s", mode, nodeID)
+	}
+
+	copyText := strings.ToLower(nonOptionText(container))
+	if strings.Contains(copyText, "private") {
+		t.Fatalf("%s mode: thread_comments copy must not falsely claim comments are private; got %q", mode, nonOptionText(container))
+	}
+	switch mode {
+	case "jsm":
+		if !strings.Contains(copyText, "internal") || (!strings.Contains(copyText, "note") && !strings.Contains(copyText, "comment")) {
+			t.Fatalf("jsm mode: thread_comments copy must mention internal notes on JSM; got %q", nonOptionText(container))
+		}
+	case "jira":
+		if !strings.Contains(copyText, "comment") || (!strings.Contains(copyText, "standard") && !strings.Contains(copyText, "jira")) {
+			t.Fatalf("jira mode: thread_comments copy must mention standard comments on Jira projects; got %q", nonOptionText(container))
+		}
+		if strings.Contains(copyText, "internal") && !strings.Contains(copyText, "jsm") && !strings.Contains(copyText, "service desk") {
+			t.Fatalf("jira mode: copy mentions \"internal\" without scoping it to JSM/service desk; got %q", nonOptionText(container))
+		}
+	}
+}
+
+func TestJiraJSMEditor_ThreadCommentsCheckboxRenderedInBothModesWithHonestCopy(t *testing.T) {
+	mock := newMockAtlassianServer()
+	srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, mock.transport())
+	user, cookie, _ := seedNamedUser(t, database, sessions, "tc-render", false)
+	conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+
+	t.Run("jsm_mode", func(t *testing.T) {
+		path := "/integrations/jira-editor?node_id=n1&connection_id=" + url.QueryEscape(conn.ID) +
+			"&param_project_key=ITHELP&param_service_desk_id=2&param_request_type_id=1"
+		rec := doUIRequest(srv, http.MethodGet, path, cookie, "", map[string]string{"HX-Request": "true"})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET JSM editor status = %d, want 200", rec.Code)
+		}
+		container := assertTargetFittingFragment(t, rec, "n1")
+		assertThreadCommentsControlAndCopy(t, container, "n1", "jsm")
+
+		if pk := findControlsByName(container, "param_project_key"); len(pk) == 1 {
+			assertJiraPickerHTMXAttrs(t, pk[0], "n1", "JSM param_project_key")
+			assertHTMXIncludeCoversPresentMarker(t, container, pk[0], "n1", "JSM param_project_key")
+		}
+		if rt := findControlsByName(container, "param_request_type_id"); len(rt) == 1 {
+			assertJiraPickerHTMXAttrs(t, rt[0], "n1", "JSM param_request_type_id")
+			assertHTMXIncludeCoversPresentMarker(t, container, rt[0], "n1", "JSM param_request_type_id")
+		}
+	})
+
+	t.Run("standard_jira_mode", func(t *testing.T) {
+		path := "/integrations/jira-editor?node_id=n1&connection_id=" + url.QueryEscape(conn.ID) +
+			"&param_project_key=ZAM&param_issue_type=Task"
+		rec := doUIRequest(srv, http.MethodGet, path, cookie, "", map[string]string{"HX-Request": "true"})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET Jira editor status = %d, want 200", rec.Code)
+		}
+		container := assertTargetFittingFragment(t, rec, "n1")
+		assertThreadCommentsControlAndCopy(t, container, "n1", "jira")
+
+		if pk := findControlsByName(container, "param_project_key"); len(pk) == 1 {
+			assertJiraPickerHTMXAttrs(t, pk[0], "n1", "Jira param_project_key")
+			assertHTMXIncludeCoversPresentMarker(t, container, pk[0], "n1", "Jira param_project_key")
+		}
+		if it := findControlsByName(container, "param_issue_type"); len(it) == 1 {
+			assertJiraPickerHTMXAttrs(t, it[0], "n1", "Jira param_issue_type")
+			assertHTMXIncludeCoversPresentMarker(t, container, it[0], "n1", "Jira param_issue_type")
+		}
+	})
+}
+
+func TestJiraJSMEditor_ThreadCommentsStatePreservedAcrossHTMXChangesAndRetry(t *testing.T) {
+	t.Run("changing_space_preserves_checked_and_unchecked_state", func(t *testing.T) {
+		mock := newMockAtlassianServer()
+		srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, mock.transport())
+		user, cookie, _ := seedNamedUser(t, database, sessions, "tc-htmx-space", false)
+		conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+		seedIntegrationDraft(t, database, user.ID, "n_int", conn.ID, map[string]string{
+			"project_key":     "ITHELP",
+			"service_desk_id": "2",
+			"request_type_id": "1",
+			"thread_comments": "1",
+		})
+
+		// Keep checked while switching Space ITHELP -> ZAM.
+		onPath := "/integrations/jira-editor?node_id=n_int&connection_id=" + url.QueryEscape(conn.ID) +
+			"&param_project_key=ZAM&param_thread_comments_present=1&param_thread_comments=1"
+		onRec := doUIRequest(srv, http.MethodGet, onPath, cookie, "", map[string]string{"HX-Request": "true"})
+		if onRec.Code != http.StatusOK {
+			t.Fatalf("GET space switch (checked) status = %d, want 200", onRec.Code)
+		}
+		onContainer := assertTargetFittingFragment(t, onRec, "n_int")
+		if found, checked := isCheckboxChecked(onContainer, "param_thread_comments"); !found || !checked {
+			t.Fatalf("space switch with param_thread_comments=1 must keep checkbox checked (found=%v checked=%v)", found, checked)
+		}
+
+		// Explicitly uncheck (present=1 without param_thread_comments) while switching Space -> must NOT revert to saved "1".
+		offPath := "/integrations/jira-editor?node_id=n_int&connection_id=" + url.QueryEscape(conn.ID) +
+			"&param_project_key=ZAM&param_thread_comments_present=1"
+		offRec := doUIRequest(srv, http.MethodGet, offPath, cookie, "", map[string]string{"HX-Request": "true"})
+		if offRec.Code != http.StatusOK {
+			t.Fatalf("GET space switch (unchecked) status = %d, want 200", offRec.Code)
+		}
+		offContainer := assertTargetFittingFragment(t, offRec, "n_int")
+		if found, checked := isCheckboxChecked(offContainer, "param_thread_comments"); !found || checked {
+			t.Fatalf("space switch with param_thread_comments_present=1 and unchecked must stay unchecked (found=%v checked=%v)", found, checked)
+		}
+	})
+
+	t.Run("changing_request_type_preserves_checked_and_unchecked_state", func(t *testing.T) {
+		mock := newMockAtlassianServer()
+		srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, mock.transport())
+		user, cookie, _ := seedNamedUser(t, database, sessions, "tc-htmx-rt", false)
+		conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+		seedIntegrationDraft(t, database, user.ID, "n_int", conn.ID, map[string]string{
+			"project_key":     "ITHELP",
+			"service_desk_id": "2",
+			"request_type_id": "1",
+			"thread_comments": "1",
+		})
+
+		rtOffPath := "/integrations/jira-editor?node_id=n_int&connection_id=" + url.QueryEscape(conn.ID) +
+			"&param_project_key=ITHELP&param_service_desk_id=2&param_request_type_id=30&param_mode=jsm&param_thread_comments_present=1"
+		rtOffRec := doUIRequest(srv, http.MethodGet, rtOffPath, cookie, "", map[string]string{"HX-Request": "true"})
+		if rtOffRec.Code != http.StatusOK {
+			t.Fatalf("GET RT switch (unchecked) status = %d, want 200", rtOffRec.Code)
+		}
+		if found, checked := isCheckboxChecked(assertTargetFittingFragment(t, rtOffRec, "n_int"), "param_thread_comments"); !found || checked {
+			t.Fatalf("RT switch with unchecked box must stay unchecked (found=%v checked=%v)", found, checked)
+		}
+
+		rtOnPath := "/integrations/jira-editor?node_id=n_int&connection_id=" + url.QueryEscape(conn.ID) +
+			"&param_project_key=ITHELP&param_service_desk_id=2&param_request_type_id=30&param_mode=jsm&param_thread_comments_present=1&param_thread_comments=1"
+		rtOnRec := doUIRequest(srv, http.MethodGet, rtOnPath, cookie, "", map[string]string{"HX-Request": "true"})
+		if rtOnRec.Code != http.StatusOK {
+			t.Fatalf("GET RT switch (checked) status = %d, want 200", rtOnRec.Code)
+		}
+		if found, checked := isCheckboxChecked(assertTargetFittingFragment(t, rtOnRec, "n_int"), "param_thread_comments"); !found || !checked {
+			t.Fatalf("RT switch with checked box must stay checked (found=%v checked=%v)", found, checked)
+		}
+	})
+
+	t.Run("changing_issue_type_preserves_checked_and_unchecked_state", func(t *testing.T) {
+		mock := newMockAtlassianServer()
+		srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, mock.transport())
+		user, cookie, _ := seedNamedUser(t, database, sessions, "tc-htmx-it", false)
+		conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+		seedIntegrationDraft(t, database, user.ID, "n_int", conn.ID, map[string]string{
+			"project_key": "ZAM",
+			"issue_type":  "Task",
+		})
+
+		itOnPath := "/integrations/jira-editor?node_id=n_int&connection_id=" + url.QueryEscape(conn.ID) +
+			"&param_project_key=ZAM&param_issue_type=Bug&param_thread_comments_present=1&param_thread_comments=1"
+		itOnRec := doUIRequest(srv, http.MethodGet, itOnPath, cookie, "", map[string]string{"HX-Request": "true"})
+		if itOnRec.Code != http.StatusOK {
+			t.Fatalf("GET IssueType switch (checked) status = %d, want 200", itOnRec.Code)
+		}
+		if found, checked := isCheckboxChecked(assertTargetFittingFragment(t, itOnRec, "n_int"), "param_thread_comments"); !found || !checked {
+			t.Fatalf("IssueType switch with checked box must keep checkbox checked (found=%v checked=%v)", found, checked)
+		}
+
+		itOffPath := "/integrations/jira-editor?node_id=n_int&connection_id=" + url.QueryEscape(conn.ID) +
+			"&param_project_key=ZAM&param_issue_type=Bug&param_thread_comments_present=1"
+		itOffRec := doUIRequest(srv, http.MethodGet, itOffPath, cookie, "", map[string]string{"HX-Request": "true"})
+		if itOffRec.Code != http.StatusOK {
+			t.Fatalf("GET IssueType switch (unchecked) status = %d, want 200", itOffRec.Code)
+		}
+		if found, checked := isCheckboxChecked(assertTargetFittingFragment(t, itOffRec, "n_int"), "param_thread_comments"); !found || checked {
+			t.Fatalf("IssueType switch with unchecked box must stay unchecked (found=%v checked=%v)", found, checked)
+		}
+	})
+
+	t.Run("preserve_submitted_on_429_rate_limit_preserves_checked_and_unchecked", func(t *testing.T) {
+		mock := newMockAtlassianServer()
+		spaces := make([]mockAtlassianSpace, 60)
+		for i := range spaces {
+			spaces[i] = mockAtlassianSpace{
+				Key:            fmt.Sprintf("P%03d", i+1),
+				Name:           fmt.Sprintf("Space %03d", i+1),
+				ProjectTypeKey: "software",
+			}
+		}
+		mock.setSpaces(spaces)
+		srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, mock.transport())
+		user, cookie, _ := seedNamedUser(t, database, sessions, "tc-429-preserve", false)
+		conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+
+		var checked429 *httptest.ResponseRecorder
+		for i := 1; i <= 60; i++ {
+			path := "/integrations/jira-editor?node_id=n1&connection_id=" + url.QueryEscape(conn.ID) +
+				fmt.Sprintf("&param_project_key=P%03d&param_issue_type=Task&param_thread_comments_present=1&param_thread_comments=1", i)
+			rec := doUIRequest(srv, http.MethodGet, path, cookie, "", map[string]string{"HX-Request": "true"})
+			if rec.Code == http.StatusTooManyRequests {
+				checked429 = rec
+				break
+			}
+		}
+		if checked429 == nil {
+			t.Fatal("expected HTTP 429 within 60 requests")
+		}
+		cOn := assertTargetFittingFragment(t, checked429, "n1")
+		if !isThreadCommentsEnabledInDOM(cOn) {
+			t.Fatalf("429 PreserveSubmitted must preserve param_thread_comments=1; got %.400q", checked429.Body.String())
+		}
+		if !hasHiddenToken(cOn, "param_thread_comments_present", "1") {
+			t.Fatalf("429 PreserveSubmitted must preserve hidden param_thread_comments_present=1")
+		}
+		assertRetryButtonHTMXInclude(t, cOn, "n1", "429 PreserveSubmitted checked")
+
+		// Next immediate request hits 429 with unchecked checkbox -> must NOT preserve param_thread_comments=1.
+		uncheckedPath := "/integrations/jira-editor?node_id=n1&connection_id=" + url.QueryEscape(conn.ID) +
+			"&param_project_key=P001&param_issue_type=Task&param_thread_comments_present=1"
+		unchecked429 := doUIRequest(srv, http.MethodGet, uncheckedPath, cookie, "", map[string]string{"HX-Request": "true"})
+		if unchecked429.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 on unchecked burst request, got %d", unchecked429.Code)
+		}
+		cOff := assertTargetFittingFragment(t, unchecked429, "n1")
+		if isThreadCommentsEnabledInDOM(cOff) {
+			t.Fatalf("429 PreserveSubmitted with unchecked box must NOT emit param_thread_comments=1")
+		}
+		if !hasHiddenToken(cOff, "param_thread_comments_present", "1") {
+			t.Fatalf("429 PreserveSubmitted with unchecked box must preserve hidden param_thread_comments_present=1")
+		}
+	})
+
+	t.Run("upstream_500_retry_preserves_checked_and_unchecked", func(t *testing.T) {
+		mock := newMockAtlassianServer()
+		mock.setProjectSearchStatus(http.StatusInternalServerError)
+		srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, mock.transport())
+		user, cookie, _ := seedNamedUser(t, database, sessions, "tc-500-retry", false)
+		conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+		seedIntegrationDraft(t, database, user.ID, "n_int", conn.ID, map[string]string{
+			"project_key":     "ZAM",
+			"issue_type":      "Task",
+			"thread_comments": "1",
+		})
+
+		offRec := doUIRequest(srv, http.MethodGet, "/integrations/jira-editor?node_id=n_int&connection_id="+url.QueryEscape(conn.ID)+
+			"&param_project_key=ZAM&param_issue_type=Task&param_thread_comments_present=1", cookie, "", map[string]string{"HX-Request": "true"})
+		cOff := assertTargetFittingFragment(t, offRec, "n_int")
+		if isThreadCommentsEnabledInDOM(cOff) {
+			t.Fatal("upstream 500 with unchecked checkbox must preserve unchecked state rather than reverting to saved thread_comments=1")
+		}
+		assertRetryButtonHTMXInclude(t, cOff, "n_int", "upstream 500 unchecked")
+
+		onRec := doUIRequest(srv, http.MethodGet, "/integrations/jira-editor?node_id=n_int&connection_id="+url.QueryEscape(conn.ID)+
+			"&param_project_key=ZAM&param_issue_type=Task&param_thread_comments_present=1&param_thread_comments=1", cookie, "", map[string]string{"HX-Request": "true"})
+		cOn := assertTargetFittingFragment(t, onRec, "n_int")
+		if !isThreadCommentsEnabledInDOM(cOn) {
+			t.Fatal("upstream 500 with checked checkbox must preserve checked state")
+		}
+		assertRetryButtonHTMXInclude(t, cOn, "n_int", "upstream 500 checked")
+	})
+}
+
+func TestJiraJSMEditor_NoJSRefreshPostAndGetPreserveThreadCommentsState(t *testing.T) {
+	t.Run("nojs_post_jira_refresh_preserves_checked", func(t *testing.T) {
+		mock := newMockAtlassianServer()
+		srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, mock.transport())
+		user, cookie, csrfTok := seedNamedUser(t, database, sessions, "tc-nojs-post-on", false)
+		conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+
+		rev := seedIntegrationDraft(t, database, user.ID, "n_int", conn.ID, map[string]string{
+			"project_key": "ZAM",
+			"issue_type":  "Task",
+		})
+		recOn := doUIFormPost(srv, "/draft/nodes/n_int", cookie, csrfTok, url.Values{
+			"draft_revision":                {strconv.FormatInt(rev, 10)},
+			"jira_refresh":                  {"1"},
+			"title":                         {"Create Jira ticket"},
+			"connection_id":                 {conn.ID},
+			"title_template":                {"{{subject}}"},
+			"message_template":              {"{{body_preview}}"},
+			"param_project_key":             {"ITHELP"},
+			"param_request_type_id":         {"1"},
+			"param_thread_comments_present": {"1"},
+			"param_thread_comments":         {"1"},
+		}, false)
+		if recOn.Code != http.StatusOK {
+			t.Fatalf("POST jira_refresh=1 (checked) status = %d, want 200", recOn.Code)
+		}
+		assertFullBoardPage(t, recOn.Body.String())
+		cardOn := elementByID(parseHTMLDoc(t, recOn.Body.String()), "node-n_int")
+		if cardOn == nil {
+			t.Fatal("missing #node-n_int")
+		}
+		if found, checked := isCheckboxChecked(cardOn, "param_thread_comments"); !found || !checked {
+			t.Fatalf("POST jira_refresh=1 must preserve checked param_thread_comments (found=%v checked=%v)", found, checked)
+		}
+		drAfterOn, _ := database.ForUser(user.ID).Draft(context.Background())
+		if drAfterOn.Revision != rev {
+			t.Fatalf("POST jira_refresh=1 must not save draft: got rev %d, want %d", drAfterOn.Revision, rev)
+		}
+	})
+
+	t.Run("nojs_post_jira_refresh_preserves_unchecked", func(t *testing.T) {
+		mock := newMockAtlassianServer()
+		srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, mock.transport())
+		user, cookie, csrfTok := seedNamedUser(t, database, sessions, "tc-nojs-post-off", false)
+		conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+
+		rev := seedIntegrationDraft(t, database, user.ID, "n_int", conn.ID, map[string]string{
+			"project_key":     "ITHELP",
+			"service_desk_id": "2",
+			"request_type_id": "1",
+			"thread_comments": "1",
+		})
+		recOff := doUIFormPost(srv, "/draft/nodes/n_int", cookie, csrfTok, url.Values{
+			"draft_revision":                {strconv.FormatInt(rev, 10)},
+			"jira_refresh":                  {"1"},
+			"title":                         {"Create Jira ticket"},
+			"connection_id":                 {conn.ID},
+			"title_template":                {"{{subject}}"},
+			"message_template":              {"{{body_preview}}"},
+			"param_project_key":             {"ITHELP"},
+			"param_request_type_id":         {"30"},
+			"param_thread_comments_present": {"1"},
+		}, false)
+		if recOff.Code != http.StatusOK {
+			t.Fatalf("POST jira_refresh=1 (unchecked) status = %d, want 200", recOff.Code)
+		}
+		cardOff := elementByID(parseHTMLDoc(t, recOff.Body.String()), "node-n_int")
+		if cardOff == nil {
+			t.Fatal("missing #node-n_int")
+		}
+		if found, checked := isCheckboxChecked(cardOff, "param_thread_comments"); !found || checked {
+			t.Fatalf("POST jira_refresh=1 must preserve unchecked param_thread_comments (found=%v checked=%v)", found, checked)
+		}
+		drAfterOff, _ := database.ForUser(user.ID).Draft(context.Background())
+		if drAfterOff.Revision != rev {
+			t.Fatalf("POST jira_refresh=1 must not save draft: got rev %d, want %d", drAfterOff.Revision, rev)
+		}
+	})
+
+	t.Run("nojs_get_jira_refresh_preserves_checked", func(t *testing.T) {
+		mock := newMockAtlassianServer()
+		srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, mock.transport())
+		user, cookie, _ := seedNamedUser(t, database, sessions, "tc-nojs-get-on", false)
+		conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+
+		seedIntegrationDraft(t, database, user.ID, "n_int", conn.ID, map[string]string{
+			"project_key": "ZAM",
+			"issue_type":  "Task",
+		})
+		pathOn := "/?edit=n_int&jira_refresh=1&connection_id=" + url.QueryEscape(conn.ID) +
+			"&param_project_key=ITHELP&param_request_type_id=1&param_thread_comments_present=1&param_thread_comments=1"
+		recOn := doUIRequest(srv, http.MethodGet, pathOn, cookie, "", nil)
+		if recOn.Code != http.StatusOK {
+			t.Fatalf("GET jira_refresh=1 (checked) status = %d, want 200", recOn.Code)
+		}
+		assertFullBoardPage(t, recOn.Body.String())
+		cardOn := elementByID(parseHTMLDoc(t, recOn.Body.String()), "node-n_int")
+		if found, checked := isCheckboxChecked(cardOn, "param_thread_comments"); !found || !checked {
+			t.Fatalf("GET jira_refresh=1 must preserve checked param_thread_comments (found=%v checked=%v)", found, checked)
+		}
+	})
+
+	t.Run("nojs_get_jira_refresh_preserves_unchecked", func(t *testing.T) {
+		mock := newMockAtlassianServer()
+		srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, mock.transport())
+		user, cookie, _ := seedNamedUser(t, database, sessions, "tc-nojs-get-off", false)
+		conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+
+		seedIntegrationDraft(t, database, user.ID, "n_int", conn.ID, map[string]string{
+			"project_key":     "ITHELP",
+			"service_desk_id": "2",
+			"request_type_id": "1",
+			"thread_comments": "1",
+		})
+		pathOff := "/?edit=n_int&jira_refresh=1&connection_id=" + url.QueryEscape(conn.ID) +
+			"&param_project_key=ITHELP&param_request_type_id=30&param_thread_comments_present=1"
+		recOff := doUIRequest(srv, http.MethodGet, pathOff, cookie, "", nil)
+		if recOff.Code != http.StatusOK {
+			t.Fatalf("GET jira_refresh=1 (unchecked) status = %d, want 200", recOff.Code)
+		}
+		cardOff := elementByID(parseHTMLDoc(t, recOff.Body.String()), "node-n_int")
+		if found, checked := isCheckboxChecked(cardOff, "param_thread_comments"); !found || checked {
+			t.Fatalf("GET jira_refresh=1 must preserve unchecked param_thread_comments (found=%v checked=%v)", found, checked)
+		}
+	})
+}
+
+func TestJiraJSMEditor_SaveThreadCommentsOnJSMFitsMaxParamsAndPersists(t *testing.T) {
+	t.Run("jsm_all_5_keys_plus_thread_comments_fits_max_params_6_and_publishes", func(t *testing.T) {
+		mock := newMockAtlassianServer()
+		srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, mock.transport())
+		ctx := context.Background()
+		user, cookie, csrfTok := seedNamedUser(t, database, sessions, "tc-save-jsm", false)
+		repo := database.ForUser(user.ID)
+		conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+		rev := seedIntegrationDraft(t, database, user.ID, "n_int", conn.ID, nil)
+
+		saveRec := doUIFormPost(srv, "/draft/nodes/n_int", cookie, csrfTok, url.Values{
+			"draft_revision":                  {strconv.FormatInt(rev, 10)},
+			"title":                           {"IT Helpdesk Threaded"},
+			"connection_id":                   {conn.ID},
+			"title_template":                  {"{{subject}}"},
+			"message_template":                {"{{body_preview}}"},
+			"param_project_key":               {"ITHELP"},
+			"param_service_desk_id":           {"2"},
+			"param_request_type_id":           {"1"},
+			"jsm_rendered_field_ids":          {"customfield_10217"},
+			"jsm_field_val_customfield_10217": {"10185"},
+			"param_thread_comments_present":   {"1"},
+			"param_thread_comments":           {"1"},
+		}, true)
+		if saveRec.Code != http.StatusOK {
+			t.Fatalf("save JSM with thread_comments=1 status = %d, want 200 (body=%.300q)", saveRec.Code, saveRec.Body.String())
+		}
+
+		dr, err := repo.Draft(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wf, err := ir.Parse(dr.IRJSON)
+		if err != nil {
+			t.Fatal(err)
+		}
+		params := wf.Nodes["n_int"].Integration.Params
+		if len(params) != 6 || len(params) > ir.MaxIntegrationParams {
+			t.Fatalf("expected 6 JSM params fitting within MaxIntegrationParams=%d, got len=%d params=%+v", ir.MaxIntegrationParams, len(params), params)
+		}
+		if params["project_key"] != "ITHELP" ||
+			params["service_desk_id"] != "2" ||
+			params["request_type_id"] != "1" ||
+			params["request_type_name"] != "Get IT help" ||
+			params["jsm_fields"] == "" ||
+			params["thread_comments"] != "1" {
+			t.Fatalf("unexpected persisted JSM+thread_comments params: %+v", params)
+		}
+
+		pubRec := doUIFormPost(srv, "/workflow/publish", cookie, csrfTok, url.Values{
+			"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+		}, true)
+		if pubRec.Code != http.StatusOK {
+			t.Fatalf("POST /workflow/publish on JSM+thread_comments status = %d, want 200 (body=%.300q)", pubRec.Code, pubRec.Body.String())
+		}
+		if _, err := repo.ActiveVersion(ctx); err != nil {
+			t.Fatalf("expected active published version, got err=%v", err)
+		}
+
+		// Turning thread_comments OFF clears key from Params cleanly.
+		offRec := doUIFormPost(srv, "/draft/nodes/n_int", cookie, csrfTok, url.Values{
+			"draft_revision":                  {strconv.FormatInt(dr.Revision, 10)},
+			"title":                           {"IT Helpdesk Unthreaded"},
+			"connection_id":                   {conn.ID},
+			"title_template":                  {"{{subject}}"},
+			"message_template":                {"{{body_preview}}"},
+			"param_project_key":               {"ITHELP"},
+			"param_service_desk_id":           {"2"},
+			"param_request_type_id":           {"1"},
+			"jsm_rendered_field_ids":          {"customfield_10217"},
+			"jsm_field_val_customfield_10217": {"10185"},
+			"param_thread_comments_present":   {"1"},
+		}, true)
+		if offRec.Code != http.StatusOK {
+			t.Fatalf("turning thread_comments OFF status = %d, want 200", offRec.Code)
+		}
+		drOff, _ := repo.Draft(ctx)
+		wfOff, _ := ir.Parse(drOff.IRJSON)
+		if val, exists := wfOff.Nodes["n_int"].Integration.Params["thread_comments"]; exists || val != "" {
+			t.Fatalf("turning thread_comments OFF must remove key from Params, got exists=%v val=%q", exists, val)
+		}
+	})
+
+	t.Run("standard_jira_software_project_persists_thread_comments_and_publishes", func(t *testing.T) {
+		mock := newMockAtlassianServer()
+		srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, mock.transport())
+		ctx := context.Background()
+		user, cookie, csrfTok := seedNamedUser(t, database, sessions, "tc-save-jira", false)
+		repo := database.ForUser(user.ID)
+		conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+		rev := seedIntegrationDraft(t, database, user.ID, "n_int", conn.ID, nil)
+
+		saveRec := doUIFormPost(srv, "/draft/nodes/n_int", cookie, csrfTok, url.Values{
+			"draft_revision":                {strconv.FormatInt(rev, 10)},
+			"title":                         {"ZAM Threaded"},
+			"connection_id":                 {conn.ID},
+			"title_template":                {"{{subject}}"},
+			"message_template":              {"{{body_preview}}"},
+			"param_project_key":             {"ZAM"},
+			"param_issue_type":              {"Task"},
+			"param_thread_comments_present": {"1"},
+			"param_thread_comments":         {"1"},
+		}, true)
+		if saveRec.Code != http.StatusOK {
+			t.Fatalf("save Standard Jira software project with thread_comments=1 status = %d, want 200 (body=%.300q)", saveRec.Code, saveRec.Body.String())
+		}
+		dr, _ := repo.Draft(ctx)
+		wf, _ := ir.Parse(dr.IRJSON)
+		params := wf.Nodes["n_int"].Integration.Params
+		if params["project_key"] != "ZAM" || params["issue_type"] != "Task" || params["thread_comments"] != "1" {
+			t.Fatalf("unexpected persisted ZAM params: %+v", params)
+		}
+		pubRec := doUIFormPost(srv, "/workflow/publish", cookie, csrfTok, url.Values{
+			"draft_revision": {strconv.FormatInt(dr.Revision, 10)},
+		}, true)
+		if pubRec.Code != http.StatusOK {
+			t.Fatalf("POST /workflow/publish on ZAM+thread_comments status = %d, want 200", pubRec.Code)
+		}
+	})
+}
+
+func TestJiraJSMEditor_TurningOffThreadCommentsDuringOutageClearsParam(t *testing.T) {
+	encodedFields, err := integration.EncodeJSMFieldPayload(integration.JSMFieldPayload{
+		Fields: []integration.JSMFieldEntry{
+			{ID: "customfield_10217", Kind: string(integration.JSMFieldOption), Value: "10185"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("EncodeJSMFieldPayload: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		setupMock func(*mockAtlassianServer)
+	}{
+		{
+			name: "upstream_timeout",
+			setupMock: func(m *mockAtlassianServer) {
+				m.setUpstreamErr(context.DeadlineExceeded)
+			},
+		},
+		{
+			name: "upstream_503",
+			setupMock: func(m *mockAtlassianServer) {
+				m.setProjectSearchStatus(http.StatusServiceUnavailable)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newMockAtlassianServer()
+			tc.setupMock(mock)
+			srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, mock.transport())
+			ctx := context.Background()
+			user, cookie, csrfTok := seedNamedUser(t, database, sessions, "tc-outage-"+tc.name, false)
+			repo := database.ForUser(user.ID)
+			conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+			rev := seedIntegrationDraft(t, database, user.ID, "n_int", conn.ID, map[string]string{
+				"project_key":       "ITHELP",
+				"service_desk_id":   "2",
+				"request_type_id":   "1",
+				"request_type_name": "Get IT help",
+				"jsm_fields":        encodedFields,
+				"thread_comments":   "1",
+			})
+
+			rec := doUIFormPost(srv, "/draft/nodes/n_int", cookie, csrfTok, url.Values{
+				"draft_revision":                  {strconv.FormatInt(rev, 10)},
+				"title":                           {"IT Helpdesk Outage Clear"},
+				"connection_id":                   {conn.ID},
+				"title_template":                  {"{{subject}}"},
+				"message_template":                {"{{body_preview}}"},
+				"param_project_key":               {"ITHELP"},
+				"param_service_desk_id":           {"2"},
+				"param_request_type_id":           {"1"},
+				"jsm_rendered_field_ids":          {"customfield_10217"},
+				"jsm_field_val_customfield_10217": {"10185"},
+				"param_thread_comments_present":   {"1"},
+			}, true)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s transient fallback save status = %d, want 200 (body=%.300q)", tc.name, rec.Code, rec.Body.String())
+			}
+
+			dr, err := repo.Draft(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wf, err := ir.Parse(dr.IRJSON)
+			if err != nil {
+				t.Fatal(err)
+			}
+			params := wf.Nodes["n_int"].Integration.Params
+			if val, exists := params["thread_comments"]; exists || val != "" {
+				t.Fatalf("%s OPUS-16: turning thread_comments OFF during transient outage must clear thread_comments from Params, got exists=%v val=%q", tc.name, exists, val)
+			}
+			if params["project_key"] != "ITHELP" || params["service_desk_id"] != "2" ||
+				params["request_type_id"] != "1" || params["request_type_name"] != "Get IT help" ||
+				params["jsm_fields"] != encodedFields {
+				t.Fatalf("%s transient fallback lost existing JSM params: %+v", tc.name, params)
+			}
+		})
+	}
+}
+
+func TestJiraJSMEditor_LegacyJiraModeOnServiceDeskRejectsThreadCommentsOnSave(t *testing.T) {
+	t.Run("service_desk_project_ITTEST_returns_422_with_inline_error", func(t *testing.T) {
+		mock := newMockAtlassianServer()
+		srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, mock.transport())
+		ctx := context.Background()
+		user, cookie, csrfTok := seedNamedUser(t, database, sessions, "tc-legacy-sd-save", false)
+		conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+		rev := seedIntegrationDraft(t, database, user.ID, "n_legacy", conn.ID, map[string]string{
+			"project_key": "ITTEST",
+			"issue_type":  "Task",
+		})
+
+		rec := doUIFormPost(srv, "/draft/nodes/n_legacy", cookie, csrfTok, url.Values{
+			"draft_revision":                {strconv.FormatInt(rev, 10)},
+			"title":                         {"Legacy ITTEST Threaded"},
+			"connection_id":                 {conn.ID},
+			"title_template":                {"{{subject}}"},
+			"message_template":              {"{{body_preview}}"},
+			"param_project_key":             {"ITTEST"},
+			"param_issue_type":              {"Task"},
+			"param_thread_comments_present": {"1"},
+			"param_thread_comments":         {"1"},
+		}, true)
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("saving param_thread_comments=1 on legacy Jira-mode service_desk ITTEST status = %d, want 422 (body=%.300q)", rec.Code, rec.Body.String())
+		}
+
+		drAfter, _ := database.ForUser(user.ID).Draft(ctx)
+		if drAfter.Revision != rev {
+			t.Fatalf("rejected legacy service_desk save must not bump draft revision: got %d, want %d", drAfter.Revision, rev)
+		}
+
+		card := elementByID(parseHTMLDoc(t, rec.Body.String()), "node-n_legacy")
+		if card == nil {
+			t.Fatal("missing #node-n_legacy in 422 response")
+		}
+		errEl := elementByID(card, "err-params-n_legacy")
+		if errEl == nil {
+			t.Fatalf("expected inline error #err-params-n_legacy on 422 response, got %.400q", rec.Body.String())
+		}
+		errText := strings.ToLower(nodeText(errEl))
+		if !strings.Contains(errText, "jsm") && !strings.Contains(errText, "service desk") && !strings.Contains(errText, "request type") {
+			t.Fatalf("inline error #err-params-n_legacy must guide user toward JSM Request Type / service desk mode, got %q", nodeText(errEl))
+		}
+	})
+
+	t.Run("upstream_500_fails_closed_for_thread_comments_in_jira_mode", func(t *testing.T) {
+		mock := newMockAtlassianServer()
+		mock.setProjectSearchStatus(http.StatusInternalServerError)
+		srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, mock.transport())
+		ctx := context.Background()
+		user, cookie, csrfTok := seedNamedUser(t, database, sessions, "tc-legacy-500-save", false)
+		conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+		rev := seedIntegrationDraft(t, database, user.ID, "n_legacy", conn.ID, map[string]string{
+			"project_key": "ITTEST",
+			"issue_type":  "Task",
+		})
+
+		rec := doUIFormPost(srv, "/draft/nodes/n_legacy", cookie, csrfTok, url.Values{
+			"draft_revision":                {strconv.FormatInt(rev, 10)},
+			"title":                         {"Legacy ITTEST Outage"},
+			"connection_id":                 {conn.ID},
+			"title_template":                {"{{subject}}"},
+			"message_template":              {"{{body_preview}}"},
+			"param_project_key":             {"ITTEST"},
+			"param_issue_type":              {"Task"},
+			"param_thread_comments_present": {"1"},
+			"param_thread_comments":         {"1"},
+		}, true)
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("fail-closed save of param_thread_comments=1 during Jira metadata 500 status = %d, want 422", rec.Code)
+		}
+		drAfter, _ := database.ForUser(user.ID).Draft(ctx)
+		if drAfter.Revision != rev {
+			t.Fatalf("fail-closed 422 save must not bump draft revision: got %d, want %d", drAfter.Revision, rev)
+		}
+	})
+}
+
+func TestJiraJSMEditor_PublishRejectsLegacyJiraModeOnServiceDeskWithThreadComments(t *testing.T) {
+	t.Run("service_desk_project_ITTEST_returns_422", func(t *testing.T) {
+		mock := newMockAtlassianServer()
+		srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, mock.transport())
+		ctx := context.Background()
+		user, cookie, csrfTok := seedNamedUser(t, database, sessions, "tc-legacy-sd-pub", false)
+		conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+		rev := seedIntegrationDraft(t, database, user.ID, "n_legacy", conn.ID, map[string]string{
+			"project_key":     "ITTEST",
+			"issue_type":      "Task",
+			"thread_comments": "1",
+		})
+
+		pubRec := doUIFormPost(srv, "/workflow/publish", cookie, csrfTok, url.Values{
+			"draft_revision": {strconv.FormatInt(rev, 10)},
+		}, true)
+		if pubRec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("POST /workflow/publish on legacy Jira-mode service_desk ITTEST with thread_comments=1 status = %d, want 422 (body=%.300q)", pubRec.Code, pubRec.Body.String())
+		}
+		if _, err := database.ForUser(user.ID).ActiveVersion(ctx); !errors.Is(err, db.ErrNotFound) {
+			t.Fatalf("rejected publish must not create an active workflow version, got err=%v", err)
+		}
+	})
+}
+
+func TestJiraJSMEditor_RevertRejectsLegacyJiraModeOnServiceDeskWithThreadComments(t *testing.T) {
+	mock := newMockAtlassianServer()
+	srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, mock.transport())
+	ctx := context.Background()
+	user, cookie, csrfTok := seedNamedUser(t, database, sessions, "tc-legacy-sd-revert", false)
+	repo := database.ForUser(user.ID)
+	conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+
+	// Seed and publish older version v1 containing legacy Jira-mode on service_desk ITTEST with thread_comments="1".
+	rev1 := seedIntegrationDraft(t, database, user.ID, "n_legacy", conn.ID, map[string]string{
+		"project_key":     "ITTEST",
+		"issue_type":      "Task",
+		"thread_comments": "1",
+	})
+	ver1, err := repo.PublishDraft(ctx, rev1)
+	if err != nil {
+		t.Fatalf("seed PublishDraft v1: %v", err)
+	}
+
+	// Publish clean v2 targeting Standard Jira software project ZAM.
+	wf2 := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "n_clean",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"n_clean": {
+				ID:    "n_clean",
+				Type:  ir.TypeIntegration,
+				Title: "Clean ZAM Ticket",
+				Integration: &ir.Integration{
+					ConnectionID:    conn.ID,
+					TitleTemplate:   "{{subject}}",
+					MessageTemplate: "{{body_preview}}",
+					Params: map[string]string{
+						"project_key": "ZAM",
+						"issue_type":  "Task",
+					},
+				},
+			},
+		},
+	}
+	raw2, err := ir.Marshal(wf2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev2, err := repo.SaveDraft(ctx, rev1, raw2, "clean v2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ver2, err := repo.PublishDraft(ctx, rev2)
+	if err != nil {
+		t.Fatalf("seed PublishDraft v2: %v", err)
+	}
+
+	activeBefore, err := repo.ActiveVersion(ctx)
+	if err != nil || activeBefore.ID != ver2.ID {
+		t.Fatalf("expected active version v2 (%d), got %+v err=%v", ver2.ID, activeBefore, err)
+	}
+
+	revRec := doUIFormPost(srv, "/workflow/revert", cookie, csrfTok, url.Values{
+		"version_id": {strconv.FormatInt(ver1.ID, 10)},
+	}, true)
+	if revRec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("POST /workflow/revert to legacy Jira-mode service_desk ITTEST with thread_comments=1 status = %d, want 422 (body=%.300q)", revRec.Code, revRec.Body.String())
+	}
+
+	activeAfter, err := repo.ActiveVersion(ctx)
+	if err != nil {
+		t.Fatalf("load active version after rejected revert: %v", err)
+	}
+	if activeAfter.ID != ver2.ID {
+		t.Fatalf("rejected revert must preserve active version v2 (%d), got %d", ver2.ID, activeAfter.ID)
+	}
+}
+
+func TestJiraJSMEditor_PublishRejectsSlackIncludeBodyUnderJiraOnlyPolicy(t *testing.T) {
+	mock := newMockAtlassianServer()
+	jiraOnly := func(providerID string) bool { return providerID == "jira" }
+	srv, database, sessions, _, ks, reg, _ := newTestServerWithBodyPolicy(t, false, jiraOnly, mock.transport())
+	ctx := context.Background()
+	user, cookie, csrfTok := seedNamedUser(t, database, sessions, "pub-slack-body-deny", false)
+	repo := database.ForUser(user.ID)
+
+	slackConn := seedConnectionDirect(t, database, ks, reg, user.ID, "slack", "Alerts Slack", integration.ConnectionInput{
+		URL: config.Secret("https://hooks.slack.com/triggers/T1/B1/PUBDENY1"),
+	})
+
+	wf := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "n_and",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"n_and": {
+				ID:    "n_and",
+				Type:  ir.TypeAnd,
+				Title: "Notify & File",
+				And: &ir.And{Branches: []ir.AndBranch{
+					{ID: "b1", Label: "Notify Slack", NextID: "n_slack"},
+					{ID: "b2", Label: "File mail", NextID: "n_act"},
+				}},
+			},
+			"n_slack": {
+				ID:    "n_slack",
+				Type:  ir.TypeIntegration,
+				Title: "Post Slack with disallowed body",
+				Integration: &ir.Integration{
+					ConnectionID:    slackConn.ID,
+					TitleTemplate:   "{{subject}}",
+					MessageTemplate: "{{body_preview}}",
+					IncludeBody:     true,
+				},
+			},
+			"n_act": {
+				ID:     "n_act",
+				Type:   ir.TypeAction,
+				Title:  "Keep in Inbox",
+				Action: &ir.Action{Placement: ir.PlacementKeepInbox},
+			},
+		},
+	}
+	rawIR, err := ir.Marshal(wf)
+	if err != nil {
+		t.Fatalf("marshal draft: %v", err)
+	}
+	rev, err := repo.SaveDraft(ctx, 0, rawIR, "seed slack include_body draft")
+	if err != nil {
+		t.Fatalf("save draft: %v", err)
+	}
+
+	pubRec := doUIFormPost(srv, "/workflow/publish", cookie, csrfTok, url.Values{
+		"draft_revision": {strconv.FormatInt(rev, 10)},
+	}, true)
+	if pubRec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("POST /workflow/publish on Slack node with IncludeBody=true under jira-only AllowsBody status = %d, want 422 (body=%.300q)", pubRec.Code, pubRec.Body.String())
+	}
+	if _, err := repo.ActiveVersion(ctx); !errors.Is(err, db.ErrNotFound) {
+		t.Fatalf("rejected publish must not create an active workflow version, got err=%v", err)
+	}
+}
+
+func TestJiraJSMEditor_SwitchFromJiraToSlackSucceedsWithOOBBodyOptRemovalWhenRateLimited(t *testing.T) {
+	mock := newMockAtlassianServer()
+	jiraOnly := func(providerID string) bool { return providerID == "jira" }
+	srv, database, sessions, _, ks, reg, _ := newTestServerWithBodyPolicy(t, false, jiraOnly, mock.transport())
+	user, cookie, _ := seedNamedUser(t, database, sessions, "rl-switch-slack", false)
+
+	jiraConn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+	slackConn := seedConnectionDirect(t, database, ks, reg, user.ID, "slack", "Alerts Slack", integration.ConnectionInput{
+		URL: config.Secret("https://hooks.slack.com/triggers/T1/B1/RLSLACK1"),
+	})
+	seedIntegrationDraft(t, database, user.ID, "n_int", jiraConn.ID, map[string]string{
+		"project_key": "ZAM",
+		"issue_type":  "Task",
+	})
+
+	// Exhaust the user's Jira picker rate limit.
+	rateLimited := false
+	jiraPath := "/integrations/jira-editor?node_id=n_int&connection_id=" + url.QueryEscape(jiraConn.ID) + "&param_project_key=ZAM"
+	for i := 0; i < 60; i++ {
+		rec := doUIRequest(srv, http.MethodGet, jiraPath, cookie, "", map[string]string{"HX-Request": "true"})
+		if rec.Code == http.StatusTooManyRequests {
+			rateLimited = true
+			break
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("burst request %d returned unexpected status %d (body=%.200q)", i, rec.Code, rec.Body.String())
+		}
+	}
+	if !rateLimited {
+		t.Fatal("failed to exhaust Jira picker rate limit within 60 requests")
+	}
+
+	mock.resetCounts()
+
+	// Switching from Jira to Slack while Jira picker rate limit is exhausted must still succeed
+	// with 200 and emit the OOB #body-opt-n_int swap removing the include_body checkbox.
+	switchPath := "/integrations/jira-editor?node_id=n_int&connection_id=" + url.QueryEscape(slackConn.ID) +
+		"&jira_loaded_connection_id=" + url.QueryEscape(jiraConn.ID) +
+		"&param_project_key=ZAM&param_issue_type=Task"
+	rec := doUIRequest(srv, http.MethodGet, switchPath, cookie, "", map[string]string{"HX-Request": "true"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("switching from Jira to Slack while rate-limited status = %d, want 200 (body=%.300q)", rec.Code, rec.Body.String())
+	}
+	if calls := mock.totalMetadataCalls(); calls != 0 {
+		t.Fatalf("switching to Slack made %d upstream Jira calls, want 0", calls)
+	}
+
+	container := assertTargetFittingFragment(t, rec, "n_int")
+	for _, forbidden := range []string{"param_project_key", "param_issue_type", "param_request_type_id", "param_service_desk_id"} {
+		if ctrls := findControlsByName(container, forbidden); len(ctrls) > 0 {
+			t.Fatalf("switching to Slack rendered leftover Jira control %q", forbidden)
+		}
+	}
+
+	doc := parseHTMLDoc(t, rec.Body.String())
+	bodyOpt := elementByID(doc, "body-opt-n_int")
+	if bodyOpt == nil {
+		t.Fatalf("expected OOB #body-opt-n_int element when switching from Jira to Slack, got %.400q", rec.Body.String())
+	}
+	if oob, ok := htmlAttr(bodyOpt, "hx-swap-oob"); !ok || oob != "outerHTML" {
+		t.Fatalf("#body-opt-n_int hx-swap-oob = (%q, %v), want (\"outerHTML\", true)", oob, ok)
+	}
+	if ctrls := findControlsByName(bodyOpt, "include_body"); len(ctrls) != 0 {
+		t.Fatalf("OOB #body-opt-n_int for Slack must remove include_body checkbox, found %d controls", len(ctrls))
+	}
+}
+
+type parsedTraceStep struct {
+	NodeID      string
+	BranchLabel string
+	SureWord    string
+	Reason      string
+}
+
+func extractTraceSteps(t *testing.T, rawHTML string) []parsedTraceStep {
+	t.Helper()
+	doc := parseHTMLDoc(t, rawHTML)
+	var steps []parsedTraceStep
+	walkHTML(doc, func(n *html.Node) {
+		if n.Type != html.ElementNode || n.Data != "li" || !hasHTMLClass(n, "trace-step") {
+			return
+		}
+		nodeID, _ := htmlAttr(n, "data-step-node")
+		step := parsedTraceStep{NodeID: nodeID}
+		walkHTML(n, func(cur *html.Node) {
+			if cur.Type != html.ElementNode {
+				return
+			}
+			switch {
+			case hasHTMLClass(cur, "trace-branch"):
+				step.BranchLabel = nodeText(cur)
+			case hasHTMLClass(cur, "trace-kind"):
+				step.SureWord = nodeText(cur)
+			case hasHTMLClass(cur, "trace-reason"):
+				step.Reason = nodeText(cur)
+			}
+		})
+		steps = append(steps, step)
+	})
+	return steps
+}
+
+type parsedIntegrationPreview struct {
+	FullText string
+	Title    string
+	Message  string
+}
+
+func extractParsedIntegrationPreviews(t *testing.T, rawHTML string) []parsedIntegrationPreview {
+	t.Helper()
+	doc := parseHTMLDoc(t, rawHTML)
+	var out []parsedIntegrationPreview
+	walkHTML(doc, func(n *html.Node) {
+		if n.Type != html.ElementNode || n.Data != "section" || !hasHTMLClass(n, "trace-integrations") {
+			return
+		}
+		walkHTML(n, func(li *html.Node) {
+			if li.Type != html.ElementNode || li.Data != "li" {
+				return
+			}
+			item := parsedIntegrationPreview{FullText: nodeText(li)}
+			for child := li.FirstChild; child != nil; child = child.NextSibling {
+				if child.Type != html.ElementNode || child.Data != "div" {
+					continue
+				}
+				var kind string
+				walkHTML(child, func(span *html.Node) {
+					if kind == "" && span.Type == html.ElementNode && span.Data == "span" && hasHTMLClass(span, "trace-kind") {
+						kind = nodeText(span)
+					}
+				})
+				val := strings.TrimSpace(strings.TrimPrefix(nodeText(child), kind))
+				switch kind {
+				case "Title":
+					item.Title = val
+				case "Message":
+					item.Message = val
+				}
+			}
+			out = append(out, item)
+		})
+	})
+	return out
+}
+
+func TestTestbenchCustomDropSimulateLinkedJiraThreadReply(t *testing.T) {
+	jiraOnly := func(providerID string) bool { return providerID == "jira" }
+
+	seedKnownThreadJiraDraft := func(t *testing.T, repo *db.UserRepo, connID string, nodeID ir.NodeID, nodeTitle string, params map[string]string) {
+		t.Helper()
+		wf := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "r_known",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"r_known": {
+					ID:    "r_known",
+					Type:  ir.TypeRule,
+					Title: "Known Jira thread",
+					Rule: &ir.Rule{
+						Field:     ir.FieldKnownThread,
+						YesNextID: "",
+						NoNextID:  "r_subject",
+					},
+				},
+				"r_subject": {
+					ID:    "r_subject",
+					Type:  ir.TypeRule,
+					Title: "Matches support subject",
+					Rule: &ir.Rule{
+						Field:     ir.FieldSubjectContains,
+						Value:     "VPN",
+						YesNextID: "n_and",
+						NoNextID:  "n_unthreaded",
+					},
+				},
+				"n_and": {
+					ID:    "n_and",
+					Type:  ir.TypeAnd,
+					Title: "Create Ticket & File",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b1", Label: "Create Jira ticket", NextID: nodeID},
+						{ID: "b2", Label: "Keep in Inbox", NextID: "n_act"},
+					}},
+				},
+				nodeID: {
+					ID:    nodeID,
+					Type:  ir.TypeIntegration,
+					Title: nodeTitle,
+					Integration: &ir.Integration{
+						ConnectionID:    connID,
+						TitleTemplate:   "{{subject}}",
+						MessageTemplate: "{{body_preview}}",
+						IncludeBody:     true,
+						Params:          params,
+					},
+				},
+				"n_act": {
+					ID:     "n_act",
+					Type:   ir.TypeAction,
+					Title:  "Keep in Inbox",
+					Action: &ir.Action{Placement: ir.PlacementKeepInbox},
+				},
+				"n_unthreaded": {
+					ID:    "n_unthreaded",
+					Type:  ir.TypeIntegration,
+					Title: "Unthreaded Jira Ticket",
+					Integration: &ir.Integration{
+						ConnectionID:    connID,
+						TitleTemplate:   "{{subject}}",
+						MessageTemplate: "{{body_preview}}",
+						IncludeBody:     true,
+						Params: map[string]string{
+							"project_key": "ALT",
+							"issue_type":  "Story",
+						},
+					},
+				},
+			},
+		}
+		if err := ir.Validate(wf); err != nil {
+			t.Fatalf("seedKnownThreadJiraDraft workflow invalid: %v", err)
+		}
+		rawIR, err := ir.Marshal(wf)
+		if err != nil {
+			t.Fatalf("marshal known_thread jira draft: %v", err)
+		}
+		if _, err := repo.SaveDraft(context.Background(), 0, rawIR, "seed known_thread jira draft"); err != nil {
+			t.Fatalf("save known_thread jira draft: %v", err)
+		}
+	}
+
+	t.Run("board_custom_form_includes_simulate_thread_reply_checkbox", func(t *testing.T) {
+		mock := newMockAtlassianServer()
+		srv, database, sessions, _, _, _, _ := newTestServerWithBodyPolicy(t, false, jiraOnly, mock.transport())
+		_, cookie, _ := seedNamedUser(t, database, sessions, "chute-sim-form", false)
+
+		rec := doUIRequest(srv, http.MethodGet, "/", cookie, "", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET / status = %d, want 200 (body=%.300q)", rec.Code, rec.Body.String())
+		}
+
+		doc := parseHTMLDoc(t, rec.Body.String())
+		form := elementByID(doc, "custom-form")
+		if form == nil {
+			t.Fatal("GET / missing #custom-form")
+		}
+		if !hasHiddenToken(form, "mode", "custom") {
+			t.Fatal("#custom-form missing hidden input mode=custom")
+		}
+		found, checked := isCheckboxChecked(form, "simulate_thread_reply")
+		if !found {
+			t.Fatalf("#custom-form missing checkbox input name=\"simulate_thread_reply\"")
+		}
+		if checked {
+			t.Fatal("#custom-form checkbox simulate_thread_reply must be unchecked by default")
+		}
+		var hasValueOne bool
+		for _, ctrl := range findControlsByName(form, "simulate_thread_reply") {
+			typ, _ := htmlAttr(ctrl, "type")
+			val, _ := htmlAttr(ctrl, "value")
+			if ctrl.Data == "input" && strings.EqualFold(typ, "checkbox") && val == "1" {
+				hasValueOne = true
+			}
+		}
+		if !hasValueOne {
+			t.Fatal("#custom-form checkbox simulate_thread_reply must have value=\"1\"")
+		}
+	})
+
+	t.Run("jsm_threaded_node_simulate_thread_reply", func(t *testing.T) {
+		mock := newMockAtlassianServer()
+		srv, database, sessions, _, ks, reg, rt := newTestServerWithBodyPolicy(t, false, jiraOnly, mock.transport())
+		user, cookie, csrfTok := seedNamedUser(t, database, sessions, "chute-sim-jsm", false)
+		conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+		seedKnownThreadJiraDraft(t, database.ForUser(user.ID), conn.ID, "n_jsm", "Create JSM Helpdesk Ticket", map[string]string{
+			"project_key":       "ITHELP",
+			"service_desk_id":   "2",
+			"request_type_id":   "1",
+			"request_type_name": "Get IT help",
+			"thread_comments":   "1",
+		})
+
+		const customBody = "Follow-up from customer: VPN gateway is still timing out on port 443."
+		rt.reset()
+
+		dropRec := doUIFormPost(srv, "/test/drop", cookie, csrfTok, url.Values{
+			"mode":                  {"custom"},
+			"from_name":             {"Alice Customer"},
+			"from_email":            {"alice@example.com"},
+			"subject":               {"Re: VPN gateway outage"},
+			"body":                  {customBody},
+			"simulate_thread_reply": {"1"},
+		}, true)
+		if dropRec.Code != http.StatusOK {
+			t.Fatalf("POST /test/drop (JSM simulate_thread_reply=1) status = %d, want 200 (body=%.300q)", dropRec.Code, dropRec.Body.String())
+		}
+		if rt.callCount() != 0 {
+			t.Fatalf("test drop must make 0 outbound HTTP calls, got %d", rt.callCount())
+		}
+
+		bodyHTML := dropRec.Body.String()
+		steps := extractTraceSteps(t, bodyHTML)
+		var sawKnownThreadYes, sawFollowThreadJSM, sawUnthreaded bool
+		for _, st := range steps {
+			if st.NodeID == "r_known" && st.BranchLabel == "Yes" {
+				sawKnownThreadYes = true
+			}
+			if st.NodeID == "n_jsm" && st.BranchLabel == "Follow thread" {
+				sawFollowThreadJSM = true
+			}
+			if st.NodeID == "n_unthreaded" {
+				sawUnthreaded = true
+			}
+		}
+		if !sawKnownThreadYes {
+			t.Errorf("expected known_thread rule r_known to match (BranchLabel=\"Yes\") when simulate_thread_reply=1; got steps=%+v", steps)
+		}
+		if !sawFollowThreadJSM {
+			t.Errorf("expected followThread step for threaded JSM node n_jsm (BranchLabel=\"Follow thread\"); got steps=%+v", steps)
+		}
+		if sawUnthreaded {
+			t.Errorf("simulate_thread_reply=1 must not replay non-threaded Jira node n_unthreaded; got steps=%+v", steps)
+		}
+
+		previews := extractParsedIntegrationPreviews(t, bodyHTML)
+		if len(previews) != 1 {
+			t.Fatalf("expected 1 integration preview for threaded JSM node, got %d: %+v", len(previews), previews)
+		}
+		p := previews[0]
+		if !strings.Contains(p.Title, "Internal note on existing Jira issue") {
+			t.Errorf("JSM linked-thread reply preview Title must contain %q; got Title=%q (full=%q)", "Internal note on existing Jira issue", p.Title, p.FullText)
+		}
+		if !strings.Contains(p.Message, "Automated email reply imported by Mailchute") {
+			t.Errorf("JSM linked-thread reply preview Message must contain provenance %q; got Message=%q", "Automated email reply imported by Mailchute", p.Message)
+		}
+		if !strings.Contains(p.Message, customBody) {
+			t.Errorf("JSM linked-thread reply preview Message must contain custom email body %q; got Message=%q", customBody, p.Message)
+		}
+	})
+
+	t.Run("standard_jira_threaded_node_simulate_thread_reply", func(t *testing.T) {
+		mock := newMockAtlassianServer()
+		srv, database, sessions, _, ks, reg, rt := newTestServerWithBodyPolicy(t, false, jiraOnly, mock.transport())
+		user, cookie, csrfTok := seedNamedUser(t, database, sessions, "chute-sim-jira", false)
+		conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+		seedKnownThreadJiraDraft(t, database.ForUser(user.ID), conn.ID, "n_jira", "Create Standard Jira Task", map[string]string{
+			"project_key":     "ZAM",
+			"issue_type":      "Task",
+			"thread_comments": "1",
+		})
+
+		const customBody = "Update from engineering: retry fixed VPN staging deploy 42."
+		rt.reset()
+
+		dropRec := doUIFormPost(srv, "/test/drop", cookie, csrfTok, url.Values{
+			"mode":                  {"custom"},
+			"from_name":             {"Bob Engineer"},
+			"from_email":            {"bob@example.com"},
+			"subject":               {"Re: VPN build pipeline failure"},
+			"body":                  {customBody},
+			"simulate_thread_reply": {"1"},
+		}, true)
+		if dropRec.Code != http.StatusOK {
+			t.Fatalf("POST /test/drop (Standard Jira simulate_thread_reply=1) status = %d, want 200 (body=%.300q)", dropRec.Code, dropRec.Body.String())
+		}
+		if rt.callCount() != 0 {
+			t.Fatalf("test drop must make 0 outbound HTTP calls, got %d", rt.callCount())
+		}
+
+		bodyHTML := dropRec.Body.String()
+		steps := extractTraceSteps(t, bodyHTML)
+		var sawKnownThreadYes, sawFollowThreadJira, sawUnthreaded bool
+		for _, st := range steps {
+			if st.NodeID == "r_known" && st.BranchLabel == "Yes" {
+				sawKnownThreadYes = true
+			}
+			if st.NodeID == "n_jira" && st.BranchLabel == "Follow thread" {
+				sawFollowThreadJira = true
+			}
+			if st.NodeID == "n_unthreaded" {
+				sawUnthreaded = true
+			}
+		}
+		if !sawKnownThreadYes {
+			t.Errorf("expected known_thread rule r_known to match (BranchLabel=\"Yes\") when simulate_thread_reply=1; got steps=%+v", steps)
+		}
+		if !sawFollowThreadJira {
+			t.Errorf("expected followThread step for threaded Standard Jira node n_jira (BranchLabel=\"Follow thread\"); got steps=%+v", steps)
+		}
+		if sawUnthreaded {
+			t.Errorf("simulate_thread_reply=1 must not replay non-threaded Jira node n_unthreaded; got steps=%+v", steps)
+		}
+
+		previews := extractParsedIntegrationPreviews(t, bodyHTML)
+		if len(previews) != 1 {
+			t.Fatalf("expected 1 integration preview for threaded Standard Jira node, got %d: %+v", len(previews), previews)
+		}
+		p := previews[0]
+		if !strings.Contains(p.Title, "Comment on existing Jira issue") {
+			t.Errorf("Standard Jira linked-thread reply preview Title must contain %q; got Title=%q (full=%q)", "Comment on existing Jira issue", p.Title, p.FullText)
+		}
+		if strings.Contains(p.Title, "Internal note") {
+			t.Errorf("Standard Jira linked-thread reply preview Title must not mention Internal note; got Title=%q", p.Title)
+		}
+		if !strings.Contains(p.Message, "Automated email reply imported by Mailchute") {
+			t.Errorf("Standard Jira linked-thread reply preview Message must contain provenance %q; got Message=%q", "Automated email reply imported by Mailchute", p.Message)
+		}
+		if !strings.Contains(p.Message, customBody) {
+			t.Errorf("Standard Jira linked-thread reply preview Message must contain custom email body %q; got Message=%q", customBody, p.Message)
+		}
+	})
+
+	t.Run("without_simulate_thread_reply_preserves_normal_issue_create_preview", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			nodeID    ir.NodeID
+			nodeTitle string
+			params    map[string]string
+		}{
+			{
+				name:      "jsm",
+				nodeID:    "n_jsm",
+				nodeTitle: "Create JSM Helpdesk Ticket",
+				params: map[string]string{
+					"project_key":       "ITHELP",
+					"service_desk_id":   "2",
+					"request_type_id":   "1",
+					"request_type_name": "Get IT help",
+					"thread_comments":   "1",
+				},
+			},
+			{
+				name:      "standard_jira",
+				nodeID:    "n_jira",
+				nodeTitle: "Create Standard Jira Task",
+				params: map[string]string{
+					"project_key":     "ZAM",
+					"issue_type":      "Task",
+					"thread_comments": "1",
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				mock := newMockAtlassianServer()
+				srv, database, sessions, _, ks, reg, rt := newTestServerWithBodyPolicy(t, false, jiraOnly, mock.transport())
+				user, cookie, csrfTok := seedNamedUser(t, database, sessions, "chute-nosim-"+tc.name, false)
+				conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+				seedKnownThreadJiraDraft(t, database.ForUser(user.ID), conn.ID, tc.nodeID, tc.nodeTitle, tc.params)
+
+				const customSubject = "Re: VPN gateway outage"
+				const customBody = "Initial report: VPN gateway is timing out on port 443."
+				rt.reset()
+
+				dropRec := doUIFormPost(srv, "/test/drop", cookie, csrfTok, url.Values{
+					"mode":       {"custom"},
+					"from_name":  {"Alice Customer"},
+					"from_email": {"alice@example.com"},
+					"subject":    {customSubject},
+					"body":       {customBody},
+				}, true)
+				if dropRec.Code != http.StatusOK {
+					t.Fatalf("POST /test/drop without simulate_thread_reply status = %d, want 200 (body=%.300q)", dropRec.Code, dropRec.Body.String())
+				}
+				if rt.callCount() != 0 {
+					t.Fatalf("test drop must make 0 outbound HTTP calls, got %d", rt.callCount())
+				}
+
+				bodyHTML := dropRec.Body.String()
+				steps := extractTraceSteps(t, bodyHTML)
+				var sawKnownThreadNo, sawFollowThread bool
+				for _, st := range steps {
+					if st.NodeID == "r_known" && st.BranchLabel == "No" {
+						sawKnownThreadNo = true
+					}
+					if st.BranchLabel == "Follow thread" {
+						sawFollowThread = true
+					}
+				}
+				if !sawKnownThreadNo {
+					t.Fatalf("without simulate_thread_reply, known_thread rule r_known must NOT match (want BranchLabel=\"No\"); got steps=%+v", steps)
+				}
+				if sawFollowThread {
+					t.Fatalf("without simulate_thread_reply, trace must not contain Follow thread step; got steps=%+v", steps)
+				}
+
+				previews := extractParsedIntegrationPreviews(t, bodyHTML)
+				if len(previews) != 1 {
+					t.Fatalf("expected 1 normal issue-create integration preview, got %d: %+v", len(previews), previews)
+				}
+				p := previews[0]
+				if !strings.Contains(p.Title, customSubject) {
+					t.Fatalf("normal issue-create preview Title must expand subject %q; got Title=%q", customSubject, p.Title)
+				}
+				if strings.Contains(p.Title, "Internal note on existing Jira issue") || strings.Contains(p.Title, "Comment on existing Jira issue") {
+					t.Fatalf("without simulate_thread_reply, preview Title must not render reply title; got Title=%q", p.Title)
+				}
+				if strings.Contains(p.Message, "Automated email reply imported by Mailchute") {
+					t.Fatalf("without simulate_thread_reply, preview Message must not render reply provenance; got Message=%q", p.Message)
+				}
+				if !strings.Contains(p.Message, customBody) {
+					t.Fatalf("normal issue-create preview Message must include email body %q; got Message=%q", customBody, p.Message)
+				}
+			})
+		}
+	})
+}
+
+func TestJiraJSMEditor_SavePreservesMoreThan32JSMCheckboxValuesAndSubsequentFields(t *testing.T) {
+	buildBigJSMMock := func(t *testing.T) (*mockAtlassianServer, []string) {
+		t.Helper()
+		mock := newMockAtlassianServer()
+		mock.setSpaces([]mockAtlassianSpace{
+			{Key: "BIGJSM", Name: "Big Component Desk", ProjectTypeKey: "service_desk", ServiceDeskID: "88"},
+		})
+		mock.setCustomRequestTypes("88", []map[string]string{
+			{"id": "880", "serviceDeskId": "88", "name": "Bulk Component Request", "description": "Select many components"},
+		})
+
+		validComponents := make([]map[string]any, 40)
+		for i := 0; i < 40; i++ {
+			id := fmt.Sprintf("c%d", i+1)
+			validComponents[i] = map[string]any{
+				"value":    id,
+				"label":    fmt.Sprintf("Component %d", i+1),
+				"children": []any{},
+			}
+		}
+		fieldsBody, err := json.Marshal(map[string]any{
+			"requestTypeFields": []map[string]any{
+				{
+					"fieldId":       "summary",
+					"name":          "Summary",
+					"required":      true,
+					"visible":       true,
+					"validValues":   []any{},
+					"defaultValues": []any{},
+					"jiraSchema":    map[string]any{"type": "string", "system": "summary"},
+				},
+				{
+					"fieldId":       "description",
+					"name":          "Description",
+					"required":      false,
+					"visible":       true,
+					"validValues":   []any{},
+					"defaultValues": []any{},
+					"jiraSchema":    map[string]any{"type": "string", "system": "description"},
+				},
+				{
+					"fieldId":       "components",
+					"name":          "Components",
+					"required":      true,
+					"visible":       true,
+					"validValues":   validComponents,
+					"defaultValues": []any{},
+					"jiraSchema":    map[string]any{"type": "array", "items": "component", "system": "components"},
+				},
+				{
+					"fieldId":  "customfield_10999",
+					"name":     "Priority Tier",
+					"required": true,
+					"visible":  true,
+					"validValues": []map[string]any{
+						{"value": "opt1", "label": "Tier One", "children": []any{}},
+						{"value": "opt2", "label": "Tier Two", "children": []any{}},
+					},
+					"defaultValues": []any{},
+					"jiraSchema": map[string]any{
+						"type":     "option",
+						"custom":   "com.atlassian.jira.plugin.system.customfieldtypes:select",
+						"customId": 10999,
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal big JSM request type fields: %v", err)
+		}
+		mock.setCustomRequestTypeFields("88", "880", string(fieldsBody))
+
+		checked35 := make([]string, 35)
+		for i := 0; i < 35; i++ {
+			checked35[i] = fmt.Sprintf("c%d", i+1)
+		}
+		return mock, checked35
+	}
+
+	t.Run("save_preserves_35_checkbox_values_and_subsequent_required_option", func(t *testing.T) {
+		mock, checked35 := buildBigJSMMock(t)
+		srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, mock.transport())
+		user, cookie, csrfTok := seedNamedUser(t, database, sessions, "sr01-save-35", false)
+		conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+		rev := seedIntegrationDraft(t, database, user.ID, "n_int", conn.ID, nil)
+
+		vals := url.Values{
+			"draft_revision":                  {strconv.FormatInt(rev, 10)},
+			"title":                           {"Bulk Component Request"},
+			"connection_id":                   {conn.ID},
+			"title_template":                  {"{{subject}}"},
+			"message_template":                {"{{body_preview}}"},
+			"param_project_key":               {"BIGJSM"},
+			"param_service_desk_id":           {"88"},
+			"param_request_type_id":           {"880"},
+			"param_mode":                      {"jsm"},
+			"jsm_rendered_field_ids":          {"components,customfield_10999"},
+			"jsm_field_val_components":        checked35,
+			"jsm_field_val_customfield_10999": {"opt1"},
+		}
+		saveRec := doUIFormPost(srv, "/draft/nodes/n_int", cookie, csrfTok, vals, true)
+		if saveRec.Code != http.StatusOK && saveRec.Code != http.StatusSeeOther {
+			t.Fatalf("POST /draft/nodes/n_int with 35 components + customfield_10999 status = %d, want 200/303 (body=%.400q)", saveRec.Code, saveRec.Body.String())
+		}
+
+		dr, err := database.ForUser(user.ID).Draft(context.Background())
+		if err != nil {
+			t.Fatalf("load draft after save: %v", err)
+		}
+		wf, err := ir.Parse(dr.IRJSON)
+		if err != nil {
+			t.Fatalf("parse draft IR: %v", err)
+		}
+		payload, err := integration.ParseJSMFieldPayload(wf.Nodes["n_int"].Integration.Params["jsm_fields"])
+		if err != nil {
+			t.Fatalf("ParseJSMFieldPayload: %v (raw=%q)", err, wf.Nodes["n_int"].Integration.Params["jsm_fields"])
+		}
+		byID := make(map[string]integration.JSMFieldEntry, len(payload.Fields))
+		for _, f := range payload.Fields {
+			byID[f.ID] = f
+		}
+		compEntry, ok := byID["components"]
+		if !ok {
+			t.Fatalf("persisted jsm_fields missing components entry: %+v", payload.Fields)
+		}
+		if compEntry.Kind != string(integration.JSMFieldArrayID) {
+			t.Fatalf("components Kind = %q, want %q", compEntry.Kind, integration.JSMFieldArrayID)
+		}
+		if len(compEntry.Values) != 35 {
+			t.Fatalf("persisted components values len = %d, want 35 (values=%v)", len(compEntry.Values), compEntry.Values)
+		}
+		for i, want := range checked35 {
+			if compEntry.Values[i] != want {
+				t.Fatalf("persisted components[%d] = %q, want %q", i, compEntry.Values[i], want)
+			}
+		}
+		optEntry, ok := byID["customfield_10999"]
+		if !ok {
+			t.Fatalf("persisted jsm_fields missing subsequent field customfield_10999: %+v", payload.Fields)
+		}
+		if optEntry.Kind != string(integration.JSMFieldOption) || optEntry.Value != "opt1" {
+			t.Fatalf("persisted customfield_10999 = %+v, want Kind=%q Value=%q", optEntry, integration.JSMFieldOption, "opt1")
+		}
+	})
+
+	t.Run("get_jira_editor_refresh_preserves_35_checkbox_values_and_subsequent_option", func(t *testing.T) {
+		mock, checked35 := buildBigJSMMock(t)
+		srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, mock.transport())
+		user, cookie, _ := seedNamedUser(t, database, sessions, "sr01-get-35", false)
+		conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+		seedIntegrationDraft(t, database, user.ID, "n_int", conn.ID, nil)
+
+		q := url.Values{
+			"node_id":                         {"n_int"},
+			"connection_id":                   {conn.ID},
+			"param_project_key":               {"BIGJSM"},
+			"param_service_desk_id":           {"88"},
+			"param_request_type_id":           {"880"},
+			"param_mode":                      {"jsm"},
+			"jsm_field_val_components":        checked35,
+			"jsm_field_val_customfield_10999": {"opt1"},
+		}
+		rec := doUIRequest(srv, http.MethodGet, "/integrations/jira-editor?"+q.Encode(), cookie, "", map[string]string{"HX-Request": "true"})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /integrations/jira-editor with 35 components + customfield_10999 status = %d, want 200 (body=%.300q)", rec.Code, rec.Body.String())
+		}
+
+		container := assertTargetFittingFragment(t, rec, "n_int")
+		compCtrls := findControlsByName(container, "jsm_field_val_components")
+		if len(compCtrls) != 40 {
+			t.Fatalf("expected 40 components checkboxes, got %d", len(compCtrls))
+		}
+		wantChecked := make(map[string]bool, len(checked35))
+		for _, v := range checked35 {
+			wantChecked[v] = true
+		}
+		checkedCount := 0
+		for _, c := range compCtrls {
+			val, _ := htmlAttr(c, "value")
+			_, isChecked := htmlAttr(c, "checked")
+			if wantChecked[val] && !isChecked {
+				t.Errorf("GET /integrations/jira-editor dropped checked state for component %q", val)
+			}
+			if !wantChecked[val] && isChecked {
+				t.Errorf("GET /integrations/jira-editor unexpectedly checked component %q", val)
+			}
+			if isChecked {
+				checkedCount++
+			}
+		}
+		if checkedCount != 35 {
+			t.Fatalf("GET /integrations/jira-editor preserved %d checked components, want 35", checkedCount)
+		}
+
+		optCtrls := findControlsByName(container, "jsm_field_val_customfield_10999")
+		if len(optCtrls) != 1 || optCtrls[0].Data != "select" {
+			t.Fatalf("expected <select name=\"jsm_field_val_customfield_10999\">, got %d controls", len(optCtrls))
+		}
+		var opt1Selected, opt2Selected bool
+		for _, opt := range parseSelectOptions(optCtrls[0]) {
+			if opt.Value == "opt1" {
+				opt1Selected = opt.Selected
+			}
+			if opt.Value == "opt2" {
+				opt2Selected = opt.Selected
+			}
+		}
+		if !opt1Selected || opt2Selected {
+			t.Fatalf("GET /integrations/jira-editor customfield_10999 selection = (opt1=%v, opt2=%v), want (true, false)", opt1Selected, opt2Selected)
+		}
+	})
+}
+
+func TestJiraJSMEditor_PublishAndRevertOutageAndRollbackSafety(t *testing.T) {
+	t.Run("publish_allows_standard_jira_thread_comments_when_jira_metadata_unavailable", func(t *testing.T) {
+		ctx := context.Background()
+
+		// Outage (HTTP 503): publishing a standard Jira node with thread_comments=1 must succeed.
+		mockOutage := newMockAtlassianServer()
+		mockOutage.setProjectSearchStatus(http.StatusServiceUnavailable)
+		mockOutage.setServiceDeskStatus(http.StatusServiceUnavailable)
+		srvOutage, dbOutage, sessOutage, _, ksOutage, regOutage, _ := newTestServerWithIntegration(t, false, false, mockOutage.transport())
+		userOutage, cookieOutage, csrfOutage := seedNamedUser(t, dbOutage, sessOutage, "sr05-pub-503", false)
+		connOutage := seedJiraConnection(t, dbOutage, ksOutage, regOutage, userOutage.ID, "Nucleix Jira", "nucleix.atlassian.net")
+		revOutage := seedIntegrationDraft(t, dbOutage, userOutage.ID, "n_ops", connOutage.ID, map[string]string{
+			"project_key":     "OPS",
+			"issue_type":      "Task",
+			"thread_comments": "1",
+		})
+
+		pubRec := doUIFormPost(srvOutage, "/workflow/publish", cookieOutage, csrfOutage, url.Values{
+			"draft_revision": {strconv.FormatInt(revOutage, 10)},
+		}, true)
+		if pubRec.Code != http.StatusOK && pubRec.Code != http.StatusSeeOther {
+			t.Fatalf("POST /workflow/publish during Jira metadata 503 status = %d, want 200/303 (body=%.400q)", pubRec.Code, pubRec.Body.String())
+		}
+		ver, err := dbOutage.ForUser(userOutage.ID).ActiveVersion(ctx)
+		if err != nil {
+			t.Fatalf("expected active workflow version after publish during 503 outage, got err=%v", err)
+		}
+		if ver.VersionNum != 1 {
+			t.Fatalf("active version num = %d, want 1", ver.VersionNum)
+		}
+
+		// Confirmed service_desk (HTTP 200): legacy Jira mode with thread_comments=1 must still return 422.
+		mockSD := newMockAtlassianServer()
+		srvSD, dbSD, sessSD, _, ksSD, regSD, _ := newTestServerWithIntegration(t, false, false, mockSD.transport())
+		userSD, cookieSD, csrfSD := seedNamedUser(t, dbSD, sessSD, "sr05-pub-sd", false)
+		connSD := seedJiraConnection(t, dbSD, ksSD, regSD, userSD.ID, "Nucleix Jira", "nucleix.atlassian.net")
+		revSD := seedIntegrationDraft(t, dbSD, userSD.ID, "n_sd", connSD.ID, map[string]string{
+			"project_key":     "ITTEST",
+			"issue_type":      "Task",
+			"thread_comments": "1",
+		})
+
+		pubRecSD := doUIFormPost(srvSD, "/workflow/publish", cookieSD, csrfSD, url.Values{
+			"draft_revision": {strconv.FormatInt(revSD, 10)},
+		}, true)
+		if pubRecSD.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("POST /workflow/publish on confirmed service_desk ITTEST with thread_comments=1 status = %d, want 422 (body=%.300q)", pubRecSD.Code, pubRecSD.Body.String())
+		}
+		if _, err := dbSD.ForUser(userSD.ID).ActiveVersion(ctx); !errors.Is(err, db.ErrNotFound) {
+			t.Fatalf("rejected service_desk publish must not activate a version, got err=%v", err)
+		}
+	})
+
+	t.Run("revert_allows_previous_version_despite_disallowed_include_body_or_jira_outage", func(t *testing.T) {
+		ctx := context.Background()
+		mock := newMockAtlassianServer()
+		mock.setSpaces([]mockAtlassianSpace{
+			{Key: "OPS", Name: "Operations", ProjectTypeKey: "software"},
+			{Key: "ITTEST", Name: "IT Test Desk", ProjectTypeKey: "service_desk", ServiceDeskID: "77"},
+		})
+
+		var allowJiraBody atomic.Bool
+		allowJiraBody.Store(true)
+		srv, database, sessions, _, ks, reg, _ := newTestServerWithBodyPolicy(
+			t,
+			false,
+			func(providerID string) bool { return providerID == "jira" && allowJiraBody.Load() },
+			mock.transport(),
+		)
+
+		var clockMu sync.Mutex
+		now := time.Date(2026, 12, 22, 6, 0, 0, 0, time.UTC)
+		srv.now = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		advance := func(d time.Duration) {
+			clockMu.Lock()
+			now = now.Add(d)
+			clockMu.Unlock()
+		}
+
+		user, cookie, csrfTok := seedNamedUser(t, database, sessions, "sr05-revert-rollback", false)
+		repo := database.ForUser(user.ID)
+		conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+
+		// Save and publish v1 with IncludeBody=true and thread_comments=1 while AllowsBody("jira")==true.
+		wf1 := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "n_and",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"n_and": {
+					ID:    "n_and",
+					Type:  ir.TypeAnd,
+					Title: "Notify & File",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b1", Label: "Create Jira ticket", NextID: "n_ops"},
+						{ID: "b2", Label: "File mail", NextID: "n_act"},
+					}},
+				},
+				"n_ops": {
+					ID:    "n_ops",
+					Type:  ir.TypeIntegration,
+					Title: "OPS Ticket v1",
+					Integration: &ir.Integration{
+						ConnectionID:    conn.ID,
+						TitleTemplate:   "{{subject}}",
+						MessageTemplate: "{{body}}",
+						IncludeBody:     true,
+						Params: map[string]string{
+							"project_key":     "OPS",
+							"issue_type":      "Task",
+							"thread_comments": "1",
+						},
+					},
+				},
+				"n_act": {
+					ID:     "n_act",
+					Type:   ir.TypeAction,
+					Title:  "Keep in Inbox",
+					Action: &ir.Action{Placement: ir.PlacementKeepInbox},
+				},
+			},
+		}
+		raw1, err := ir.Marshal(wf1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rev1, err := repo.SaveDraft(ctx, 0, raw1, "seed v1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub1 := doUIFormPost(srv, "/workflow/publish", cookie, csrfTok, url.Values{
+			"draft_revision": {strconv.FormatInt(rev1, 10)},
+		}, true)
+		if pub1.Code != http.StatusOK && pub1.Code != http.StatusSeeOther {
+			t.Fatalf("publish v1 status = %d, want 200/303 (body=%.300q)", pub1.Code, pub1.Body.String())
+		}
+		ver1, err := repo.ActiveVersion(ctx)
+		if err != nil {
+			t.Fatalf("load active v1: %v", err)
+		}
+
+		// Save and publish v2 without IncludeBody or thread_comments.
+		wf2 := wf1.Clone()
+		wf2.Nodes["n_ops"].Title = "OPS Ticket v2"
+		wf2.Nodes["n_ops"].Integration.IncludeBody = false
+		wf2.Nodes["n_ops"].Integration.MessageTemplate = "{{body_preview}}"
+		wf2.Nodes["n_ops"].Integration.Params = map[string]string{
+			"project_key": "OPS",
+			"issue_type":  "Task",
+		}
+		raw2, err := ir.Marshal(wf2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rev2, err := repo.SaveDraft(ctx, rev1, raw2, "seed v2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub2 := doUIFormPost(srv, "/workflow/publish", cookie, csrfTok, url.Values{
+			"draft_revision": {strconv.FormatInt(rev2, 10)},
+		}, true)
+		if pub2.Code != http.StatusOK && pub2.Code != http.StatusSeeOther {
+			t.Fatalf("publish v2 status = %d, want 200/303 (body=%.300q)", pub2.Code, pub2.Body.String())
+		}
+		ver2, err := repo.ActiveVersion(ctx)
+		if err != nil || ver2.ID == ver1.ID {
+			t.Fatalf("expected active v2 != v1 (%d), got %+v err=%v", ver1.ID, ver2, err)
+		}
+
+		// Flip AllowsBody("jira") to false, expire Jira metadata cache, and simulate Jira 503 outage.
+		allowJiraBody.Store(false)
+		advance(2 * time.Minute)
+		mock.setProjectSearchStatus(http.StatusServiceUnavailable)
+		mock.setServiceDeskStatus(http.StatusServiceUnavailable)
+
+		revRec := doUIFormPost(srv, "/workflow/revert", cookie, csrfTok, url.Values{
+			"version_id": {strconv.FormatInt(ver1.ID, 10)},
+		}, true)
+		if revRec.Code != http.StatusOK && revRec.Code != http.StatusSeeOther {
+			t.Fatalf("POST /workflow/revert to v1 under disallowed IncludeBody + Jira 503 status = %d, want 200/303 (body=%.400q)", revRec.Code, revRec.Body.String())
+		}
+		activeAfter, err := repo.ActiveVersion(ctx)
+		if err != nil {
+			t.Fatalf("load active version after revert: %v", err)
+		}
+		if activeAfter.ID != ver1.ID {
+			t.Fatalf("revert active version ID = %d, want v1 (%d)", activeAfter.ID, ver1.ID)
+		}
+	})
+
+	t.Run("save_allows_unchanged_standard_jira_thread_comments_during_outage_but_blocks_new_enable", func(t *testing.T) {
+		ctx := context.Background()
+		mock := newMockAtlassianServer()
+		mock.setProjectSearchStatus(http.StatusServiceUnavailable)
+		mock.setServiceDeskStatus(http.StatusServiceUnavailable)
+		srv, database, sessions, _, ks, reg, _ := newTestServerWithIntegration(t, false, false, mock.transport())
+
+		// 1. Existing draft with project_key=OPS, thread_comments=1: unrelated title edit during 503 outage succeeds.
+		user1, cookie1, csrf1 := seedNamedUser(t, database, sessions, "sr05-save-unchanged", false)
+		conn1 := seedJiraConnection(t, database, ks, reg, user1.ID, "Nucleix Jira", "nucleix.atlassian.net")
+		rev1 := seedIntegrationDraft(t, database, user1.ID, "n_int", conn1.ID, map[string]string{
+			"project_key":     "OPS",
+			"issue_type":      "Task",
+			"thread_comments": "1",
+		})
+
+		editRec := doUIFormPost(srv, "/draft/nodes/n_int", cookie1, csrf1, url.Values{
+			"draft_revision":                {strconv.FormatInt(rev1, 10)},
+			"title":                         {"Renamed OPS Ticket"},
+			"connection_id":                 {conn1.ID},
+			"title_template":                {"{{subject}}"},
+			"message_template":              {"{{body_preview}}"},
+			"param_project_key":             {"OPS"},
+			"param_issue_type":              {"Task"},
+			"param_thread_comments_present": {"1"},
+			"param_thread_comments":         {"1"},
+		}, true)
+		if editRec.Code != http.StatusOK && editRec.Code != http.StatusSeeOther {
+			t.Fatalf("editing unrelated title on unchanged OPS+thread_comments=1 during 503 outage status = %d, want 200/303 (body=%.400q)", editRec.Code, editRec.Body.String())
+		}
+		dr1, err := database.ForUser(user1.ID).Draft(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dr1.Revision != rev1+1 {
+			t.Fatalf("draft revision after unchanged save = %d, want %d", dr1.Revision, rev1+1)
+		}
+		wf1, err := ir.Parse(dr1.IRJSON)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wf1.Nodes["n_int"].Title != "Renamed OPS Ticket" ||
+			wf1.Nodes["n_int"].Integration.Params["project_key"] != "OPS" ||
+			wf1.Nodes["n_int"].Integration.Params["thread_comments"] != "1" {
+			t.Fatalf("unexpected persisted node after unchanged title edit: title=%q params=%+v", wf1.Nodes["n_int"].Title, wf1.Nodes["n_int"].Integration.Params)
+		}
+
+		// 2. Changing project_key from OPS to NEW with thread_comments=1 during 503 outage must return 422.
+		chgRec := doUIFormPost(srv, "/draft/nodes/n_int", cookie1, csrf1, url.Values{
+			"draft_revision":                {strconv.FormatInt(dr1.Revision, 10)},
+			"title":                         {"Moved to NEW Project"},
+			"connection_id":                 {conn1.ID},
+			"title_template":                {"{{subject}}"},
+			"message_template":              {"{{body_preview}}"},
+			"param_project_key":             {"NEW"},
+			"param_issue_type":              {"Task"},
+			"param_thread_comments_present": {"1"},
+			"param_thread_comments":         {"1"},
+		}, true)
+		if chgRec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("changing project_key OPS->NEW with thread_comments=1 during 503 outage status = %d, want 422 (body=%.300q)", chgRec.Code, chgRec.Body.String())
+		}
+		dr1After, _ := database.ForUser(user1.ID).Draft(ctx)
+		if dr1After.Revision != dr1.Revision {
+			t.Fatalf("rejected project_key change during 503 must not bump revision: got %d, want %d", dr1After.Revision, dr1.Revision)
+		}
+
+		// 3. Enabling thread_comments=1 for the first time on OPS during 503 outage must return 422.
+		user2, cookie2, csrf2 := seedNamedUser(t, database, sessions, "sr05-save-new-enable", false)
+		conn2 := seedJiraConnection(t, database, ks, reg, user2.ID, "Nucleix Jira", "nucleix.atlassian.net")
+		rev2 := seedIntegrationDraft(t, database, user2.ID, "n_first", conn2.ID, map[string]string{
+			"project_key": "OPS",
+			"issue_type":  "Task",
+		})
+
+		enRec := doUIFormPost(srv, "/draft/nodes/n_first", cookie2, csrf2, url.Values{
+			"draft_revision":                {strconv.FormatInt(rev2, 10)},
+			"title":                         {"First Enable OPS Threaded"},
+			"connection_id":                 {conn2.ID},
+			"title_template":                {"{{subject}}"},
+			"message_template":              {"{{body_preview}}"},
+			"param_project_key":             {"OPS"},
+			"param_issue_type":              {"Task"},
+			"param_thread_comments_present": {"1"},
+			"param_thread_comments":         {"1"},
+		}, true)
+		if enRec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("enabling thread_comments=1 for first time during 503 outage status = %d, want 422 (body=%.300q)", enRec.Code, enRec.Body.String())
+		}
+		dr2After, _ := database.ForUser(user2.ID).Draft(ctx)
+		if dr2After.Revision != rev2 {
+			t.Fatalf("rejected first-time thread_comments enable during 503 must not bump revision: got %d, want %d", dr2After.Revision, rev2)
+		}
+	})
+}
+
+func TestJiraJSMEditor_SwitchBetweenTwoJiraConnectionsPreservesUncheckedIncludeBody(t *testing.T) {
+	jiraOnly := func(providerID string) bool { return providerID == "jira" }
+
+	t.Run("jira_to_jira_preserves_unchecked_include_body", func(t *testing.T) {
+		mock := newMockAtlassianServer()
+		mock.setHostSpaces("site-a.atlassian.net", []mockAtlassianSpace{
+			{Key: "ZAM", Name: "Site A Jira", ProjectTypeKey: "software"},
+		})
+		mock.setHostSpaces("site-b.atlassian.net", []mockAtlassianSpace{
+			{Key: "BETAENG", Name: "Site B Jira", ProjectTypeKey: "software"},
+		})
+		srv, database, sessions, _, ks, reg, _ := newTestServerWithBodyPolicy(t, false, jiraOnly, mock.transport())
+		user, cookie, _ := seedNamedUser(t, database, sessions, "f5-jira-to-jira", false)
+		connA := seedJiraConnection(t, database, ks, reg, user.ID, "Site A Jira", "site-a.atlassian.net")
+		connB := seedJiraConnection(t, database, ks, reg, user.ID, "Site B Jira", "site-b.atlassian.net")
+		seedIntegrationDraft(t, database, user.ID, "n_int", connA.ID, map[string]string{
+			"project_key": "ZAM",
+			"issue_type":  "Task",
+		})
+
+		// Sanity-check the seeded draft explicitly has IncludeBody=false on Jira connection A.
+		dr, err := database.ForUser(user.ID).Draft(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		wf, err := ir.Parse(dr.IRJSON)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wf.Nodes["n_int"].Integration.IncludeBody {
+			t.Fatal("test setup precondition failed: expected saved node on connA to have IncludeBody=false")
+		}
+
+		path := "/integrations/jira-editor?node_id=n_int&connection_id=" + url.QueryEscape(connB.ID)
+		rec := doUIRequest(srv, http.MethodGet, path, cookie, "", map[string]string{"HX-Request": "true"})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200 (body=%.300q)", path, rec.Code, rec.Body.String())
+		}
+
+		doc := parseHTMLDoc(t, rec.Body.String())
+		bodyOpt := elementByID(doc, "body-opt-n_int")
+		if bodyOpt == nil {
+			t.Fatalf("expected OOB #body-opt-n_int element when switching Jira A -> Jira B, got %.400q", rec.Body.String())
+		}
+		if oob, ok := htmlAttr(bodyOpt, "hx-swap-oob"); !ok || oob != "outerHTML" {
+			t.Fatalf("#body-opt-n_int hx-swap-oob = (%q, %v), want (\"outerHTML\", true)", oob, ok)
+		}
+		found, checked := isCheckboxChecked(bodyOpt, "include_body")
+		if !found {
+			t.Fatalf("OOB #body-opt-n_int must include checkbox name=\"include_body\", got %.400q", rec.Body.String())
+		}
+		if checked {
+			t.Fatalf("switching Jira A (IncludeBody=false) -> Jira B must preserve unchecked include_body checkbox, got checked")
+		}
+	})
+
+	t.Run("slack_to_jira_when_rate_limited_still_emits_oob_body_opt", func(t *testing.T) {
+		mock := newMockAtlassianServer()
+		srv, database, sessions, _, ks, reg, _ := newTestServerWithBodyPolicy(t, false, jiraOnly, mock.transport())
+		user, cookie, _ := seedNamedUser(t, database, sessions, "f5-rl-slack-to-jira", false)
+		slackConn := seedConnectionDirect(t, database, ks, reg, user.ID, "slack", "Alerts Slack", integration.ConnectionInput{
+			URL: config.Secret("https://hooks.slack.com/triggers/T1/B1/RL2JIRA1"),
+		})
+		jiraConn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+		seedIntegrationDraft(t, database, user.ID, "n_int", slackConn.ID, nil)
+
+		// Exhaust the user's Jira picker rate limit.
+		rateLimited := false
+		burstPath := "/integrations/jira-editor?node_id=n_int&connection_id=" + url.QueryEscape(jiraConn.ID) + "&param_project_key=ZAM"
+		for i := 0; i < 60; i++ {
+			rec := doUIRequest(srv, http.MethodGet, burstPath, cookie, "", map[string]string{"HX-Request": "true"})
+			if rec.Code == http.StatusTooManyRequests {
+				rateLimited = true
+				break
+			}
+			if rec.Code != http.StatusOK {
+				t.Fatalf("burst request %d returned unexpected status %d (body=%.200q)", i, rec.Code, rec.Body.String())
+			}
+		}
+		if !rateLimited {
+			t.Fatal("failed to exhaust Jira picker rate limit within 60 requests")
+		}
+
+		// Switching Slack -> Jira while rate-limited returns 429 AND still emits OOB #body-opt-n_int.
+		switchPath := "/integrations/jira-editor?node_id=n_int&connection_id=" + url.QueryEscape(jiraConn.ID)
+		rec := doUIRequest(srv, http.MethodGet, switchPath, cookie, "", map[string]string{"HX-Request": "true"})
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("switching Slack -> Jira while rate-limited status = %d, want 429 (body=%.300q)", rec.Code, rec.Body.String())
+		}
+		container := assertTargetFittingFragment(t, rec, "n_int")
+		assertHasErrorNotice(t, container, "rate-limited Slack -> Jira switch")
+
+		doc := parseHTMLDoc(t, rec.Body.String())
+		bodyOpt := elementByID(doc, "body-opt-n_int")
+		if bodyOpt == nil {
+			t.Fatalf("rate-limited 429 Slack -> Jira switch must still emit OOB #body-opt-n_int, got %.400q", rec.Body.String())
+		}
+		if oob, ok := htmlAttr(bodyOpt, "hx-swap-oob"); !ok || oob != "outerHTML" {
+			t.Fatalf("#body-opt-n_int hx-swap-oob = (%q, %v), want (\"outerHTML\", true)", oob, ok)
+		}
+		found, checked := isCheckboxChecked(bodyOpt, "include_body")
+		if !found || !checked {
+			t.Fatalf("rate-limited 429 Slack -> Jira OOB #body-opt-n_int include_body = (found=%v, checked=%v), want (true, true)", found, checked)
+		}
+	})
+}
+
+func newTestServerWithDisableThreadComments(
+	t *testing.T,
+	allowsBody func(providerID string) bool,
+	rt *stubIntegrationTransport,
+	disableThreadComments bool,
+) (*Server, *db.DB, *auth.SessionManager, *stubGraph, *integration.Keystore, *integration.Registry, *stubIntegrationTransport) {
+	t.Helper()
+	baseSrv, database, sessions, sg, ks, reg, rt := newTestServerWithBodyPolicy(t, false, allowsBody, rt)
+	srv, err := NewServer(Config{
+		DB:                    database,
+		Sessions:              sessions,
+		Coach:                 baseSrv.coach,
+		Decider:               baseSrv.decider,
+		StormLimiter:          baseSrv.stormLimiter,
+		Executor:              baseSrv.executor,
+		WebhookHandler:        baseSrv.webhooks,
+		Keystore:              ks,
+		IntegrationClient:     baseSrv.integrationClient,
+		IntegrationRegistry:   reg,
+		AllowsBody:            allowsBody,
+		DisableThreadComments: disableThreadComments,
+		OktaOrigin:            "https://idp.example.com",
+		HooksHost:             "mailchute-hooks.example.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv, database, sessions, sg, ks, reg, rt
+}
+
+func TestJiraJSMEditor_DisableThreadCommentsSurfacedInEditorAndTestChute(t *testing.T) {
+	jiraOnly := func(providerID string) bool { return providerID == "jira" }
+
+	assertThreadCommentsDisabledInEditor := func(t *testing.T, container *html.Node, nodeID, label string) {
+		t.Helper()
+		tcEl := elementByID(container, "jira-tc-"+nodeID)
+		if tcEl == nil {
+			t.Fatalf("%s: missing #jira-tc-%s checkbox inside #jira-editor-%s", label, nodeID, nodeID)
+		}
+		if tcEl.Data != "input" {
+			t.Fatalf("%s: #jira-tc-%s tag = <%s>, want <input>", label, nodeID, tcEl.Data)
+		}
+		if typ, _ := htmlAttr(tcEl, "type"); !strings.EqualFold(typ, "checkbox") {
+			t.Fatalf("%s: #jira-tc-%s type = %q, want checkbox", label, nodeID, typ)
+		}
+		if _, disabled := htmlAttr(tcEl, "disabled"); !disabled {
+			t.Fatalf("%s: #jira-tc-%s checkbox must have disabled attribute when DisableThreadComments=true", label, nodeID)
+		}
+		txt := nonOptionText(container)
+		low := strings.ToLower(txt)
+		if !strings.Contains(low, "disabled") || (!strings.Contains(low, "integration_thread_comments") && !strings.Contains(low, "globally")) {
+			t.Fatalf("%s: expected global disabled notice (INTEGRATION_THREAD_COMMENTS=false / disabled globally) inside #jira-editor-%s, got %q", label, nodeID, txt)
+		}
+	}
+
+	t.Run("jira_editor_and_board_edit_surface_disabled_notice_and_disable_checkbox", func(t *testing.T) {
+		mock := newMockAtlassianServer()
+		srv, database, sessions, _, ks, reg, _ := newTestServerWithDisableThreadComments(t, jiraOnly, mock.transport(), true)
+		user, cookie, _ := seedNamedUser(t, database, sessions, "sr06-editor-disabled", false)
+		conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+		seedIntegrationDraft(t, database, user.ID, "n_int", conn.ID, map[string]string{
+			"project_key":     "ZAM",
+			"issue_type":      "Task",
+			"thread_comments": "1",
+		})
+
+		// Initial board edit GET /?edit=n_int
+		boardRec := doUIRequest(srv, http.MethodGet, "/?edit=n_int", cookie, "", nil)
+		if boardRec.Code != http.StatusOK {
+			t.Fatalf("GET /?edit=n_int status = %d, want 200 (body=%.300q)", boardRec.Code, boardRec.Body.String())
+		}
+		boardDoc := parseHTMLDoc(t, boardRec.Body.String())
+		card := elementByID(boardDoc, "node-n_int")
+		if card == nil {
+			t.Fatal("GET /?edit=n_int missing #node-n_int")
+		}
+		boardSlot := elementByID(card, "jira-editor-n_int")
+		if boardSlot == nil {
+			t.Fatal("GET /?edit=n_int missing #jira-editor-n_int")
+		}
+		assertThreadCommentsDisabledInEditor(t, boardSlot, "n_int", "GET /?edit=n_int")
+
+		// HTMX fragment GET /integrations/jira-editor (standard Jira mode)
+		jiraFragPath := "/integrations/jira-editor?node_id=n_int&connection_id=" + url.QueryEscape(conn.ID) + "&param_project_key=ZAM&param_issue_type=Task"
+		jiraRec := doUIRequest(srv, http.MethodGet, jiraFragPath, cookie, "", map[string]string{"HX-Request": "true"})
+		if jiraRec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200 (body=%.300q)", jiraFragPath, jiraRec.Code, jiraRec.Body.String())
+		}
+		jiraSlot := assertTargetFittingFragment(t, jiraRec, "n_int")
+		assertThreadCommentsDisabledInEditor(t, jiraSlot, "n_int", "GET /integrations/jira-editor (standard Jira)")
+
+		// HTMX fragment GET /integrations/jira-editor (JSM mode)
+		jsmFragPath := "/integrations/jira-editor?node_id=n_int&connection_id=" + url.QueryEscape(conn.ID) + "&param_project_key=ITHELP&param_service_desk_id=2&param_request_type_id=1&param_mode=jsm"
+		jsmRec := doUIRequest(srv, http.MethodGet, jsmFragPath, cookie, "", map[string]string{"HX-Request": "true"})
+		if jsmRec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200 (body=%.300q)", jsmFragPath, jsmRec.Code, jsmRec.Body.String())
+		}
+		jsmSlot := assertTargetFittingFragment(t, jsmRec, "n_int")
+		assertThreadCommentsDisabledInEditor(t, jsmSlot, "n_int", "GET /integrations/jira-editor (JSM)")
+	})
+
+	t.Run("board_custom_form_disables_or_hides_simulate_thread_reply_with_note", func(t *testing.T) {
+		mock := newMockAtlassianServer()
+		srv, database, sessions, _, _, _, _ := newTestServerWithDisableThreadComments(t, jiraOnly, mock.transport(), true)
+		_, cookie, _ := seedNamedUser(t, database, sessions, "sr06-chute-form", false)
+
+		rec := doUIRequest(srv, http.MethodGet, "/", cookie, "", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET / status = %d, want 200 (body=%.300q)", rec.Code, rec.Body.String())
+		}
+		doc := parseHTMLDoc(t, rec.Body.String())
+		form := elementByID(doc, "custom-form")
+		if form == nil {
+			t.Fatal("GET / missing #custom-form")
+		}
+		for _, ctrl := range findControlsByName(form, "simulate_thread_reply") {
+			if _, disabled := htmlAttr(ctrl, "disabled"); !disabled {
+				t.Fatalf("#custom-form simulate_thread_reply control must be disabled or hidden when DisableThreadComments=true")
+			}
+		}
+		formText := nonOptionText(form)
+		low := strings.ToLower(formText)
+		if !strings.Contains(low, "disabled") || (!strings.Contains(low, "thread") && !strings.Contains(low, "integration_thread_comments") && !strings.Contains(low, "globally")) {
+			t.Fatalf("#custom-form must explain that thread comments / reply simulation are disabled when DisableThreadComments=true, got %q", formText)
+		}
+	})
+
+	t.Run("test_drop_ignores_simulate_thread_reply_when_disabled", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			nodeID    ir.NodeID
+			nodeTitle string
+			params    map[string]string
+		}{
+			{
+				name:      "jsm",
+				nodeID:    "n_jsm",
+				nodeTitle: "Create JSM Helpdesk Ticket",
+				params: map[string]string{
+					"project_key":       "ITHELP",
+					"service_desk_id":   "2",
+					"request_type_id":   "1",
+					"request_type_name": "Get IT help",
+					"thread_comments":   "1",
+				},
+			},
+			{
+				name:      "standard_jira",
+				nodeID:    "n_jira",
+				nodeTitle: "Create Standard Jira Task",
+				params: map[string]string{
+					"project_key":     "ZAM",
+					"issue_type":      "Task",
+					"thread_comments": "1",
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				mock := newMockAtlassianServer()
+				srv, database, sessions, _, ks, reg, rt := newTestServerWithDisableThreadComments(t, jiraOnly, mock.transport(), true)
+				user, cookie, csrfTok := seedNamedUser(t, database, sessions, "sr06-drop-"+tc.name, false)
+				conn := seedJiraConnection(t, database, ks, reg, user.ID, "Nucleix Jira", "nucleix.atlassian.net")
+
+				wf := &ir.Workflow{
+					IRVersion: ir.Version,
+					RootID:    "r_known",
+					Nodes: map[ir.NodeID]*ir.Node{
+						"r_known": {
+							ID:    "r_known",
+							Type:  ir.TypeRule,
+							Title: "Known Jira thread",
+							Rule: &ir.Rule{
+								Field:     ir.FieldKnownThread,
+								YesNextID: "",
+								NoNextID:  "r_subject",
+							},
+						},
+						"r_subject": {
+							ID:    "r_subject",
+							Type:  ir.TypeRule,
+							Title: "Matches support subject",
+							Rule: &ir.Rule{
+								Field:     ir.FieldSubjectContains,
+								Value:     "VPN",
+								YesNextID: "n_and",
+								NoNextID:  "",
+							},
+						},
+						"n_and": {
+							ID:    "n_and",
+							Type:  ir.TypeAnd,
+							Title: "Create Ticket & File",
+							And: &ir.And{Branches: []ir.AndBranch{
+								{ID: "b1", Label: "Create Jira ticket", NextID: tc.nodeID},
+								{ID: "b2", Label: "Keep in Inbox", NextID: "n_act"},
+							}},
+						},
+						tc.nodeID: {
+							ID:    tc.nodeID,
+							Type:  ir.TypeIntegration,
+							Title: tc.nodeTitle,
+							Integration: &ir.Integration{
+								ConnectionID:    conn.ID,
+								TitleTemplate:   "{{subject}}",
+								MessageTemplate: "{{body_preview}}",
+								IncludeBody:     true,
+								Params:          tc.params,
+							},
+						},
+						"n_act": {
+							ID:     "n_act",
+							Type:   ir.TypeAction,
+							Title:  "Keep in Inbox",
+							Action: &ir.Action{Placement: ir.PlacementKeepInbox},
+						},
+					},
+				}
+				if err := ir.Validate(wf); err != nil {
+					t.Fatalf("workflow invalid: %v", err)
+				}
+				rawIR, err := ir.Marshal(wf)
+				if err != nil {
+					t.Fatalf("marshal draft: %v", err)
+				}
+				if _, err := database.ForUser(user.ID).SaveDraft(context.Background(), 0, rawIR, "seed sr06 draft"); err != nil {
+					t.Fatalf("save draft: %v", err)
+				}
+
+				const customSubject = "Re: VPN gateway outage"
+				const customBody = "Follow-up from customer while thread comments are globally disabled."
+				rt.reset()
+
+				dropRec := doUIFormPost(srv, "/test/drop", cookie, csrfTok, url.Values{
+					"mode":                  {"custom"},
+					"from_name":             {"Alice Customer"},
+					"from_email":            {"alice@example.com"},
+					"subject":               {customSubject},
+					"body":                  {customBody},
+					"simulate_thread_reply": {"1"},
+				}, true)
+				if dropRec.Code != http.StatusOK {
+					t.Fatalf("POST /test/drop status = %d, want 200 (body=%.300q)", dropRec.Code, dropRec.Body.String())
+				}
+				if rt.callCount() != 0 {
+					t.Fatalf("test drop must make 0 outbound HTTP calls, got %d", rt.callCount())
+				}
+
+				bodyHTML := dropRec.Body.String()
+				steps := extractTraceSteps(t, bodyHTML)
+				var sawKnownThreadYes, sawKnownThreadNo, sawFollowThread bool
+				for _, st := range steps {
+					if st.NodeID == "r_known" && st.BranchLabel == "Yes" {
+						sawKnownThreadYes = true
+					}
+					if st.NodeID == "r_known" && st.BranchLabel == "No" {
+						sawKnownThreadNo = true
+					}
+					if st.BranchLabel == "Follow thread" {
+						sawFollowThread = true
+					}
+				}
+				if sawKnownThreadYes || !sawKnownThreadNo {
+					t.Fatalf("DisableThreadComments=true must NOT trigger known_thread on simulate_thread_reply=1; got steps=%+v", steps)
+				}
+				if sawFollowThread {
+					t.Fatalf("DisableThreadComments=true must NOT emit Follow thread step; got steps=%+v", steps)
+				}
+
+				previews := extractParsedIntegrationPreviews(t, bodyHTML)
+				if len(previews) != 1 {
+					t.Fatalf("expected 1 normal issue-create integration preview, got %d: %+v", len(previews), previews)
+				}
+				p := previews[0]
+				if strings.Contains(p.Title, "Internal note on existing Jira issue") || strings.Contains(p.Title, "Comment on existing Jira issue") {
+					t.Fatalf("DisableThreadComments=true must NOT render comment preview Title; got Title=%q", p.Title)
+				}
+				if !strings.Contains(p.Title, customSubject) {
+					t.Fatalf("expected normal issue-create preview Title containing %q; got Title=%q", customSubject, p.Title)
+				}
+				if strings.Contains(p.Message, "Automated email reply imported by Mailchute") {
+					t.Fatalf("DisableThreadComments=true must NOT render comment reply provenance; got Message=%q", p.Message)
+				}
+			})
+		}
 	})
 }

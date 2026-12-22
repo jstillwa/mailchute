@@ -152,7 +152,9 @@ Copy `config/deploy.example.yml` and `.kamal/secrets.example` to deploy with Kam
 | `INTEGRATION_ENCRYPTION_KEY` | Prod | ephemeral (dev) | Standard base64-encoded 32-byte key for AES-256-GCM encryption of integration credentials and delivery payloads. |
 | `INTEGRATION_WEBHOOK_ALLOWED_HOSTS` | No | `*` (dev) | Comma-separated HTTPS host allowlist (supports `*.example.com`) for generic webhook connections. |
 | `INTEGRATION_BLOCKED_CIDRS` | No | none | Additional comma-separated CIDR prefixes blocked by the outbound integration HTTP client. |
-| `INTEGRATION_ALLOW_BODY` | No | `false` (`true` in dev) | Allow integration steps to send the full email body externally (`true` or `false`). |
+| `INTEGRATION_ALLOW_BODY` | No | `false` (`true` in dev) | Allow all integration steps to send the full email body externally (`true` or `false`). Use `INTEGRATION_ALLOW_BODY_PROVIDERS` to enable body access for specific providers while keeping this `false`. |
+| `INTEGRATION_ALLOW_BODY_PROVIDERS` | No | empty | Comma-separated provider IDs (`webhook`, `slack`, `teams`, `jira`) permitted to send full email bodies when `INTEGRATION_ALLOW_BODY=false`. |
+| `INTEGRATION_THREAD_COMMENTS` | No | `true` | Enable Jira/JSM thread-linked reply comments (`true` or `false`); set `false` as an emergency kill switch. |
 | `ORG_NAME` | No | empty | Optional company label shown on the sign-in page. |
 | `OKTA_ISSUER` | Prod | none | OIDC issuer URL (use the Org server URL for app-level group claims). |
 | `OKTA_CLIENT_ID` | Prod | none | OIDC client ID. |

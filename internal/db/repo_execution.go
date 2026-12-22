@@ -346,11 +346,11 @@ func (r *UserRepo) CompleteIntentWithDecision(ctx context.Context, in CompleteIn
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO integration_deliveries
 				(id, user_id, decision_id, immutable_msg_id, workflow_version_id, node_id, connection_id,
-				payload_ciphertext, status, attempts, next_attempt_at, last_error, external_url, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '', ?, ?)
+				conversation_id, payload_ciphertext, status, attempts, next_attempt_at, last_error, external_url, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '', ?, ?)
 				ON CONFLICT (user_id, immutable_msg_id, workflow_version_id, node_id) DO NOTHING`,
 				delID, r.userID, decisionID, in.ImmutableMsgID, in.WorkflowVersionID, dl.NodeID, dl.ConnectionID,
-				payload, string(status), nowMs, lastErr, nowMs, nowMs); err != nil {
+				dl.ConversationID, payload, string(status), nowMs, lastErr, nowMs, nowMs); err != nil {
 				return err
 			}
 		}

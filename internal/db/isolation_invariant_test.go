@@ -529,6 +529,85 @@ func TestCrossTableForUserIsolation(t *testing.T) {
 		t.Errorf("alice CountUserDeliveriesSince = %d, %v, want 1", sent, err)
 	}
 
+	// 6. integration_thread_links & delivered issue comments cross-user isolation
+	aliceJiraConn, err := aliceRepo.CreateConnection(ctx, db.CreateConnectionInput{
+		Provider:          "jira",
+		Name:              "Alice Jira",
+		ConfigJSON:        []byte(`{"origin":"https://alice.atlassian.net"}`),
+		SecretsCiphertext: []byte("alice-jira-ct"),
+	})
+	if err != nil {
+		t.Fatalf("alice CreateConnection jira: %v", err)
+	}
+	if created, err := aliceRepo.CreateIntent(ctx, db.Intent{
+		ImmutableMsgID:     "msg-alice-thread",
+		WorkflowVersionID:  v2.ID,
+		PlannedEffectsJSON: []byte(`{"placement":"archive"}`),
+		Status:             db.IntentPatching,
+	}); err != nil || !created {
+		t.Fatalf("alice CreateIntent thread: created=%v err=%v", created, err)
+	}
+	if err := aliceRepo.CompleteIntentWithDecision(ctx, db.CompleteIntentInput{
+		ImmutableMsgID:    "msg-alice-thread",
+		WorkflowVersionID: v2.ID,
+		Decision: db.Decision{
+			ImmutableMsgID:    "msg-alice-thread",
+			ConversationID:    "conv-alice-thread",
+			WorkflowVersionID: v2.ID,
+			Sender:            "requester@acme.example",
+			Subject:           "Alice Thread Ticket",
+			DestinationFolder: "Archive",
+		},
+		Deliveries: []db.NewIntegrationDelivery{
+			{
+				ID:                "del_alice_thread_1",
+				NodeID:            "n_alice_jira",
+				ConnectionID:      aliceJiraConn.ID,
+				ConversationID:    "conv-alice-thread",
+				PayloadCiphertext: []byte("alice-thread-ct"),
+			},
+		},
+	}); err != nil {
+		t.Fatalf("alice CompleteIntentWithDecision thread: %v", err)
+	}
+	if err := d.MarkDeliveryDeliveredWithLink(ctx, "del_alice_thread_1", "https://alice.atlassian.net/browse/IT-42", "comment", "IT-42", &db.IntegrationThreadLinkUpsert{
+		ConversationID: "conv-alice-thread",
+		ConnectionID:   aliceJiraConn.ID,
+		ProjectKey:     "IT",
+		OriginNodeID:   "n_alice_jira",
+		Origin:         "https://alice.atlassian.net",
+		IssueKey:       "IT-42",
+		IsJSM:          true,
+		InternetMsgID:  "<alice-thread-root@example.com>",
+	}); err != nil {
+		t.Fatalf("MarkDeliveryDeliveredWithLink alice thread: %v", err)
+	}
+
+	// Bob cannot read or delete Alice's thread link, follow-up nodes, or issue comment count.
+	if _, err := bobRepo.GetThreadLink(ctx, aliceJiraConn.ID, "IT", "n_alice_jira", "conv-alice-thread"); !errors.Is(err, db.ErrNotFound) {
+		t.Errorf("bob GetThreadLink(alice) = %v, want ErrNotFound", err)
+	}
+	if nodes, err := bobRepo.ListThreadFollowUpNodes(ctx, "conv-alice-thread", []string{"<alice-thread-root@example.com>"}); err != nil || len(nodes) != 0 {
+		t.Errorf("bob ListThreadFollowUpNodes(alice) = %v, %v, want empty", nodes, err)
+	}
+	if cnt, err := bobRepo.CountDeliveredIssueCommentsSince(ctx, aliceJiraConn.ID, "IT-42", time.Now().Add(-time.Hour)); err != nil || cnt != 0 {
+		t.Errorf("bob CountDeliveredIssueCommentsSince(alice) = %d, %v, want 0", cnt, err)
+	}
+	if err := bobRepo.DeleteThreadLink(ctx, aliceJiraConn.ID, "IT", "n_alice_jira", "conv-alice-thread"); err != nil {
+		t.Errorf("bob DeleteThreadLink(alice) err = %v", err)
+	}
+
+	// Verify Alice's thread link, follow-up nodes, and comment count are intact.
+	if link, err := aliceRepo.GetThreadLink(ctx, aliceJiraConn.ID, "IT", "n_alice_jira", "conv-alice-thread"); err != nil || link.IssueKey != "IT-42" {
+		t.Errorf("alice GetThreadLink mutated by bob: %+v, %v", link, err)
+	}
+	if nodes, err := aliceRepo.ListThreadFollowUpNodes(ctx, "conv-alice-thread", []string{"<alice-thread-root@example.com>"}); err != nil || !slices.Equal(nodes, []string{"n_alice_jira"}) {
+		t.Errorf("alice ListThreadFollowUpNodes = %v, %v, want [n_alice_jira]", nodes, err)
+	}
+	if cnt, err := aliceRepo.CountDeliveredIssueCommentsSince(ctx, aliceJiraConn.ID, "IT-42", time.Now().Add(-time.Hour)); err != nil || cnt != 1 {
+		t.Errorf("alice CountDeliveredIssueCommentsSince = %d, %v, want 1", cnt, err)
+	}
+
 	// ---- Fail-closed empty user scope ----
 	empty := d.ForUser("")
 	for name, opErr := range map[string]error{
@@ -562,6 +641,25 @@ func TestCrossTableForUserIsolation(t *testing.T) {
 		"ListDeliveriesForDecisionsEmpty": func() error { _, err := empty.ListDeliveriesForDecisions(ctx, nil); return err }(),
 		"CountUserDeliveriesSince":        func() error { _, err := empty.CountUserDeliveriesSince(ctx, time.Now().Add(-time.Hour)); return err }(),
 		"CountPendingDeliveries":          func() error { _, err := empty.CountPendingDeliveries(ctx); return err }(),
+		"GetThreadLink": func() error {
+			_, err := empty.GetThreadLink(ctx, aliceJiraConn.ID, "IT", "n_alice_jira", "conv-alice-thread")
+			return err
+		}(),
+		"ListThreadFollowUpNodes": func() error {
+			_, err := empty.ListThreadFollowUpNodes(ctx, "conv-alice-thread", []string{"<alice-thread-root@example.com>"})
+			return err
+		}(),
+		"ListThreadFollowUpNodesEmpty": func() error {
+			_, err := empty.ListThreadFollowUpNodes(ctx, "conv-alice-thread", nil)
+			return err
+		}(),
+		"DeleteThreadLink": func() error {
+			return empty.DeleteThreadLink(ctx, aliceJiraConn.ID, "IT", "n_alice_jira", "conv-alice-thread")
+		}(),
+		"CountDeliveredIssueCommentsSince": func() error {
+			_, err := empty.CountDeliveredIssueCommentsSince(ctx, aliceJiraConn.ID, "IT-42", time.Now().Add(-time.Hour))
+			return err
+		}(),
 	} {
 		if !errors.Is(opErr, db.ErrEmptyUserID) {
 			t.Errorf("ForUser(\"\").%s = %v, want ErrEmptyUserID", name, opErr)
@@ -696,6 +794,19 @@ func TestIntegrationCompositeForeignKeysAndCrossUserActivation(t *testing.T) {
 	if _, err := rawDB.ExecContext(ctx, insertSQL,
 		"del_fk_bob_ok", bob.ID, bobDecID, "msg-ok", bobVer.ID, "n1", bobConn.ID, nowMs, nowMs, nowMs); err != nil {
 		t.Fatalf("positive control raw SQL insert with Bob's own IDs failed: %v", err)
+	}
+
+	// Composite FK integration_thread_links(user_id, connection_id) -> integration_connections(user_id, id).
+	const insertThreadLinkSQL = `INSERT INTO integration_thread_links
+		(user_id, conversation_id, connection_id, project_key, origin_node_id, origin, issue_key, is_jsm, root_internet_msg_id, last_internet_msg_id, updated_at)
+		VALUES (?, ?, ?, 'IT', 'n1', 'https://acme.atlassian.net', 'IT-1', 0, '<r@ex>', '<r@ex>', ?)`
+	if _, err := rawDB.ExecContext(ctx, insertThreadLinkSQL,
+		bob.ID, "conv-fk-cross", aliceConn.ID, nowMs); err == nil {
+		t.Error("raw SQL insert into integration_thread_links with Bob user_id + Alice connection_id must fail composite FK integration_connections(user_id, id)")
+	}
+	if _, err := rawDB.ExecContext(ctx, insertThreadLinkSQL,
+		bob.ID, "conv-fk-ok", bobConn.ID, nowMs); err != nil {
+		t.Fatalf("positive control raw SQL insert into integration_thread_links with Bob's own connection failed: %v", err)
 	}
 
 	// Cross-user ActivateVersion with Alice's connection_id must fail with ErrInvalidConnectionRef.

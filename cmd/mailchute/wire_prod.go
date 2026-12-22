@@ -106,12 +106,13 @@ func wireApp(ctx context.Context, cfg *config.Config, database *db.DB, logger *s
 		Logger:              logger,
 	})
 	dispatcher, err := integration.NewDispatcher(integration.DispatcherConfig{
-		DB:           database,
-		Keystore:     keystore,
-		Client:       intClient,
-		Registry:     intRegistry,
-		DisallowBody: !cfg.IntegrationAllowBody,
-		Logger:       logger,
+		DB:                    database,
+		Keystore:              keystore,
+		Client:                intClient,
+		Registry:              intRegistry,
+		AllowsBody:            cfg.AllowsBodyForProvider,
+		DisableThreadComments: !cfg.IntegrationThreadComments,
+		Logger:                logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init integration dispatcher: %w", err)
@@ -119,14 +120,15 @@ func wireApp(ctx context.Context, cfg *config.Config, database *db.DB, logger *s
 
 	stormLimiter := decider.NewStormLimiter(decider.DefaultStormLimitPerHour, nil)
 	executor, err := mailrun.NewExecutor(mailrun.ExecutorConfig{
-		DB:                   database,
-		Graph:                graphClient,
-		Decider:              dec,
-		StormLimiter:         stormLimiter,
-		Keystore:             keystore,
-		IntegrationAllowBody: cfg.IntegrationAllowBody,
-		OnDeliveriesEnqueued: dispatcher.Notify,
-		Logger:               logger,
+		DB:                    database,
+		Graph:                 graphClient,
+		Decider:               dec,
+		StormLimiter:          stormLimiter,
+		Keystore:              keystore,
+		AllowsBody:            cfg.AllowsBodyForProvider,
+		DisableThreadComments: !cfg.IntegrationThreadComments,
+		OnDeliveriesEnqueued:  dispatcher.Notify,
+		Logger:                logger,
 	})
 	if err != nil {
 		return nil, err
@@ -181,18 +183,19 @@ func wireApp(ctx context.Context, cfg *config.Config, database *db.DB, logger *s
 
 	appVersion, appReleaseDate := resolveBuildInfo(version, releaseDate)
 	srv, err := web.NewServer(web.Config{
-		DB:                   database,
-		Sessions:             sessions,
-		OIDC:                 oidcHandler,
-		Coach:                bifrostCoach,
-		Decider:              dec,
-		StormLimiter:         stormLimiter,
-		Executor:             executor,
-		WebhookHandler:       webhookHandler,
-		Keystore:             keystore,
-		IntegrationClient:    intClient,
-		IntegrationRegistry:  intRegistry,
-		IntegrationAllowBody: cfg.IntegrationAllowBody,
+		DB:                    database,
+		Sessions:              sessions,
+		OIDC:                  oidcHandler,
+		Coach:                 bifrostCoach,
+		Decider:               dec,
+		StormLimiter:          stormLimiter,
+		Executor:              executor,
+		WebhookHandler:        webhookHandler,
+		Keystore:              keystore,
+		IntegrationClient:     intClient,
+		IntegrationRegistry:   intRegistry,
+		AllowsBody:            cfg.AllowsBodyForProvider,
+		DisableThreadComments: !cfg.IntegrationThreadComments,
 		OnSortingChanged: func(userID string, enabled bool) {
 			if !enabled {
 				return

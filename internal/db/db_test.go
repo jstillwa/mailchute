@@ -205,13 +205,13 @@ func TestMigrationsCreateAllTables(t *testing.T) {
 	}
 	want := []string{"conversation_routes", "decisions", "draft_history", "execution_intents", "failures", "folder_cache",
 		"folder_deltas", "gal_group_members", "gal_groups", "gal_users", "graph_subscriptions", "integration_connections",
-		"integration_deliveries", "runner_leases", "schema_migrations", "sessions", "users",
+		"integration_deliveries", "integration_thread_links", "runner_leases", "schema_migrations", "sessions", "users",
 		"workflow_drafts", "workflow_versions"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("tables = %v\nwant     %v", got, want)
 	}
-	if v, _ := d.SchemaVersion(ctx); v != 5 || v != latestVersion() {
-		t.Fatalf("schema version = %d, latest = %d, want 5", v, latestVersion())
+	if v, _ := d.SchemaVersion(ctx); v != 6 || v != latestVersion() {
+		t.Fatalf("schema version = %d, latest = %d, want 6", v, latestVersion())
 	}
 }
 
@@ -1078,6 +1078,18 @@ func TestPruneChunked(t *testing.T) {
 		u.ID, freshDecID, v.ID, conn.ID, fresh, fresh, fresh); err != nil {
 		t.Fatal(err)
 	}
+	oldLink := clk.Now().Add(-181 * 24 * time.Hour).UnixMilli()
+	freshLink := clk.Now().Add(-30 * 24 * time.Hour).UnixMilli()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO integration_thread_links (user_id, conversation_id, connection_id, project_key, origin_node_id, origin, issue_key, is_jsm, root_internet_msg_id, last_internet_msg_id, updated_at)
+		VALUES (?, 'conv-old', ?, 'ITHELP', 'n1', 'https://acme.atlassian.net', 'ITHELP-1', 0, '<r1@ex>', '<r1@ex>', ?)`,
+		u.ID, conn.ID, oldLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO integration_thread_links (user_id, conversation_id, connection_id, project_key, origin_node_id, origin, issue_key, is_jsm, root_internet_msg_id, last_internet_msg_id, updated_at)
+		VALUES (?, 'conv-fresh', ?, 'ITHELP', 'n1', 'https://acme.atlassian.net', 'ITHELP-2', 0, '<r2@ex>', '<r2@ex>', ?)`,
+		u.ID, conn.ID, freshLink); err != nil {
+		t.Fatal(err)
+	}
 	tx.ExecContext(ctx, `INSERT INTO execution_intents (user_id, immutable_msg_id, workflow_version_id, planned_effects_json, status, updated_at) VALUES (?, 'done-old', ?, '{}', 'done', ?)`, u.ID, v.ID, old)
 	tx.ExecContext(ctx, `INSERT INTO execution_intents (user_id, immutable_msg_id, workflow_version_id, planned_effects_json, status, updated_at) VALUES (?, 'open-old', ?, '{}', 'moving', ?)`, u.ID, v.ID, old)
 	tx.ExecContext(ctx, `INSERT INTO failures (user_id, scope, immutable_msg_id, kind, created_at, updated_at) VALUES (?, 'inbox', 'f-old', 'poison', ?, ?)`, u.ID, old, old)
@@ -1091,9 +1103,14 @@ func TestPruneChunked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := PruneResult{Decisions: oldDecisions, Intents: 1, Failures: 1, Sessions: 1, Deliveries: 1, Chunks: 3 + 1 + 1 + 1 + 1}
+	want := PruneResult{Decisions: oldDecisions, Intents: 1, Failures: 1, Sessions: 1, Deliveries: 1, ThreadLinks: 1, Chunks: 3 + 1 + 1 + 1 + 1 + 1}
 	if res != want {
 		t.Fatalf("prune = %+v, want %+v", res, want)
+	}
+	var linksLeft int
+	d.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM integration_thread_links`).Scan(&linksLeft)
+	if linksLeft != 1 {
+		t.Fatalf("integration_thread_links left = %d, want 1", linksLeft)
 	}
 	var left int
 	d.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM decisions`).Scan(&left)
@@ -1641,8 +1658,8 @@ func TestIntegrationConstantsAndSentinels(t *testing.T) {
 func TestMigrationV5SchemaConstraintsAndIndexes(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "v5.db")
 	d := openAt(t, path)
-	if v, err := d.SchemaVersion(ctx); err != nil || v != 5 {
-		t.Fatalf("SchemaVersion = %d, err=%v, want 5", v, err)
+	if v, err := d.SchemaVersion(ctx); err != nil || v < 5 {
+		t.Fatalf("SchemaVersion = %d, err=%v, want >= 5", v, err)
 	}
 
 	// decisions_user_id unique index on decisions(user_id, id).
@@ -1788,13 +1805,13 @@ func TestMigrationV5SchemaConstraintsAndIndexes(t *testing.T) {
 		t.Fatalf("expected user delete cascade, got conns=%d dels=%d", bobConns, bobDels)
 	}
 
-	// ErrSchemaTooNew rejects schema version 6 (> 5).
-	if _, err := d.exec(ctx, `INSERT INTO schema_migrations (version, name, applied_at) VALUES (6, 'future_v6', 0)`); err != nil {
+	// ErrSchemaTooNew rejects schema newer than latestVersion().
+	if _, err := d.exec(ctx, `INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, 'future_next', 0)`, latestVersion()+1); err != nil {
 		t.Fatal(err)
 	}
 	d.Close()
 	if _, err := Open(ctx, path); !errors.Is(err, ErrSchemaTooNew) {
-		t.Fatalf("version 6 Open err = %v, want ErrSchemaTooNew", err)
+		t.Fatalf("future schema version Open err = %v, want ErrSchemaTooNew", err)
 	}
 }
 
@@ -3309,5 +3326,1361 @@ func TestSetDisplayName(t *testing.T) {
 	}
 	if err := d.ForUser("nonexistent").SetDisplayName(ctx, "x"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("nonexistent userID err = %v, want ErrNotFound", err)
+	}
+}
+
+func setupLiveUser(t *testing.T, d *DB) (User, *UserRepo, WorkflowVersion) {
+	t.Helper()
+	u := newUser(t, d)
+	r := d.ForUser(u.ID)
+	if err := r.SetSortingEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SetDryRunOnly(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	v := publish(t, r, irWithNodes("a"))
+	return u, r, v
+}
+
+func TestMigrationV6SchemaConstraintsAndDeliveryColumns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v6.db")
+	d := openAt(t, path)
+	if v, err := d.SchemaVersion(ctx); err != nil || v != 6 {
+		t.Fatalf("SchemaVersion = %d, err=%v, want 6", v, err)
+	}
+
+	alice, ra, va := setupLiveUser(t, d)
+	bob, rb, _ := setupLiveUser(t, d)
+
+	ca, err := ra.CreateConnection(ctx, CreateConnectionInput{
+		Provider:          "jira",
+		Name:              "Alice Jira",
+		ConfigJSON:        []byte(`{"origin":"https://alice.atlassian.net"}`),
+		SecretsCiphertext: []byte("sec-a"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb, err := rb.CreateConnection(ctx, CreateConnectionInput{
+		Provider:          "jira",
+		Name:              "Bob Jira",
+		ConfigJSON:        []byte(`{"origin":"https://bob.atlassian.net"}`),
+		SecretsCiphertext: []byte("sec-b"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// NewIntegrationDelivery.ConversationID persists and round-trips via ListDeliveriesForDecisions and ClaimDueDeliveries.
+	dec := seedDeliveryViaComplete(t, ra, va.ID, "msg-v6-conv", []NewIntegrationDelivery{
+		{
+			ID:                "del_v6_conv",
+			NodeID:            "n_jira",
+			ConnectionID:      ca.ID,
+			ConversationID:    "conv-v6-1",
+			PayloadCiphertext: []byte("ct-v6"),
+		},
+		{
+			ID:                "del_v6_empty_conv",
+			NodeID:            "n_jira_2",
+			ConnectionID:      ca.ID,
+			PayloadCiphertext: []byte("ct-v6-empty"),
+		},
+	})
+	delMap, err := ra.ListDeliveriesForDecisions(ctx, []int64{dec.ID})
+	if err != nil {
+		t.Fatalf("ListDeliveriesForDecisions: %v", err)
+	}
+	byID := map[string]IntegrationDelivery{}
+	for _, dl := range delMap[dec.ID] {
+		byID[dl.ID] = dl
+	}
+	if dl := byID["del_v6_conv"]; dl.ConversationID != "conv-v6-1" || dl.DeliveryKind != "" || dl.TargetIssueKey != "" {
+		t.Fatalf("del_v6_conv = %+v, want conversation_id='conv-v6-1' and empty delivery_kind/target_issue_key", dl)
+	}
+	if dl := byID["del_v6_empty_conv"]; dl.ConversationID != "" || dl.DeliveryKind != "" || dl.TargetIssueKey != "" {
+		t.Fatalf("del_v6_empty_conv = %+v, want empty defaults", dl)
+	}
+
+	// ClaimDueDeliveries preserves ConversationID on claimed delivery.
+	claimed, err := d.ClaimDueDeliveries(ctx, 1)
+	if err != nil || len(claimed) != 1 || claimed[0].Delivery.ConversationID != "conv-v6-1" {
+		t.Fatalf("ClaimDueDeliveries = %+v, err=%v, want ConversationID='conv-v6-1'", claimed, err)
+	}
+
+	// integration_thread_links STRICT enforcement: TEXT into INTEGER columns fails.
+	if _, err := d.exec(ctx, `INSERT INTO integration_thread_links
+		(user_id, conversation_id, connection_id, project_key, origin_node_id, origin, issue_key, is_jsm, root_internet_msg_id, last_internet_msg_id, updated_at)
+		VALUES (?, 'c1', ?, 'ITHELP', 'n1', 'https://alice.atlassian.net', 'ITHELP-1', 'yes', '<r@ex>', '<r@ex>', 100)`,
+		alice.ID, ca.ID); err == nil {
+		t.Error("integration_thread_links STRICT must reject TEXT in INTEGER is_jsm column")
+	}
+	if _, err := d.exec(ctx, `INSERT INTO integration_thread_links
+		(user_id, conversation_id, connection_id, project_key, origin_node_id, origin, issue_key, is_jsm, root_internet_msg_id, last_internet_msg_id, updated_at)
+		VALUES (?, 'c1', ?, 'ITHELP', 'n1', 'https://alice.atlassian.net', 'ITHELP-1', 0, '<r@ex>', '<r@ex>', 'not-an-int')`,
+		alice.ID, ca.ID); err == nil {
+		t.Error("integration_thread_links STRICT must reject TEXT in INTEGER updated_at column")
+	}
+
+	// Composite FK (user_id, connection_id) rejects cross-user connection reference.
+	if _, err := d.exec(ctx, `INSERT INTO integration_thread_links
+		(user_id, conversation_id, connection_id, project_key, origin_node_id, origin, issue_key, is_jsm, root_internet_msg_id, last_internet_msg_id, updated_at)
+		VALUES (?, 'c1', ?, 'ITHELP', 'n1', 'https://alice.atlassian.net', 'ITHELP-1', 0, '<r@ex>', '<r@ex>', 100)`,
+		bob.ID, ca.ID); err == nil {
+		t.Error("integration_thread_links composite FK must reject Bob user_id + Alice connection_id")
+	}
+
+	// Composite PK (user_id, conversation_id, connection_id, project_key, origin_node_id) rejects exact duplicate,
+	// allows distinct project_key and origin_node_id.
+	if _, err := d.exec(ctx, `INSERT INTO integration_thread_links
+		(user_id, conversation_id, connection_id, project_key, origin_node_id, origin, issue_key, is_jsm, root_internet_msg_id, last_internet_msg_id, updated_at)
+		VALUES (?, 'c1', ?, 'ITHELP', 'n1', 'https://alice.atlassian.net', 'ITHELP-1', 1, '<r@ex>', '<r@ex>', 100)`,
+		alice.ID, ca.ID); err != nil {
+		t.Fatalf("valid thread link insert failed: %v", err)
+	}
+	if _, err := d.exec(ctx, `INSERT INTO integration_thread_links
+		(user_id, conversation_id, connection_id, project_key, origin_node_id, origin, issue_key, is_jsm, root_internet_msg_id, last_internet_msg_id, updated_at)
+		VALUES (?, 'c1', ?, 'ITHELP', 'n1', 'https://alice.atlassian.net', 'ITHELP-2', 1, '<r2@ex>', '<r2@ex>', 200)`,
+		alice.ID, ca.ID); err == nil {
+		t.Error("integration_thread_links PK must reject duplicate (user_id, conversation_id, connection_id, project_key, origin_node_id)")
+	}
+	if _, err := d.exec(ctx, `INSERT INTO integration_thread_links
+		(user_id, conversation_id, connection_id, project_key, origin_node_id, origin, issue_key, is_jsm, root_internet_msg_id, last_internet_msg_id, updated_at)
+		VALUES (?, 'c1', ?, 'OPS', 'n1', 'https://alice.atlassian.net', 'OPS-1', 0, '<r@ex>', '<r@ex>', 100)`,
+		alice.ID, ca.ID); err != nil {
+		t.Fatalf("distinct project_key in PK must succeed: %v", err)
+	}
+	if _, err := d.exec(ctx, `INSERT INTO integration_thread_links
+		(user_id, conversation_id, connection_id, project_key, origin_node_id, origin, issue_key, is_jsm, root_internet_msg_id, last_internet_msg_id, updated_at)
+		VALUES (?, 'c1', ?, 'ITHELP', 'n2', 'https://alice.atlassian.net', 'ITHELP-9', 0, '<r@ex>', '<r@ex>', 100)`,
+		alice.ID, ca.ID); err != nil {
+		t.Fatalf("distinct origin_node_id in PK must succeed: %v", err)
+	}
+
+	// ON DELETE CASCADE from users removes integration_thread_links.
+	if _, err := d.exec(ctx, `INSERT INTO integration_thread_links
+		(user_id, conversation_id, connection_id, project_key, origin_node_id, origin, issue_key, is_jsm, root_internet_msg_id, last_internet_msg_id, updated_at)
+		VALUES (?, 'c-bob', ?, 'ITHELP', 'n1', 'https://bob.atlassian.net', 'ITHELP-7', 0, '<b@ex>', '<b@ex>', 100)`,
+		bob.ID, cb.ID); err != nil {
+		t.Fatalf("bob thread link insert failed: %v", err)
+	}
+	if _, err := d.exec(ctx, `DELETE FROM users WHERE id = ?`, bob.ID); err != nil {
+		t.Fatal(err)
+	}
+	var bobLinks int
+	d.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM integration_thread_links WHERE user_id = ?`, bob.ID).Scan(&bobLinks)
+	if bobLinks != 0 {
+		t.Fatalf("expected user delete cascade to remove bob thread links, got %d left", bobLinks)
+	}
+
+	// ErrSchemaTooNew rejects schema version 7 (> 6).
+	if _, err := d.exec(ctx, `INSERT INTO schema_migrations (version, name, applied_at) VALUES (7, 'future_v7', 0)`); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	if _, err := Open(ctx, path); !errors.Is(err, ErrSchemaTooNew) {
+		t.Fatalf("version 7 Open err = %v, want ErrSchemaTooNew", err)
+	}
+}
+
+func TestMarkDeliveryDeliveredWithLinkAndThreadLinkCRUD(t *testing.T) {
+	d, clk := openTest(t)
+	alice, ra, va := setupLiveUser(t, d)
+	_, rb, _ := setupLiveUser(t, d)
+
+	conn, err := ra.CreateConnection(ctx, CreateConnectionInput{
+		Provider:          "jira",
+		Name:              "Jira Cloud",
+		ConfigJSON:        []byte(`{"origin":"https://acme.atlassian.net"}`),
+		SecretsCiphertext: []byte("sec-jira"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.RecordConnectionError(ctx, conn.ID, "transient 503", 5); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Initial "create" delivery atomically marks delivered, wipes payload, resets conn errors, and inserts thread link.
+	dec1 := seedDeliveryViaComplete(t, ra, va.ID, "msg-root", []NewIntegrationDelivery{
+		{
+			ID:                "del_root",
+			NodeID:            "n_jira",
+			ConnectionID:      conn.ID,
+			ConversationID:    "conv-thread-1",
+			PayloadCiphertext: []byte("secret-payload-1"),
+		},
+	})
+	if cl, err := d.ClaimDueDeliveries(ctx, 1); err != nil || len(cl) != 1 || cl[0].Delivery.ID != "del_root" {
+		t.Fatalf("claim del_root = %+v, err=%v", cl, err)
+	}
+	t1 := clk.Now()
+	if err := d.MarkDeliveryDeliveredWithLink(ctx, "del_root", "https://acme.atlassian.net/browse/ITHELP-101", "create", "ITHELP-101", &IntegrationThreadLinkUpsert{
+		ConversationID: "conv-thread-1",
+		ConnectionID:   conn.ID,
+		ProjectKey:     "ITHELP",
+		OriginNodeID:   "n_jira",
+		Origin:         "https://acme.atlassian.net",
+		IssueKey:       "ITHELP-101",
+		IsJSM:          true,
+		InternetMsgID:  "<root@example.com>",
+	}); err != nil {
+		t.Fatalf("MarkDeliveryDeliveredWithLink(create): %v", err)
+	}
+
+	dels1, err := ra.ListDeliveriesForDecisions(ctx, []int64{dec1.ID})
+	if err != nil || len(dels1[dec1.ID]) != 1 {
+		t.Fatalf("ListDeliveriesForDecisions(dec1) = %+v, err=%v", dels1, err)
+	}
+	dl1 := dels1[dec1.ID][0]
+	if dl1.Status != DeliveryDelivered || dl1.Attempts != 1 || len(dl1.PayloadCiphertext) != 0 ||
+		dl1.ExternalURL != "https://acme.atlassian.net/browse/ITHELP-101" ||
+		dl1.DeliveryKind != "create" || dl1.TargetIssueKey != "ITHELP-101" || dl1.LastError != "" {
+		t.Fatalf("delivered root row = %+v", dl1)
+	}
+	var rawPayloadLen int
+	d.sql.QueryRowContext(ctx, `SELECT length(payload_ciphertext) FROM integration_deliveries WHERE id = 'del_root'`).Scan(&rawPayloadLen)
+	if rawPayloadLen != 0 {
+		t.Fatalf("payload_ciphertext not wiped in DB: len=%d", rawPayloadLen)
+	}
+	if c, _ := ra.GetConnection(ctx, conn.ID); c.ConsecutiveErrors != 0 || c.LastError != "" {
+		t.Fatalf("connection errors not reset: %+v", c)
+	}
+
+	link1, err := ra.GetThreadLink(ctx, conn.ID, "ITHELP", "n_jira", "conv-thread-1")
+	if err != nil {
+		t.Fatalf("GetThreadLink(initial): %v", err)
+	}
+	wantLink1 := IntegrationThreadLink{
+		UserID:            alice.ID,
+		ConversationID:    "conv-thread-1",
+		ConnectionID:      conn.ID,
+		ProjectKey:        "ITHELP",
+		OriginNodeID:      "n_jira",
+		Origin:            "https://acme.atlassian.net",
+		IssueKey:          "ITHELP-101",
+		IsJSM:             true,
+		RootInternetMsgID: "<root@example.com>",
+		LastInternetMsgID: "<root@example.com>",
+		UpdatedAt:         t1,
+	}
+	if link1 != wantLink1 {
+		t.Fatalf("GetThreadLink(initial) = %+v\nwant                     %+v", link1, wantLink1)
+	}
+
+	// 2. Follow-up "comment" delivery updates last_internet_msg_id and updated_at while PRESERVING root_internet_msg_id.
+	clk.Advance(10 * time.Minute)
+	t2 := clk.Now()
+	dec2 := seedDeliveryViaComplete(t, ra, va.ID, "msg-reply-1", []NewIntegrationDelivery{
+		{
+			ID:                "del_reply_1",
+			NodeID:            "n_jira",
+			ConnectionID:      conn.ID,
+			ConversationID:    "conv-thread-1",
+			PayloadCiphertext: []byte("secret-payload-2"),
+		},
+	})
+	if cl, err := d.ClaimDueDeliveries(ctx, 1); err != nil || len(cl) != 1 || cl[0].Delivery.ID != "del_reply_1" {
+		t.Fatalf("claim del_reply_1 = %+v, err=%v", cl, err)
+	}
+	if err := d.MarkDeliveryDeliveredWithLink(ctx, "del_reply_1", "https://acme.atlassian.net/browse/ITHELP-101?focusedCommentId=55", "comment", "ITHELP-101", &IntegrationThreadLinkUpsert{
+		ConversationID: "conv-thread-1",
+		ConnectionID:   conn.ID,
+		ProjectKey:     "ITHELP",
+		OriginNodeID:   "n_jira",
+		Origin:         "https://acme.atlassian.net",
+		IssueKey:       "ITHELP-101",
+		IsJSM:          true,
+		InternetMsgID:  "<reply1@example.com>",
+	}); err != nil {
+		t.Fatalf("MarkDeliveryDeliveredWithLink(comment): %v", err)
+	}
+	dels2, _ := ra.ListDeliveriesForDecisions(ctx, []int64{dec2.ID})
+	if dl2 := dels2[dec2.ID][0]; dl2.DeliveryKind != "comment" || dl2.TargetIssueKey != "ITHELP-101" {
+		t.Fatalf("delivered comment row = %+v", dl2)
+	}
+	link2, err := ra.GetThreadLink(ctx, conn.ID, "ITHELP", "n_jira", "conv-thread-1")
+	if err != nil {
+		t.Fatalf("GetThreadLink(after comment): %v", err)
+	}
+	if link2.RootInternetMsgID != "<root@example.com>" || link2.LastInternetMsgID != "<reply1@example.com>" || !link2.UpdatedAt.Equal(t2) {
+		t.Fatalf("on-conflict upsert must preserve root and update last/updated_at: got %+v", link2)
+	}
+
+	// 3. Nil link marks delivered without inserting a thread link.
+	seedDeliveryViaComplete(t, ra, va.ID, "msg-nil-link", []NewIntegrationDelivery{
+		{
+			ID:                "del_nil_link",
+			NodeID:            "n_jira",
+			ConnectionID:      conn.ID,
+			ConversationID:    "conv-no-link",
+			PayloadCiphertext: []byte("ct-nil"),
+		},
+	})
+	if cl, err := d.ClaimDueDeliveries(ctx, 1); err != nil || len(cl) != 1 || cl[0].Delivery.ID != "del_nil_link" {
+		t.Fatalf("claim del_nil_link = %+v, err=%v", cl, err)
+	}
+	if err := d.MarkDeliveryDeliveredWithLink(ctx, "del_nil_link", "https://acme.atlassian.net/browse/ITHELP-102", "create", "ITHELP-102", nil); err != nil {
+		t.Fatalf("MarkDeliveryDeliveredWithLink(nil link): %v", err)
+	}
+	if _, err := ra.GetThreadLink(ctx, conn.ID, "ITHELP", "n_jira", "conv-no-link"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for nil-link delivery, got %v", err)
+	}
+
+	// 4. Origin mismatch guard: delivery still completes, but thread link is NOT upserted when $.origin differs.
+	decMismatch := seedDeliveryViaComplete(t, ra, va.ID, "msg-origin-mismatch", []NewIntegrationDelivery{
+		{
+			ID:                "del_origin_mismatch",
+			NodeID:            "n_jira",
+			ConnectionID:      conn.ID,
+			ConversationID:    "conv-origin-mismatch",
+			PayloadCiphertext: []byte("ct-mm"),
+		},
+	})
+	if cl, err := d.ClaimDueDeliveries(ctx, 1); err != nil || len(cl) != 1 || cl[0].Delivery.ID != "del_origin_mismatch" {
+		t.Fatalf("claim del_origin_mismatch = %+v, err=%v", cl, err)
+	}
+	if err := d.MarkDeliveryDeliveredWithLink(ctx, "del_origin_mismatch", "https://old.atlassian.net/browse/ITHELP-103", "create", "ITHELP-103", &IntegrationThreadLinkUpsert{
+		ConversationID: "conv-origin-mismatch",
+		ConnectionID:   conn.ID,
+		ProjectKey:     "ITHELP",
+		OriginNodeID:   "n_jira",
+		Origin:         "https://different-site.atlassian.net",
+		IssueKey:       "ITHELP-103",
+		IsJSM:          false,
+		InternetMsgID:  "<mm@example.com>",
+	}); err != nil {
+		t.Fatalf("MarkDeliveryDeliveredWithLink(origin mismatch): %v", err)
+	}
+	delsMM, _ := ra.ListDeliveriesForDecisions(ctx, []int64{decMismatch.ID})
+	if dlMM := delsMM[decMismatch.ID][0]; dlMM.Status != DeliveryDelivered || len(dlMM.PayloadCiphertext) != 0 || dlMM.TargetIssueKey != "ITHELP-103" {
+		t.Fatalf("origin mismatch delivery must still mark delivered and wipe payload: %+v", dlMM)
+	}
+	if _, err := ra.GetThreadLink(ctx, conn.ID, "ITHELP", "n_jira", "conv-origin-mismatch"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("origin mismatch must NOT upsert thread link, got %v", err)
+	}
+
+	// 5. Soft-deleted connection in flight: delivery still completes, but thread link is NOT upserted.
+	connDel, err := ra.CreateConnection(ctx, CreateConnectionInput{
+		Provider:          "jira",
+		Name:              "Deleted In Flight",
+		ConfigJSON:        []byte(`{"origin":"https://inflight.atlassian.net"}`),
+		SecretsCiphertext: []byte("sec-del"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decInFlight := seedDeliveryViaComplete(t, ra, va.ID, "msg-del-inflight", []NewIntegrationDelivery{
+		{
+			ID:                "del_inflight",
+			NodeID:            "n_jira",
+			ConnectionID:      connDel.ID,
+			ConversationID:    "conv-deleted-conn",
+			PayloadCiphertext: []byte("ct-del"),
+		},
+	})
+	if cl, err := d.ClaimDueDeliveries(ctx, 1); err != nil || len(cl) != 1 || cl[0].Delivery.ID != "del_inflight" {
+		t.Fatalf("claim del_inflight = %+v, err=%v", cl, err)
+	}
+	if err := ra.SoftDeleteConnection(ctx, connDel.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.MarkDeliveryDeliveredWithLink(ctx, "del_inflight", "https://inflight.atlassian.net/browse/ITHELP-104", "create", "ITHELP-104", &IntegrationThreadLinkUpsert{
+		ConversationID: "conv-deleted-conn",
+		ConnectionID:   connDel.ID,
+		ProjectKey:     "ITHELP",
+		OriginNodeID:   "n_jira",
+		Origin:         "https://inflight.atlassian.net",
+		IssueKey:       "ITHELP-104",
+		IsJSM:          false,
+		InternetMsgID:  "<del@example.com>",
+	}); err != nil {
+		t.Fatalf("MarkDeliveryDeliveredWithLink(deleted conn in flight): %v", err)
+	}
+	delsIF, _ := ra.ListDeliveriesForDecisions(ctx, []int64{decInFlight.ID})
+	if dlIF := delsIF[decInFlight.ID][0]; dlIF.Status != DeliveryDelivered || len(dlIF.PayloadCiphertext) != 0 {
+		t.Fatalf("deleted-conn in-flight delivery must still mark delivered and wipe payload: %+v", dlIF)
+	}
+	if _, err := ra.GetThreadLink(ctx, connDel.ID, "ITHELP", "n_jira", "conv-deleted-conn"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("soft-deleted connection must NOT upsert thread link, got %v", err)
+	}
+
+	// 6. Missing delivery returns ErrNotFound.
+	if err := d.MarkDeliveryDeliveredWithLink(ctx, "del_missing", "https://x", "create", "ITHELP-1", nil); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing delivery err = %v, want ErrNotFound", err)
+	}
+
+	// 7. DeleteThreadLink is user-scoped and removes owned link.
+	if err := rb.DeleteThreadLink(ctx, conn.ID, "ITHELP", "n_jira", "conv-thread-1"); err != nil {
+		t.Fatalf("bob DeleteThreadLink: %v", err)
+	}
+	if _, err := ra.GetThreadLink(ctx, conn.ID, "ITHELP", "n_jira", "conv-thread-1"); err != nil {
+		t.Fatalf("bob DeleteThreadLink deleted alice's thread link: %v", err)
+	}
+	if err := ra.DeleteThreadLink(ctx, conn.ID, "ITHELP", "n_jira", "conv-thread-1"); err != nil {
+		t.Fatalf("alice DeleteThreadLink: %v", err)
+	}
+	if _, err := ra.GetThreadLink(ctx, conn.ID, "ITHELP", "n_jira", "conv-thread-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted thread link still present: %v", err)
+	}
+}
+
+func seedDeliveryWithInternetMsgID(t *testing.T, r *UserRepo, wfVerID int64, msgID, internetMsgID string, dels []NewIntegrationDelivery) Decision {
+	t.Helper()
+	if _, err := r.CreateIntent(ctx, Intent{
+		ImmutableMsgID:     msgID,
+		WorkflowVersionID:  wfVerID,
+		InternetMessageID:  internetMsgID,
+		PlannedEffectsJSON: []byte(`{"placement":"archive","integration_rendered":"sensitive body"}`),
+		Status:             IntentPatching,
+	}); err != nil {
+		t.Fatalf("CreateIntent(%s): %v", msgID, err)
+	}
+	if err := r.CompleteIntentWithDecision(ctx, CompleteIntentInput{
+		ImmutableMsgID:     msgID,
+		WorkflowVersionID:  wfVerID,
+		AppliedEffectsJSON: []byte(`{"moved":true}`),
+		Decision: Decision{
+			ImmutableMsgID:    msgID,
+			InternetMessageID: internetMsgID,
+			WorkflowVersionID: wfVerID,
+			Sender:            "sender@example.com",
+			Subject:           "Subject " + msgID,
+			DestinationFolder: "Archive",
+		},
+		Deliveries: dels,
+	}); err != nil {
+		t.Fatalf("CompleteIntentWithDecision(%s): %v", msgID, err)
+	}
+	decs, err := r.ListDecisions(ctx, DecisionQuery{Limit: 1000})
+	if err != nil {
+		t.Fatalf("ListDecisions: %v", err)
+	}
+	for _, dc := range decs {
+		if dc.ImmutableMsgID == msgID && dc.WorkflowVersionID == wfVerID {
+			return dc
+		}
+	}
+	t.Fatalf("decision not found for msg=%s wfVer=%d", msgID, wfVerID)
+	return Decision{}
+}
+
+func TestListThreadFollowUpNodes(t *testing.T) {
+	d, clk := openTest(t)
+	_, ra, va := setupLiveUser(t, d)
+	_, rb, vb := setupLiveUser(t, d)
+
+	cActive, err := ra.CreateConnection(ctx, CreateConnectionInput{
+		Provider:          "jira",
+		Name:              "Active Jira",
+		ConfigJSON:        []byte(`{"origin":"https://acme.atlassian.net"}`),
+		SecretsCiphertext: []byte("sec-1"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cActive2, err := ra.CreateConnection(ctx, CreateConnectionInput{
+		Provider:          "jira",
+		Name:              "Active Jira 2",
+		ConfigJSON:        []byte(`{"origin":"https://acme.atlassian.net"}`),
+		SecretsCiphertext: []byte("sec-2"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cPaused, err := ra.CreateConnection(ctx, CreateConnectionInput{
+		Provider:          "jira",
+		Name:              "Paused Jira",
+		ConfigJSON:        []byte(`{"origin":"https://acme.atlassian.net"}`),
+		SecretsCiphertext: []byte("sec-3"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cToDelete, err := ra.CreateConnection(ctx, CreateConnectionInput{
+		Provider:          "jira",
+		Name:              "Deleted Jira",
+		ConfigJSON:        []byte(`{"origin":"https://acme.atlassian.net"}`),
+		SecretsCiphertext: []byte("sec-4"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cBob, err := rb.CreateConnection(ctx, CreateConnectionInput{
+		Provider:          "jira",
+		Name:              "Bob Jira",
+		ConfigJSON:        []byte(`{"origin":"https://bob.atlassian.net"}`),
+		SecretsCiphertext: []byte("sec-b"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed thread link on cActive for node n_link_active (root=<root@ex>, last=<last@ex>).
+	seedDeliveryWithInternetMsgID(t, ra, va.ID, "m-la-1", "<root@ex>", []NewIntegrationDelivery{
+		{ID: "del_la_1", NodeID: "n_link_active", ConnectionID: cActive.ID, ConversationID: "conv-fu", PayloadCiphertext: []byte("p")},
+	})
+	if cl, err := d.ClaimDueDeliveries(ctx, 1); err != nil || len(cl) != 1 {
+		t.Fatalf("claim del_la_1: %+v, %v", cl, err)
+	}
+	if err := d.MarkDeliveryDeliveredWithLink(ctx, "del_la_1", "https://acme.atlassian.net/browse/IT-1", "create", "IT-1", &IntegrationThreadLinkUpsert{
+		ConversationID: "conv-fu", ConnectionID: cActive.ID, ProjectKey: "IT", OriginNodeID: "n_link_active",
+		Origin: "https://acme.atlassian.net", IssueKey: "IT-1", InternetMsgID: "<root@ex>",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Minute)
+	seedDeliveryWithInternetMsgID(t, ra, va.ID, "m-la-mid", "<mid-branch@ex>", []NewIntegrationDelivery{
+		{ID: "del_la_mid", NodeID: "n_link_active", ConnectionID: cActive.ID, ConversationID: "conv-fu", PayloadCiphertext: []byte("p")},
+	})
+	if cl, err := d.ClaimDueDeliveries(ctx, 1); err != nil || len(cl) != 1 {
+		t.Fatalf("claim del_la_mid: %+v, %v", cl, err)
+	}
+	if err := d.MarkDeliveryDeliveredWithLink(ctx, "del_la_mid", "https://acme.atlassian.net/browse/IT-1", "comment", "IT-1", &IntegrationThreadLinkUpsert{
+		ConversationID: "conv-fu", ConnectionID: cActive.ID, ProjectKey: "IT", OriginNodeID: "n_link_active",
+		Origin: "https://acme.atlassian.net", IssueKey: "IT-1", InternetMsgID: "<mid-branch@ex>",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Minute)
+	seedDeliveryWithInternetMsgID(t, ra, va.ID, "m-la-2", "<last@ex>", []NewIntegrationDelivery{
+		{ID: "del_la_2", NodeID: "n_link_active", ConnectionID: cActive.ID, ConversationID: "conv-fu", PayloadCiphertext: []byte("p")},
+	})
+	if cl, err := d.ClaimDueDeliveries(ctx, 1); err != nil || len(cl) != 1 {
+		t.Fatalf("claim del_la_2: %+v, %v", cl, err)
+	}
+	if err := d.MarkDeliveryDeliveredWithLink(ctx, "del_la_2", "https://acme.atlassian.net/browse/IT-1", "comment", "IT-1", &IntegrationThreadLinkUpsert{
+		ConversationID: "conv-fu", ConnectionID: cActive.ID, ProjectKey: "IT", OriginNodeID: "n_link_active",
+		Origin: "https://acme.atlassian.net", IssueKey: "IT-1", InternetMsgID: "<last@ex>",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed thread link on cPaused for node n_link_paused (plus an intermediate delivered message).
+	seedDeliveryWithInternetMsgID(t, ra, va.ID, "m-lp", "<root@ex>", []NewIntegrationDelivery{
+		{ID: "del_lp", NodeID: "n_link_paused", ConnectionID: cPaused.ID, ConversationID: "conv-fu", PayloadCiphertext: []byte("p")},
+	})
+	if cl, err := d.ClaimDueDeliveries(ctx, 1); err != nil || len(cl) != 1 {
+		t.Fatalf("claim del_lp: %+v, %v", cl, err)
+	}
+	if err := d.MarkDeliveryDeliveredWithLink(ctx, "del_lp", "https://acme.atlassian.net/browse/IT-2", "create", "IT-2", &IntegrationThreadLinkUpsert{
+		ConversationID: "conv-fu", ConnectionID: cPaused.ID, ProjectKey: "IT", OriginNodeID: "n_link_paused",
+		Origin: "https://acme.atlassian.net", IssueKey: "IT-2", InternetMsgID: "<root@ex>",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedDeliveryWithInternetMsgID(t, ra, va.ID, "m-lp-mid", "<paused-mid@ex>", []NewIntegrationDelivery{
+		{ID: "del_lp_mid", NodeID: "n_link_paused", ConnectionID: cPaused.ID, ConversationID: "conv-fu", PayloadCiphertext: []byte("p")},
+	})
+	if cl, err := d.ClaimDueDeliveries(ctx, 1); err != nil || len(cl) != 1 {
+		t.Fatalf("claim del_lp_mid: %+v, %v", cl, err)
+	}
+	if err := d.MarkDeliveryDeliveredWithLink(ctx, "del_lp_mid", "https://acme.atlassian.net/browse/IT-2", "comment", "IT-2", &IntegrationThreadLinkUpsert{
+		ConversationID: "conv-fu", ConnectionID: cPaused.ID, ProjectKey: "IT", OriginNodeID: "n_link_paused",
+		Origin: "https://acme.atlassian.net", IssueKey: "IT-2", InternetMsgID: "<paused-mid@ex>",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed thread link on cActive for a DIFFERENT conversation (must not match conv-fu).
+	seedDeliveryWithInternetMsgID(t, ra, va.ID, "m-other-conv", "<root@ex>", []NewIntegrationDelivery{
+		{ID: "del_other_conv", NodeID: "n_other_conv", ConnectionID: cActive.ID, ConversationID: "conv-different", PayloadCiphertext: []byte("p")},
+	})
+	if cl, err := d.ClaimDueDeliveries(ctx, 1); err != nil || len(cl) != 1 {
+		t.Fatalf("claim del_other_conv: %+v, %v", cl, err)
+	}
+	if err := d.MarkDeliveryDeliveredWithLink(ctx, "del_other_conv", "https://acme.atlassian.net/browse/IT-3", "create", "IT-3", &IntegrationThreadLinkUpsert{
+		ConversationID: "conv-different", ConnectionID: cActive.ID, ProjectKey: "IT", OriginNodeID: "n_other_conv",
+		Origin: "https://acme.atlassian.net", IssueKey: "IT-3", InternetMsgID: "<root@ex>",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed sending delivery on active connection (n_sending, decision internet_message_id=<sending-root@ex>).
+	seedDeliveryWithInternetMsgID(t, ra, va.ID, "m-fu-sending", "<sending-root@ex>", []NewIntegrationDelivery{
+		{ID: "del_fu_sending", NodeID: "n_sending", ConnectionID: cActive.ID, ConversationID: "conv-fu", PayloadCiphertext: []byte("p")},
+	})
+	if cl, err := d.ClaimDueDeliveries(ctx, 1); err != nil || len(cl) != 1 || cl[0].Delivery.ID != "del_fu_sending" {
+		t.Fatalf("claim del_fu_sending = %+v, err=%v", cl, err)
+	}
+
+	// Seed sending delivery on a connection that is then soft-deleted (must be excluded).
+	seedDeliveryWithInternetMsgID(t, ra, va.ID, "m-fu-del-sending", "<deleted-send@ex>", []NewIntegrationDelivery{
+		{ID: "del_fu_del_sending", NodeID: "n_deleted_sending", ConnectionID: cToDelete.ID, ConversationID: "conv-fu", PayloadCiphertext: []byte("p")},
+	})
+	if cl, err := d.ClaimDueDeliveries(ctx, 1); err != nil || len(cl) != 1 || cl[0].Delivery.ID != "del_fu_del_sending" {
+		t.Fatalf("claim del_fu_del_sending = %+v, err=%v", cl, err)
+	}
+	if err := ra.SoftDeleteConnection(ctx, cToDelete.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pause cPaused, then seed a pending delivery on cPaused (must be excluded).
+	if err := ra.SetConnectionStatus(ctx, cPaused.ID, ConnPaused, false); err != nil {
+		t.Fatal(err)
+	}
+	seedDeliveryWithInternetMsgID(t, ra, va.ID, "m-fu-paused-pend", "<paused-pend@ex>", []NewIntegrationDelivery{
+		{ID: "del_fu_paused_pend", NodeID: "n_paused_pending", ConnectionID: cPaused.ID, ConversationID: "conv-fu", PayloadCiphertext: []byte("p")},
+	})
+
+	// Mark one delivery failed on conv-fu and one delivered without a link (neither may appear).
+	seedDeliveryWithInternetMsgID(t, ra, va.ID, "m-fu-failed", "<failed-root@ex>", []NewIntegrationDelivery{
+		{ID: "del_fu_failed", NodeID: "n_failed_only", ConnectionID: cActive.ID, ConversationID: "conv-fu", PayloadCiphertext: []byte("p")},
+	})
+	if err := d.MarkDeliveryFailed(ctx, "del_fu_failed", "400"); err != nil {
+		t.Fatal(err)
+	}
+	seedDeliveryWithInternetMsgID(t, ra, va.ID, "m-fu-deliv-nolink", "<deliv-nolink-root@ex>", []NewIntegrationDelivery{
+		{ID: "del_fu_deliv_nolink", NodeID: "n_deliv_nolink", ConnectionID: cActive.ID, ConversationID: "conv-fu", PayloadCiphertext: []byte("p")},
+	})
+	if err := d.MarkDeliveryDeliveredWithLink(ctx, "del_fu_deliv_nolink", "https://acme.atlassian.net/browse/IT-9", "create", "IT-9", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed pending deliveries on active connections:
+	// - n_pending with <pending-root@ex>
+	// - duplicate n_link_active with <root@ex> (must deduplicate against thread link)
+	clk.Advance(time.Second)
+	seedDeliveryWithInternetMsgID(t, ra, va.ID, "m-fu-pending", "<pending-root@ex>", []NewIntegrationDelivery{
+		{ID: "del_fu_pending", NodeID: "n_pending", ConnectionID: cActive2.ID, ConversationID: "conv-fu", PayloadCiphertext: []byte("p")},
+	})
+	seedDeliveryWithInternetMsgID(t, ra, va.ID, "m-fu-dup", "<root@ex>", []NewIntegrationDelivery{
+		{ID: "del_fu_dup", NodeID: "n_link_active", ConnectionID: cActive.ID, ConversationID: "conv-fu", PayloadCiphertext: []byte("p")},
+	})
+
+	// Seed Bob's pending delivery for the exact same conversation_id + reply target (must never leak to Alice).
+	seedDeliveryWithInternetMsgID(t, rb, vb.ID, "m-bob-fu", "<pending-root@ex>", []NewIntegrationDelivery{
+		{ID: "del_bob_fu", NodeID: "n_bob_only", ConnectionID: cBob.ID, ConversationID: "conv-fu", PayloadCiphertext: []byte("p")},
+	})
+
+	// 1. Empty replyTargetIDs returns empty even when thread links and pending/sending deliveries exist.
+	if emptyNodes, err := ra.ListThreadFollowUpNodes(ctx, "conv-fu", nil); err != nil || len(emptyNodes) != 0 {
+		t.Fatalf("ListThreadFollowUpNodes(nil) = %v, err=%v, want empty", emptyNodes, err)
+	}
+
+	// 2. Anti-spoofing (INV-5): unrelated replyTargetID returns empty EVEN WHILE pending/sending deliveries exist on conv-fu.
+	if unrelated, err := ra.ListThreadFollowUpNodes(ctx, "conv-fu", []string{"<unrelated@ex>"}); err != nil || len(unrelated) != 0 {
+		t.Fatalf("ListThreadFollowUpNodes(unrelated) = %v, err=%v, want empty", unrelated, err)
+	}
+
+	// 3. Matches root_internet_msg_id on active connection only (deduplicates link + pending delivery, excludes paused, other conv, bob).
+	if nodes, err := ra.ListThreadFollowUpNodes(ctx, "conv-fu", []string{"<root@ex>"}); err != nil || !slices.Equal(nodes, []string{"n_link_active"}) {
+		t.Fatalf("ListThreadFollowUpNodes(root) = %v, err=%v, want [n_link_active]", nodes, err)
+	}
+
+	// 4. Matches last_internet_msg_id on thread link.
+	if nodes, err := ra.ListThreadFollowUpNodes(ctx, "conv-fu", []string{"<last@ex>"}); err != nil || !slices.Equal(nodes, []string{"n_link_active"}) {
+		t.Fatalf("ListThreadFollowUpNodes(last) = %v, err=%v, want [n_link_active]", nodes, err)
+	}
+
+	// 5. Matching pending delivery's decision internet_message_id returns ONLY n_pending (not unrelated links or sending rows, not Bob's row).
+	if nodes, err := ra.ListThreadFollowUpNodes(ctx, "conv-fu", []string{"<pending-root@ex>"}); err != nil || !slices.Equal(nodes, []string{"n_pending"}) {
+		t.Fatalf("ListThreadFollowUpNodes(pending-root) = %v, err=%v, want [n_pending]", nodes, err)
+	}
+
+	// 6. Matching sending delivery's decision internet_message_id returns ONLY n_sending.
+	if nodes, err := ra.ListThreadFollowUpNodes(ctx, "conv-fu", []string{"<sending-root@ex>"}); err != nil || !slices.Equal(nodes, []string{"n_sending"}) {
+		t.Fatalf("ListThreadFollowUpNodes(sending-root) = %v, err=%v, want [n_sending]", nodes, err)
+	}
+
+	// 7. Combined replyTargetIDs returns the deduplicated union of active link + pending + sending.
+	gotUnion, err := ra.ListThreadFollowUpNodes(ctx, "conv-fu", []string{"<root@ex>", "<pending-root@ex>", "<sending-root@ex>"})
+	if err != nil {
+		t.Fatalf("ListThreadFollowUpNodes(union): %v", err)
+	}
+	slices.Sort(gotUnion)
+	wantUnion := []string{"n_link_active", "n_pending", "n_sending"}
+	if !slices.Equal(gotUnion, wantUnion) {
+		t.Fatalf("ListThreadFollowUpNodes(union) = %v, want %v", gotUnion, wantUnion)
+	}
+
+	// 8. Pending/sending deliveries on paused or deleted connections, failed deliveries, and delivered-without-link rows are excluded.
+	if excluded, err := ra.ListThreadFollowUpNodes(ctx, "conv-fu", []string{
+		"<paused-pend@ex>",
+		"<paused-mid@ex>",
+		"<deleted-send@ex>",
+		"<failed-root@ex>",
+		"<deliv-nolink-root@ex>",
+	}); err != nil || len(excluded) != 0 {
+		t.Fatalf("ListThreadFollowUpNodes(paused/deleted/failed/deliv-nolink) = %v, err=%v, want empty", excluded, err)
+	}
+
+	// 9. Case-insensitive & trimmed Message-ID matching across thread links and pending deliveries.
+	if nodes, err := ra.ListThreadFollowUpNodes(ctx, "conv-fu", []string{"  <ROOT@EX>  "}); err != nil || !slices.Equal(nodes, []string{"n_link_active"}) {
+		t.Fatalf("ListThreadFollowUpNodes(case/trim root) = %v, err=%v, want [n_link_active]", nodes, err)
+	}
+	if nodes, err := ra.ListThreadFollowUpNodes(ctx, "conv-fu", []string{"\t<LAST@EX> "}); err != nil || !slices.Equal(nodes, []string{"n_link_active"}) {
+		t.Fatalf("ListThreadFollowUpNodes(case/trim last) = %v, err=%v, want [n_link_active]", nodes, err)
+	}
+	if nodes, err := ra.ListThreadFollowUpNodes(ctx, "conv-fu", []string{" <PENDING-ROOT@EX>\n"}); err != nil || !slices.Equal(nodes, []string{"n_pending"}) {
+		t.Fatalf("ListThreadFollowUpNodes(case/trim pending) = %v, err=%v, want [n_pending]", nodes, err)
+	}
+
+	// 10. Multi-hop branching reply matching an intermediate delivered message's decisions.internet_message_id
+	// when an active integration_thread_links row exists for (conversation_id, connection_id, node_id).
+	if nodes, err := ra.ListThreadFollowUpNodes(ctx, "conv-fu", []string{"<mid-branch@ex>"}); err != nil || !slices.Equal(nodes, []string{"n_link_active"}) {
+		t.Fatalf("ListThreadFollowUpNodes(intermediate delivered branch) = %v, err=%v, want [n_link_active]", nodes, err)
+	}
+	if nodes, err := ra.ListThreadFollowUpNodes(ctx, "conv-fu", []string{"  <MID-BRANCH@EX>  "}); err != nil || !slices.Equal(nodes, []string{"n_link_active"}) {
+		t.Fatalf("ListThreadFollowUpNodes(case/trim intermediate branch) = %v, err=%v, want [n_link_active]", nodes, err)
+	}
+}
+
+func TestCountDeliveredIssueCommentsSince(t *testing.T) {
+	d, clk := openTest(t)
+	_, ra, va := setupLiveUser(t, d)
+	_, rb, vb := setupLiveUser(t, d)
+
+	c1, err := ra.CreateConnection(ctx, CreateConnectionInput{
+		Provider: "jira", Name: "J1", ConfigJSON: []byte(`{"origin":"https://acme.atlassian.net"}`), SecretsCiphertext: []byte("s"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := ra.CreateConnection(ctx, CreateConnectionInput{
+		Provider: "jira", Name: "J2", ConfigJSON: []byte(`{"origin":"https://acme.atlassian.net"}`), SecretsCiphertext: []byte("s"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cBob, err := rb.CreateConnection(ctx, CreateConnectionInput{
+		Provider: "jira", Name: "JB", ConfigJSON: []byte(`{"origin":"https://acme.atlassian.net"}`), SecretsCiphertext: []byte("s"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deliver := func(r *UserRepo, verID int64, msgID, delID, connID, kind, issueKey string) {
+		t.Helper()
+		seedDeliveryViaComplete(t, r, verID, msgID, []NewIntegrationDelivery{
+			{ID: delID, NodeID: "n1", ConnectionID: connID, PayloadCiphertext: []byte("p")},
+		})
+		if err := d.MarkDeliveryDeliveredWithLink(ctx, delID, "https://acme.atlassian.net/browse/"+issueKey, kind, issueKey, nil); err != nil {
+			t.Fatalf("MarkDeliveryDeliveredWithLink(%s): %v", delID, err)
+		}
+	}
+
+	// T0: old comment (before since cutoff).
+	deliver(ra, va.ID, "m-old", "del_c_old", c1.ID, "comment", "ITHELP-42")
+
+	clk.Advance(2 * time.Hour)
+	since := clk.Now()
+
+	// Exact boundary comment (must count).
+	deliver(ra, va.ID, "m-exact", "del_c_exact", c1.ID, "comment", "ITHELP-42")
+	clk.Advance(5 * time.Minute)
+	// Second recent comment (must count).
+	deliver(ra, va.ID, "m-recent", "del_c_recent", c1.ID, "comment", "ITHELP-42")
+	// Delivered "create" on same issue (must NOT count).
+	deliver(ra, va.ID, "m-create", "del_c_create", c1.ID, "create", "ITHELP-42")
+	// Delivered comment on different issue (must NOT count).
+	deliver(ra, va.ID, "m-other-issue", "del_c_other_issue", c1.ID, "comment", "ITHELP-99")
+	// Delivered comment on different connection (must NOT count).
+	deliver(ra, va.ID, "m-other-conn", "del_c_other_conn", c2.ID, "comment", "ITHELP-42")
+	// Delivered comment for Bob on same issueKey (must NOT count for Alice).
+	deliver(rb, vb.ID, "m-bob", "del_c_bob", cBob.ID, "comment", "ITHELP-42")
+	// Failed and pending deliveries (must NOT count).
+	seedDeliveryViaComplete(t, ra, va.ID, "m-fail", []NewIntegrationDelivery{
+		{ID: "del_c_fail", NodeID: "n1", ConnectionID: c1.ID, PayloadCiphertext: []byte("p")},
+	})
+	if err := d.MarkDeliveryFailed(ctx, "del_c_fail", "403"); err != nil {
+		t.Fatal(err)
+	}
+	seedDeliveryViaComplete(t, ra, va.ID, "m-pend", []NewIntegrationDelivery{
+		{ID: "del_c_pend", NodeID: "n1", ConnectionID: c1.ID, PayloadCiphertext: []byte("p")},
+	})
+
+	cnt, err := ra.CountDeliveredIssueCommentsSince(ctx, c1.ID, "ITHELP-42", since)
+	if err != nil {
+		t.Fatalf("CountDeliveredIssueCommentsSince: %v", err)
+	}
+	if cnt != 2 {
+		t.Fatalf("CountDeliveredIssueCommentsSince(since) = %d, want 2", cnt)
+	}
+
+	// 1ms past `since` excludes the exact-boundary delivery.
+	cntAfter, err := ra.CountDeliveredIssueCommentsSince(ctx, c1.ID, "ITHELP-42", since.Add(time.Millisecond))
+	if err != nil {
+		t.Fatalf("CountDeliveredIssueCommentsSince(since+1ms): %v", err)
+	}
+	if cntAfter != 1 {
+		t.Fatalf("CountDeliveredIssueCommentsSince(since+1ms) = %d, want 1", cntAfter)
+	}
+}
+
+func TestClaimDueDeliveriesPerConversationFIFO(t *testing.T) {
+	d, clk := openTest(t)
+	_, ra, va := setupLiveUser(t, d)
+
+	c1, err := ra.CreateConnection(ctx, CreateConnectionInput{Provider: "jira", Name: "C1", SecretsCiphertext: []byte("s1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := ra.CreateConnection(ctx, CreateConnectionInput{Provider: "slack", Name: "C2", SecretsCiphertext: []byte("s2")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Strict INV-6 FIFO scoped to (user_id, connection_id, conversation_id):
+	// Two deliveries for the same conversation on the SAME connection c1.
+	// Putting del_fifo_1 into future retry backoff leaves connInFlight[c1] == 0 so
+	// blocking del_fifo_2 proves FIFO independently of maxInFlightPerConnection = 1.
+	seedDeliveryViaComplete(t, ra, va.ID, "m-fifo-1", []NewIntegrationDelivery{
+		{ID: "del_fifo_1", NodeID: "n1", ConnectionID: c1.ID, ConversationID: "conv-fifo", PayloadCiphertext: []byte("p1")},
+	})
+	clk.Advance(time.Second)
+	seedDeliveryViaComplete(t, ra, va.ID, "m-fifo-2", []NewIntegrationDelivery{
+		{ID: "del_fifo_2", NodeID: "n2", ConnectionID: c1.ID, ConversationID: "conv-fifo", PayloadCiphertext: []byte("p2")},
+	})
+
+	batch1, err := d.ClaimDueDeliveries(ctx, 10)
+	if err != nil || len(batch1) != 1 || batch1[0].Delivery.ID != "del_fifo_1" {
+		t.Fatalf("FIFO batch1 = %+v, err=%v, want only del_fifo_1", batch1, err)
+	}
+	// Put del_fifo_1 into pending retry backoff (future next_attempt_at -> connInFlight[c1] == 0).
+	// del_fifo_2 is pending and due now on c1, yet MUST stay blocked behind earlier del_fifo_1.
+	if err := d.MarkDeliveryRetry(ctx, "del_fifo_1", clk.Now().Add(5*time.Minute), "503"); err != nil {
+		t.Fatal(err)
+	}
+	if blocked, err := d.ClaimDueDeliveries(ctx, 10); err != nil || len(blocked) != 0 {
+		t.Fatalf("del_fifo_2 claimed while earlier del_fifo_1 in retry backoff (connInFlight=0): %+v, err=%v", blocked, err)
+	}
+	// Once del_fifo_1 is delivered, del_fifo_2 immediately unblocks.
+	clk.Advance(5 * time.Minute)
+	if cl, err := d.ClaimDueDeliveries(ctx, 10); err != nil || len(cl) != 1 || cl[0].Delivery.ID != "del_fifo_1" {
+		t.Fatalf("reclaim del_fifo_1 = %+v, err=%v", cl, err)
+	}
+	if err := d.MarkDeliveryDelivered(ctx, "del_fifo_1", "https://acme.atlassian.net/browse/IT-1"); err != nil {
+		t.Fatal(err)
+	}
+	batch2, err := d.ClaimDueDeliveries(ctx, 10)
+	if err != nil || len(batch2) != 1 || batch2[0].Delivery.ID != "del_fifo_2" {
+		t.Fatalf("FIFO batch2 after del_fifo_1 delivered = %+v, err=%v, want del_fifo_2", batch2, err)
+	}
+	if err := d.MarkDeliveryDelivered(ctx, "del_fifo_2", "https://acme.atlassian.net/browse/IT-1#c2"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Failing earlier delivery on same connection c1 unblocks later delivery on conv-fail-unblock.
+	seedDeliveryViaComplete(t, ra, va.ID, "m-fail-1", []NewIntegrationDelivery{
+		{ID: "del_fail_1", NodeID: "n1", ConnectionID: c1.ID, ConversationID: "conv-fail-unblock", PayloadCiphertext: []byte("p1")},
+	})
+	clk.Advance(time.Second)
+	seedDeliveryViaComplete(t, ra, va.ID, "m-fail-2", []NewIntegrationDelivery{
+		{ID: "del_fail_2", NodeID: "n2", ConnectionID: c1.ID, ConversationID: "conv-fail-unblock", PayloadCiphertext: []byte("p2")},
+	})
+	if cl, err := d.ClaimDueDeliveries(ctx, 10); err != nil || len(cl) != 1 || cl[0].Delivery.ID != "del_fail_1" {
+		t.Fatalf("claim del_fail_1 = %+v, err=%v", cl, err)
+	}
+	if err := d.MarkDeliveryRetry(ctx, "del_fail_1", clk.Now().Add(time.Minute), "temp"); err != nil {
+		t.Fatal(err)
+	}
+	if blocked, err := d.ClaimDueDeliveries(ctx, 10); err != nil || len(blocked) != 0 {
+		t.Fatalf("del_fail_2 claimed while del_fail_1 in retry backoff: %+v, err=%v", blocked, err)
+	}
+	if err := d.MarkDeliveryFailed(ctx, "del_fail_1", "permanent 400"); err != nil {
+		t.Fatal(err)
+	}
+	if cl, err := d.ClaimDueDeliveries(ctx, 10); err != nil || len(cl) != 1 || cl[0].Delivery.ID != "del_fail_2" {
+		t.Fatalf("after del_fail_1 failed, expected del_fail_2 unblocked, got %+v err=%v", cl, err)
+	}
+	if err := d.MarkDeliveryDelivered(ctx, "del_fail_2", "https://ok"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Identical created_at siblings on the SAME connection c1 and conversation do NOT deadlock
+	// (strict tie-break (prev.created_at, prev.id) < (d.created_at, d.id)).
+	seedDeliveryViaComplete(t, ra, va.ID, "m-tie", []NewIntegrationDelivery{
+		{ID: "del_tie_b", NodeID: "n2", ConnectionID: c1.ID, ConversationID: "conv-tie", PayloadCiphertext: []byte("pb")},
+		{ID: "del_tie_a", NodeID: "n1", ConnectionID: c1.ID, ConversationID: "conv-tie", PayloadCiphertext: []byte("pa")},
+	})
+	tie1, err := d.ClaimDueDeliveries(ctx, 10)
+	if err != nil || len(tie1) != 1 || tie1[0].Delivery.ID != "del_tie_a" {
+		t.Fatalf("identical created_at tie1 = %+v, err=%v, want del_tie_a (no deadlock)", tie1, err)
+	}
+	if err := d.MarkDeliveryRetry(ctx, "del_tie_a", clk.Now().Add(time.Minute), "temp"); err != nil {
+		t.Fatal(err)
+	}
+	if blocked, err := d.ClaimDueDeliveries(ctx, 10); err != nil || len(blocked) != 0 {
+		t.Fatalf("del_tie_b claimed while earlier-id sibling del_tie_a pending retry: %+v, err=%v", blocked, err)
+	}
+	if err := d.MarkDeliveryDelivered(ctx, "del_tie_a", "https://ok"); err != nil {
+		t.Fatal(err)
+	}
+	tie2, err := d.ClaimDueDeliveries(ctx, 10)
+	if err != nil || len(tie2) != 1 || tie2[0].Delivery.ID != "del_tie_b" {
+		t.Fatalf("identical created_at tie2 = %+v, err=%v, want del_tie_b", tie2, err)
+	}
+	if err := d.MarkDeliveryDelivered(ctx, "del_tie_b", "https://ok"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Same conversation_id across TWO DIFFERENT connections (c1 vs c2) MUST NOT block each other.
+	seedDeliveryViaComplete(t, ra, va.ID, "m-diff-conn-1", []NewIntegrationDelivery{
+		{ID: "del_dc_1", NodeID: "n1", ConnectionID: c1.ID, ConversationID: "conv-shared-across-conns", PayloadCiphertext: []byte("p1")},
+	})
+	clk.Advance(time.Second)
+	seedDeliveryViaComplete(t, ra, va.ID, "m-diff-conn-2", []NewIntegrationDelivery{
+		{ID: "del_dc_2", NodeID: "n2", ConnectionID: c2.ID, ConversationID: "conv-shared-across-conns", PayloadCiphertext: []byte("p2")},
+	})
+	diffConnBatch, err := d.ClaimDueDeliveries(ctx, 10)
+	if err != nil || len(diffConnBatch) != 2 {
+		t.Fatalf("same conversation across different connections (c1 vs c2) must not block each other: got %d (%+v), err=%v, want 2", len(diffConnBatch), diffConnBatch, err)
+	}
+	for _, cl := range diffConnBatch {
+		if err := d.MarkDeliveryDelivered(ctx, cl.Delivery.ID, "https://ok"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 5. Deliveries with empty conversation_id do NOT block each other (neither on same connection in backoff nor across connections).
+	seedDeliveryViaComplete(t, ra, va.ID, "m-empty-c1-1", []NewIntegrationDelivery{
+		{ID: "del_empty_c1_1", NodeID: "n1", ConnectionID: c1.ID, ConversationID: "", PayloadCiphertext: []byte("p1")},
+	})
+	if err := d.MarkDeliveryRetry(ctx, "del_empty_c1_1", clk.Now().Add(5*time.Minute), "temp"); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Second)
+	seedDeliveryViaComplete(t, ra, va.ID, "m-empty-c1-2", []NewIntegrationDelivery{
+		{ID: "del_empty_c1_2", NodeID: "n2", ConnectionID: c1.ID, ConversationID: "", PayloadCiphertext: []byte("p2")},
+	})
+	seedDeliveryViaComplete(t, ra, va.ID, "m-empty-c2", []NewIntegrationDelivery{
+		{ID: "del_empty_c2", NodeID: "n3", ConnectionID: c2.ID, ConversationID: "", PayloadCiphertext: []byte("p3")},
+	})
+	emptyBatch, err := d.ClaimDueDeliveries(ctx, 10)
+	if err != nil || len(emptyBatch) != 2 {
+		t.Fatalf("empty conversation_id deliveries must not block each other: got %d (%+v), err=%v, want 2", len(emptyBatch), emptyBatch, err)
+	}
+	for _, cl := range emptyBatch {
+		if err := d.MarkDeliveryDelivered(ctx, cl.Delivery.ID, "https://ok"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.MarkDeliveryDelivered(ctx, "del_empty_c1_1", "https://ok"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 6. Distinct non-empty conversations on the SAME connection c1 do NOT block each other when earlier conv is in backoff.
+	seedDeliveryViaComplete(t, ra, va.ID, "m-distinct-1", []NewIntegrationDelivery{
+		{ID: "del_dist_alpha", NodeID: "n1", ConnectionID: c1.ID, ConversationID: "conv-alpha", PayloadCiphertext: []byte("p1")},
+	})
+	if err := d.MarkDeliveryRetry(ctx, "del_dist_alpha", clk.Now().Add(5*time.Minute), "temp"); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Second)
+	seedDeliveryViaComplete(t, ra, va.ID, "m-distinct-2", []NewIntegrationDelivery{
+		{ID: "del_dist_beta", NodeID: "n2", ConnectionID: c1.ID, ConversationID: "conv-beta", PayloadCiphertext: []byte("p2")},
+	})
+	distBatch, err := d.ClaimDueDeliveries(ctx, 10)
+	if err != nil || len(distBatch) != 1 || distBatch[0].Delivery.ID != "del_dist_beta" {
+		t.Fatalf("distinct conversations on same connection must not block each other: got %+v, err=%v, want [del_dist_beta]", distBatch, err)
+	}
+}
+
+func TestClaimDueDeliveriesSameMillisecondOrdersByDecisionID(t *testing.T) {
+	d, clk := openTest(t)
+	_, ra, va := setupLiveUser(t, d)
+
+	c1, err := ra.CreateConnection(ctx, CreateConnectionInput{
+		Provider: "jira", Name: "SameMS Jira", SecretsCiphertext: []byte("s1"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed two distinct messages at the EXACT same created_at millisecond (no clk.Advance):
+	// m1 gets the earlier monotonic decision_id but lexicographically larger delivery ID (del_zzz),
+	// while m2 gets the later decision_id but lexicographically smaller delivery ID (del_aaa).
+	seedDeliveryViaComplete(t, ra, va.ID, "m-samems-1", []NewIntegrationDelivery{
+		{ID: "del_zzz", NodeID: "n1", ConnectionID: c1.ID, ConversationID: "conv-same-ms", PayloadCiphertext: []byte("p1")},
+	})
+	seedDeliveryViaComplete(t, ra, va.ID, "m-samems-2", []NewIntegrationDelivery{
+		{ID: "del_aaa", NodeID: "n1", ConnectionID: c1.ID, ConversationID: "conv-same-ms", PayloadCiphertext: []byte("p2")},
+	})
+
+	var dec1, dec2, ct1, ct2 int64
+	if err := d.sql.QueryRowContext(ctx, `SELECT decision_id, created_at FROM integration_deliveries WHERE id = 'del_zzz'`).Scan(&dec1, &ct1); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.sql.QueryRowContext(ctx, `SELECT decision_id, created_at FROM integration_deliveries WHERE id = 'del_aaa'`).Scan(&dec2, &ct2); err != nil {
+		t.Fatal(err)
+	}
+	if ct1 != ct2 || dec1 >= dec2 {
+		t.Fatalf("test setup invariant broken: del_zzz=(dec:%d,ct:%d) del_aaa=(dec:%d,ct:%d)", dec1, ct1, dec2, ct2)
+	}
+
+	// del_zzz (smaller decision_id) MUST claim first despite "del_aaa" < "del_zzz".
+	first, err := d.ClaimDueDeliveries(ctx, 10)
+	if err != nil || len(first) != 1 || first[0].Delivery.ID != "del_zzz" {
+		t.Fatalf("same-ms FIFO first claim = %+v, err=%v, want [del_zzz]", first, err)
+	}
+
+	// Putting del_zzz into future retry backoff leaves connInFlight[c1] == 0; del_aaa MUST remain blocked.
+	if err := d.MarkDeliveryRetry(ctx, "del_zzz", clk.Now().Add(5*time.Minute), "503"); err != nil {
+		t.Fatal(err)
+	}
+	if blocked, err := d.ClaimDueDeliveries(ctx, 10); err != nil || len(blocked) != 0 {
+		t.Fatalf("del_aaa claimed while earlier decision_id del_zzz in retry backoff: %+v, err=%v", blocked, err)
+	}
+
+	// Once del_zzz completes, del_aaa unblocks cleanly.
+	clk.Advance(5 * time.Minute)
+	if reclaim, err := d.ClaimDueDeliveries(ctx, 10); err != nil || len(reclaim) != 1 || reclaim[0].Delivery.ID != "del_zzz" {
+		t.Fatalf("reclaim del_zzz = %+v, err=%v", reclaim, err)
+	}
+	if err := d.MarkDeliveryDelivered(ctx, "del_zzz", "https://acme.atlassian.net/browse/IT-1"); err != nil {
+		t.Fatal(err)
+	}
+	second, err := d.ClaimDueDeliveries(ctx, 10)
+	if err != nil || len(second) != 1 || second[0].Delivery.ID != "del_aaa" {
+		t.Fatalf("same-ms FIFO second claim = %+v, err=%v, want [del_aaa]", second, err)
+	}
+}
+
+func TestSoftDeleteConnectionPurgesThreadLinks(t *testing.T) {
+	d, _ := openTest(t)
+	_, ra, va := setupLiveUser(t, d)
+	_, rb, vb := setupLiveUser(t, d)
+
+	c1, err := ra.CreateConnection(ctx, CreateConnectionInput{
+		Provider: "jira", Name: "DeleteMe", ConfigJSON: []byte(`{"origin":"https://a.atlassian.net"}`), SecretsCiphertext: []byte("s1"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := ra.CreateConnection(ctx, CreateConnectionInput{
+		Provider: "jira", Name: "KeepMe", ConfigJSON: []byte(`{"origin":"https://a.atlassian.net"}`), SecretsCiphertext: []byte("s2"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cBob, err := rb.CreateConnection(ctx, CreateConnectionInput{
+		Provider: "jira", Name: "BobJira", ConfigJSON: []byte(`{"origin":"https://b.atlassian.net"}`), SecretsCiphertext: []byte("sb"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seedLink := func(r *UserRepo, verID int64, msgID, delID, connID, origin, convID, issueKey string) {
+		t.Helper()
+		seedDeliveryViaComplete(t, r, verID, msgID, []NewIntegrationDelivery{
+			{ID: delID, NodeID: "n1", ConnectionID: connID, ConversationID: convID, PayloadCiphertext: []byte("p")},
+		})
+		if err := d.MarkDeliveryDeliveredWithLink(ctx, delID, origin+"/browse/"+issueKey, "create", issueKey, &IntegrationThreadLinkUpsert{
+			ConversationID: convID, ConnectionID: connID, ProjectKey: "IT", OriginNodeID: "n1",
+			Origin: origin, IssueKey: issueKey, InternetMsgID: "<" + msgID + "@ex>",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedLink(ra, va.ID, "m1", "del_sd_1", c1.ID, "https://a.atlassian.net", "conv-1", "IT-1")
+	seedLink(ra, va.ID, "m2", "del_sd_2", c2.ID, "https://a.atlassian.net", "conv-1", "IT-2")
+	seedLink(rb, vb.ID, "m3", "del_sd_3", cBob.ID, "https://b.atlassian.net", "conv-1", "IT-3")
+
+	if err := ra.SoftDeleteConnection(ctx, c1.ID); err != nil {
+		t.Fatalf("SoftDeleteConnection(c1): %v", err)
+	}
+	if _, err := ra.GetThreadLink(ctx, c1.ID, "IT", "n1", "conv-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("c1 thread link survived SoftDeleteConnection: %v", err)
+	}
+	if got, err := ra.GetThreadLink(ctx, c2.ID, "IT", "n1", "conv-1"); err != nil || got.IssueKey != "IT-2" {
+		t.Fatalf("c2 thread link disturbed by c1 soft-delete: %+v, err=%v", got, err)
+	}
+	if got, err := rb.GetThreadLink(ctx, cBob.ID, "IT", "n1", "conv-1"); err != nil || got.IssueKey != "IT-3" {
+		t.Fatalf("bob thread link disturbed by alice soft-delete: %+v, err=%v", got, err)
+	}
+}
+
+func TestUpdateConnectionOriginChangePurgesOrPreservesThreadLinks(t *testing.T) {
+	d, _ := openTest(t)
+	_, ra, va := setupLiveUser(t, d)
+
+	c1, err := ra.CreateConnection(ctx, CreateConnectionInput{
+		Provider: "jira", Name: "Site A", ConfigJSON: []byte(`{"origin":"https://site-a.atlassian.net"}`), SecretsCiphertext: []byte("s1"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := ra.CreateConnection(ctx, CreateConnectionInput{
+		Provider: "jira", Name: "Other Conn", ConfigJSON: []byte(`{"origin":"https://site-a.atlassian.net"}`), SecretsCiphertext: []byte("s2"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, s := range []struct{ msg, del, cid, key string }{
+		{"m1", "del_u1", c1.ID, "IT-10"},
+		{"m2", "del_u2", c2.ID, "IT-20"},
+	} {
+		seedDeliveryViaComplete(t, ra, va.ID, s.msg, []NewIntegrationDelivery{
+			{ID: s.del, NodeID: "n1", ConnectionID: s.cid, ConversationID: "conv-upd", PayloadCiphertext: []byte("p")},
+		})
+		if err := d.MarkDeliveryDeliveredWithLink(ctx, s.del, "https://site-a.atlassian.net/browse/"+s.key, "create", s.key, &IntegrationThreadLinkUpsert{
+			ConversationID: "conv-upd", ConnectionID: s.cid, ProjectKey: "IT", OriginNodeID: "n1",
+			Origin: "https://site-a.atlassian.net", IssueKey: s.key, InternetMsgID: "<" + s.msg + "@ex>",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Name-only change (same $.origin) MUST preserve thread links.
+	if _, err := ra.UpdateConnection(ctx, c1.ID, UpdateConnectionInput{
+		Name:       "Site A Renamed",
+		ConfigJSON: []byte(`{"origin":"https://site-a.atlassian.net"}`),
+	}); err != nil {
+		t.Fatalf("UpdateConnection(same origin): %v", err)
+	}
+	if got, err := ra.GetThreadLink(ctx, c1.ID, "IT", "n1", "conv-upd"); err != nil || got.IssueKey != "IT-10" {
+		t.Fatalf("name-only UpdateConnection must preserve thread links: got %+v err=%v", got, err)
+	}
+
+	// Changing $.origin MUST purge thread links for c1 while preserving c2.
+	if _, err := ra.UpdateConnection(ctx, c1.ID, UpdateConnectionInput{
+		Name:       "Site B",
+		ConfigJSON: []byte(`{"origin":"https://site-b.atlassian.net"}`),
+	}); err != nil {
+		t.Fatalf("UpdateConnection(new origin): %v", err)
+	}
+	if _, err := ra.GetThreadLink(ctx, c1.ID, "IT", "n1", "conv-upd"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("origin change must purge c1 thread links, got %v", err)
+	}
+	if got, err := ra.GetThreadLink(ctx, c2.ID, "IT", "n1", "conv-upd"); err != nil || got.IssueKey != "IT-20" {
+		t.Fatalf("c2 thread links disturbed by c1 origin change: %+v err=%v", got, err)
+	}
+}
+
+func TestPublishDraftAndActivateVersionPruneThreadLinks(t *testing.T) {
+	d, _ := openTest(t)
+	_, ra, _ := setupLiveUser(t, d)
+	_, rb, _ := setupLiveUser(t, d)
+
+	cAlice, err := ra.CreateConnection(ctx, CreateConnectionInput{
+		Provider: "jira", Name: "Alice Jira", ConfigJSON: []byte(`{"origin":"https://acme.atlassian.net"}`), SecretsCiphertext: []byte("sa"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cAlice2, err := ra.CreateConnection(ctx, CreateConnectionInput{
+		Provider: "jira", Name: "Alice Jira 2", ConfigJSON: []byte(`{"origin":"https://acme2.atlassian.net"}`), SecretsCiphertext: []byte("sa2"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cBob, err := rb.CreateConnection(ctx, CreateConnectionInput{
+		Provider: "jira", Name: "Bob Jira", ConfigJSON: []byte(`{"origin":"https://bob.atlassian.net"}`), SecretsCiphertext: []byte("sb"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type threadNodeSpec struct {
+		connID     string
+		projectKey string
+		tcVal      string
+	}
+	wfWithThreadNodeSpecs := func(nodes map[string]threadNodeSpec) []byte {
+		var branches []string
+		var nodeParts []string
+		i := 0
+		for nid, spec := range nodes {
+			i++
+			branches = append(branches, fmt.Sprintf(`{"id":"b%d","label":"B%d","next_id":%q}`, i, i, nid))
+			paramsJSON := `{}`
+			if spec.tcVal != "" {
+				paramsJSON = fmt.Sprintf(`{"project_key":%q,"thread_comments":%q}`, spec.projectKey, spec.tcVal)
+			}
+			nodeParts = append(nodeParts, fmt.Sprintf(
+				`%q:{"id":%q,"type":"integration","title":"Node %s","connection_id":%q,"params":%s}`,
+				nid, nid, nid, spec.connID, paramsJSON,
+			))
+		}
+		andNode := fmt.Sprintf(`"n_and":{"id":"n_and","type":"and","title":"Fan","branches":[%s]}`, strings.Join(branches, ","))
+		all := append([]string{andNode}, nodeParts...)
+		return []byte(fmt.Sprintf(`{"ir_version":1,"root_id":"n_and","nodes":{%s}}`, strings.Join(all, ",")))
+	}
+
+	v1 := publish(t, ra, wfWithThreadNodeSpecs(map[string]threadNodeSpec{
+		"n_keep":          {connID: cAlice.ID, projectKey: "IT", tcVal: "1"},
+		"n_disable":       {connID: cAlice.ID, projectKey: "IT", tcVal: "1"},
+		"n_remove":        {connID: cAlice.ID, projectKey: "IT", tcVal: "1"},
+		"n_retarget_proj": {connID: cAlice.ID, projectKey: "IT", tcVal: "1"},
+		"n_retarget_conn": {connID: cAlice.ID, projectKey: "IT", tcVal: "1"},
+	}))
+	vBob := publish(t, rb, wfWithThreadNodeSpecs(map[string]threadNodeSpec{
+		"n_disable": {connID: cBob.ID, projectKey: "IT", tcVal: "1"},
+		"n_remove":  {connID: cBob.ID, projectKey: "IT", tcVal: "1"},
+	}))
+
+	seedLinks := func(r *UserRepo, verID int64, connID, projectKey, origin, prefix string, nodeIDs []string) {
+		t.Helper()
+		for _, nid := range nodeIDs {
+			msgID := prefix + "-" + nid
+			delID := "del_" + prefix + "_" + nid
+			seedDeliveryViaComplete(t, r, verID, msgID, []NewIntegrationDelivery{
+				{ID: delID, NodeID: nid, ConnectionID: connID, ConversationID: "conv-pub", PayloadCiphertext: []byte("p")},
+			})
+			if err := d.MarkDeliveryDeliveredWithLink(ctx, delID, origin+"/browse/"+projectKey+"-1", "create", projectKey+"-1", &IntegrationThreadLinkUpsert{
+				ConversationID: "conv-pub", ConnectionID: connID, ProjectKey: projectKey, OriginNodeID: nid,
+				Origin: origin, IssueKey: projectKey + "-1", InternetMsgID: "<" + msgID + "@ex>",
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	seedLinks(ra, v1.ID, cAlice.ID, "IT", "https://acme.atlassian.net", "p1", []string{
+		"n_keep", "n_disable", "n_remove", "n_retarget_proj", "n_retarget_conn",
+	})
+	seedLinks(rb, vBob.ID, cBob.ID, "IT", "https://bob.atlassian.net", "bob", []string{"n_disable", "n_remove"})
+
+	// Publish v2:
+	// - n_keep stays (cAlice, IT, thread_comments="1")
+	// - n_disable becomes thread_comments="0"
+	// - n_remove is removed
+	// - n_retarget_proj keeps thread_comments="1" and cAlice, but changes project_key IT -> OPS in-place
+	// - n_retarget_conn keeps thread_comments="1" and project_key IT, but changes connection_id cAlice -> cAlice2 in-place
+	v2 := publish(t, ra, wfWithThreadNodeSpecs(map[string]threadNodeSpec{
+		"n_keep":          {connID: cAlice.ID, projectKey: "IT", tcVal: "1"},
+		"n_disable":       {connID: cAlice.ID, projectKey: "IT", tcVal: "0"},
+		"n_retarget_proj": {connID: cAlice.ID, projectKey: "OPS", tcVal: "1"},
+		"n_retarget_conn": {connID: cAlice2.ID, projectKey: "IT", tcVal: "1"},
+	}))
+
+	if _, err := ra.GetThreadLink(ctx, cAlice.ID, "IT", "n_keep", "conv-pub"); err != nil {
+		t.Fatalf("PublishDraft pruned active thread_comments=1 link n_keep: %v", err)
+	}
+	if _, err := ra.GetThreadLink(ctx, cAlice.ID, "IT", "n_disable", "conv-pub"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("PublishDraft must prune link n_disable when thread_comments!=1, got %v", err)
+	}
+	if _, err := ra.GetThreadLink(ctx, cAlice.ID, "IT", "n_remove", "conv-pub"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("PublishDraft must prune removed node link n_remove, got %v", err)
+	}
+	if _, err := ra.GetThreadLink(ctx, cAlice.ID, "IT", "n_retarget_proj", "conv-pub"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("PublishDraft must prune stale (cAlice, IT) link when n_retarget_proj changes project_key IT->OPS in-place, got %v", err)
+	}
+	if _, err := ra.GetThreadLink(ctx, cAlice.ID, "IT", "n_retarget_conn", "conv-pub"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("PublishDraft must prune stale (cAlice, IT) link when n_retarget_conn changes connection_id cAlice->cAlice2 in-place, got %v", err)
+	}
+	// Bob's links with the same origin_node_id must be completely untouched.
+	if _, err := rb.GetThreadLink(ctx, cBob.ID, "IT", "n_disable", "conv-pub"); err != nil {
+		t.Fatalf("alice PublishDraft disturbed bob's n_disable link: %v", err)
+	}
+
+	// Seed new links matching v2's updated (connection_id, project_key) targets, then test ActivateVersion both directions.
+	seedLinks(ra, v2.ID, cAlice.ID, "OPS", "https://acme.atlassian.net", "v2p", []string{"n_retarget_proj"})
+	seedLinks(ra, v2.ID, cAlice2.ID, "IT", "https://acme2.atlassian.net", "v2c", []string{"n_retarget_conn"})
+
+	// Reverting to v1 must prune v2's retargeted links (OPS on n_retarget_proj and cAlice2 on n_retarget_conn).
+	if err := ra.ActivateVersion(ctx, v1.ID); err != nil {
+		t.Fatalf("ActivateVersion(v1): %v", err)
+	}
+	if _, err := ra.GetThreadLink(ctx, cAlice.ID, "OPS", "n_retarget_proj", "conv-pub"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ActivateVersion(v1) must prune v2 OPS link on n_retarget_proj, got %v", err)
+	}
+	if _, err := ra.GetThreadLink(ctx, cAlice2.ID, "IT", "n_retarget_conn", "conv-pub"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ActivateVersion(v1) must prune v2 cAlice2 link on n_retarget_conn, got %v", err)
+	}
+
+	// Re-seed v1 links on n_disable, n_remove, n_retarget_proj, n_retarget_conn, then activate v2 -> all four must be pruned.
+	seedLinks(ra, v1.ID, cAlice.ID, "IT", "https://acme.atlassian.net", "p2", []string{
+		"n_disable", "n_remove", "n_retarget_proj", "n_retarget_conn",
+	})
+	if err := ra.ActivateVersion(ctx, v2.ID); err != nil {
+		t.Fatalf("ActivateVersion(v2): %v", err)
+	}
+	if _, err := ra.GetThreadLink(ctx, cAlice.ID, "IT", "n_keep", "conv-pub"); err != nil {
+		t.Fatalf("ActivateVersion pruned live link n_keep: %v", err)
+	}
+	if _, err := ra.GetThreadLink(ctx, cAlice.ID, "IT", "n_disable", "conv-pub"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ActivateVersion must prune n_disable (thread_comments=0), got %v", err)
+	}
+	if _, err := ra.GetThreadLink(ctx, cAlice.ID, "IT", "n_remove", "conv-pub"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ActivateVersion must prune removed node n_remove, got %v", err)
+	}
+	if _, err := ra.GetThreadLink(ctx, cAlice.ID, "IT", "n_retarget_proj", "conv-pub"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ActivateVersion must prune stale IT link on n_retarget_proj (now OPS), got %v", err)
+	}
+	if _, err := ra.GetThreadLink(ctx, cAlice.ID, "IT", "n_retarget_conn", "conv-pub"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ActivateVersion must prune stale cAlice link on n_retarget_conn (now cAlice2), got %v", err)
+	}
+}
+
+func TestPruneIntegrationThreadLinks(t *testing.T) {
+	d, clk := openTest(t)
+	u, r, v := setupLiveUser(t, d)
+
+	conn, err := r.CreateConnection(ctx, CreateConnectionInput{
+		Provider: "jira", Name: "Jira", ConfigJSON: []byte(`{"origin":"https://acme.atlassian.net"}`), SecretsCiphertext: []byte("s"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldDelMs := clk.Now().Add(-15 * 24 * time.Hour).UnixMilli()
+	oldLinkMs := clk.Now().Add(-181 * 24 * time.Hour).UnixMilli()
+	keep179Ms := clk.Now().Add(-179 * 24 * time.Hour).UnixMilli()
+	keep30Ms := clk.Now().Add(-30 * 24 * time.Hour).UnixMilli()
+
+	var decID int64
+	if err := d.sql.QueryRowContext(ctx, `INSERT INTO decisions (user_id, immutable_msg_id, workflow_version_id, decided_at) VALUES (?, 'd-tl', ?, ?) RETURNING id`,
+		u.ID, v.ID, clk.Now().UnixMilli()).Scan(&decID); err != nil {
+		t.Fatal(err)
+	}
+
+	const oldLinksCount = pruneChunkSize + 5
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One 15-day-old delivery (must be pruned by 14-day delivery retention).
+	if _, err := tx.ExecContext(ctx, `INSERT INTO integration_deliveries (id, user_id, decision_id, immutable_msg_id, workflow_version_id, node_id, connection_id, payload_ciphertext, status, attempts, next_attempt_at, created_at, updated_at)
+		VALUES ('del_tl_old', ?, ?, 'm-tl-old', ?, 'n1', ?, x'', 'delivered', 1, ?, ?, ?)`,
+		u.ID, decID, v.ID, conn.ID, oldDelMs, oldDelMs, oldDelMs); err != nil {
+		t.Fatal(err)
+	}
+	// >pruneChunkSize thread links older than 180 days (must be pruned).
+	for i := 0; i < oldLinksCount; i++ {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO integration_thread_links (user_id, conversation_id, connection_id, project_key, origin_node_id, origin, issue_key, is_jsm, root_internet_msg_id, last_internet_msg_id, updated_at)
+			VALUES (?, ?, ?, 'IT', 'n1', 'https://acme.atlassian.net', ?, 0, '<r@ex>', '<r@ex>', ?)`,
+			u.ID, fmt.Sprintf("conv-old-%04d", i), conn.ID, fmt.Sprintf("IT-%d", i), oldLinkMs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 30-day-old and 179-day-old thread links (must survive).
+	if _, err := tx.ExecContext(ctx, `INSERT INTO integration_thread_links (user_id, conversation_id, connection_id, project_key, origin_node_id, origin, issue_key, is_jsm, root_internet_msg_id, last_internet_msg_id, updated_at)
+		VALUES (?, 'conv-30d', ?, 'IT', 'n1', 'https://acme.atlassian.net', 'IT-30', 0, '<r30@ex>', '<r30@ex>', ?)`,
+		u.ID, conn.ID, keep30Ms); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO integration_thread_links (user_id, conversation_id, connection_id, project_key, origin_node_id, origin, issue_key, is_jsm, root_internet_msg_id, last_internet_msg_id, updated_at)
+		VALUES (?, 'conv-179d', ?, 'IT', 'n1', 'https://acme.atlassian.net', 'IT-179', 0, '<r179@ex>', '<r179@ex>', ?)`,
+		u.ID, conn.ID, keep179Ms); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := d.Prune(ctx)
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if res.ThreadLinks != oldLinksCount {
+		t.Fatalf("PruneResult.ThreadLinks = %d, want %d (full=%+v)", res.ThreadLinks, oldLinksCount, res)
+	}
+	if res.Deliveries != 1 {
+		t.Fatalf("PruneResult.Deliveries = %d, want 1", res.Deliveries)
+	}
+	if got, err := r.GetThreadLink(ctx, conn.ID, "IT", "n1", "conv-30d"); err != nil || got.IssueKey != "IT-30" {
+		t.Fatalf("30-day-old thread link must survive Prune: got %+v err=%v", got, err)
+	}
+	if got, err := r.GetThreadLink(ctx, conn.ID, "IT", "n1", "conv-179d"); err != nil || got.IssueKey != "IT-179" {
+		t.Fatalf("179-day-old thread link must survive Prune: got %+v err=%v", got, err)
+	}
+	var left int
+	d.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM integration_thread_links`).Scan(&left)
+	if left != 2 {
+		t.Fatalf("expected exactly 2 thread links remaining, got %d", left)
 	}
 }

@@ -1,3 +1,19 @@
+{{define "integration_body_opt"}}
+<div id="body-opt-{{.NodeID}}" class="integration-body-opt"{{if .OOB}} hx-swap-oob="outerHTML"{{end}}>
+  <span class="field-hint">{{if .AllowBody}}Available tokens: from, from_name, subject, body_preview, body, folder, matched_path, web_link, received_at.{{else}}Available tokens: from, from_name, subject, body_preview, folder, matched_path, web_link, received_at.{{end}}</span>
+  {{if .AllowBody}}
+  <label class="check-row"><input type="checkbox" name="include_body" value="1"{{if .IncludeBody}} checked{{end}}> Include full email body</label>
+  {{end}}
+</div>
+{{end}}
+
+{{define "jira_editor_response"}}
+{{template "jira_fields" .JiraEditor}}
+{{- if .BodyOpt}}
+{{template "integration_body_opt" .BodyOpt}}
+{{- end}}
+{{end}}
+
 {{define "jira_fields"}}
 <div id="jira-editor-{{.NodeID}}" class="jira-editor-slot">
 {{- if .Active}}
@@ -19,28 +35,28 @@
     <label for="pk-{{.NodeID}}">Jira / JSM space</label>
     {{if .SpacesTruncated}}
     <p class="jira-notice jira-notice--warn" role="status">Showing the first 200 spaces (list truncated). Type a space key below if yours is not listed.</p>
-    <input id="pk-{{.NodeID}}" name="param_project_key" type="text" list="jira-spaces-list-{{.NodeID}}" value="{{.ProjectKey}}" placeholder="e.g., OPS"{{if .ProjectKeyError}} aria-invalid="true"{{if .ProjectKeyErrID}} aria-errormessage="{{.ProjectKeyErrID}}"{{end}}{{end}} hx-get="/integrations/jira-editor?node_id={{.NodeID}}" hx-trigger="change" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}" hx-sync="closest form:replace">
+    <input id="pk-{{.NodeID}}" name="param_project_key" type="text" list="jira-spaces-list-{{.NodeID}}" value="{{.ProjectKey}}" placeholder="e.g., OPS"{{if .ProjectKeyError}} aria-invalid="true"{{if .ProjectKeyErrID}} aria-errormessage="{{.ProjectKeyErrID}}"{{end}}{{end}} hx-get="/integrations/jira-editor?node_id={{.NodeID}}" hx-trigger="change" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}, #jira-tc-{{.NodeID}}, #jira-tc-present-{{.NodeID}}" hx-sync="closest form:replace">
     <datalist id="jira-spaces-list-{{.NodeID}}">
       {{range .Spaces}}
       <option value="{{.Key}}">{{.Label}}</option>
       {{end}}
     </datalist>
     {{else if .SpacesLoaded}}
-    <select id="pk-{{.NodeID}}" name="param_project_key"{{if .ProjectKeyError}} aria-invalid="true"{{if .ProjectKeyErrID}} aria-errormessage="{{.ProjectKeyErrID}}"{{end}}{{end}} hx-get="/integrations/jira-editor?node_id={{.NodeID}}" hx-trigger="change" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}" hx-sync="closest form:replace">
+    <select id="pk-{{.NodeID}}" name="param_project_key"{{if .ProjectKeyError}} aria-invalid="true"{{if .ProjectKeyErrID}} aria-errormessage="{{.ProjectKeyErrID}}"{{end}}{{end}} hx-get="/integrations/jira-editor?node_id={{.NodeID}}" hx-trigger="change" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}, #jira-tc-{{.NodeID}}, #jira-tc-present-{{.NodeID}}" hx-sync="closest form:replace">
       <option value="">Select a space…</option>
       {{range .Spaces}}
       <option value="{{.Key}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>
       {{end}}
     </select>
     {{else}}
-    <input id="pk-{{.NodeID}}" name="param_project_key" type="text" value="{{.ProjectKey}}" placeholder="e.g., OPS"{{if .ProjectKeyError}} aria-invalid="true"{{if .ProjectKeyErrID}} aria-errormessage="{{.ProjectKeyErrID}}"{{end}}{{end}} hx-get="/integrations/jira-editor?node_id={{.NodeID}}" hx-trigger="change" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}" hx-sync="closest form:replace">
+    <input id="pk-{{.NodeID}}" name="param_project_key" type="text" value="{{.ProjectKey}}" placeholder="e.g., OPS"{{if .ProjectKeyError}} aria-invalid="true"{{if .ProjectKeyErrID}} aria-errormessage="{{.ProjectKeyErrID}}"{{end}}{{end}} hx-get="/integrations/jira-editor?node_id={{.NodeID}}" hx-trigger="change" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}, #jira-tc-{{.NodeID}}, #jira-tc-present-{{.NodeID}}" hx-sync="closest form:replace">
     {{end}}
   </div>
 
   {{if .ShowSwitchToJSM}}
   <div class="jira-notice jira-notice--info" role="status">
     <p>This step uses legacy Jira Issue mode on a JSM service desk.</p>
-    <a class="button button-quiet button-sm" href="/?edit={{.NodeID}}&amp;jira_refresh=1&amp;connection_id={{.ConnectionID}}&amp;param_project_key={{.ProjectKey}}&amp;param_mode=jsm" hx-get="/integrations/jira-editor?node_id={{.NodeID}}&amp;param_mode=jsm" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-sync="closest form:replace">Switch to JSM Request Type</a>
+    <a class="button button-quiet button-sm" href="/?edit={{.NodeID}}&amp;jira_refresh=1&amp;connection_id={{.ConnectionID}}&amp;param_project_key={{.ProjectKey}}&amp;param_mode=jsm{{if not .ThreadCommentsDisabled}}&amp;param_thread_comments_present=1{{if .ThreadComments}}&amp;param_thread_comments=1{{end}}{{end}}" hx-get="/integrations/jira-editor?node_id={{.NodeID}}&amp;param_mode=jsm" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}, #jira-tc-{{.NodeID}}, #jira-tc-present-{{.NodeID}}" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-sync="closest form:replace">Switch to JSM Request Type</a>
   </div>
   {{end}}
 
@@ -53,7 +69,7 @@
     <div class="field">
       <label for="rt-{{.NodeID}}">JSM Request Type</label>
       {{if .RequestTypesLoaded}}
-      <select id="rt-{{.NodeID}}" name="param_request_type_id"{{if .RequestTypeError}} aria-invalid="true"{{if .RequestTypeErrID}} aria-errormessage="{{.RequestTypeErrID}}"{{end}}{{end}} hx-get="/integrations/jira-editor?node_id={{.NodeID}}" hx-trigger="change" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}, #sd-{{.NodeID}}, #rt-{{.NodeID}}, #pm-{{.NodeID}}" hx-sync="closest form:replace">
+      <select id="rt-{{.NodeID}}" name="param_request_type_id"{{if .RequestTypeError}} aria-invalid="true"{{if .RequestTypeErrID}} aria-errormessage="{{.RequestTypeErrID}}"{{end}}{{end}} hx-get="/integrations/jira-editor?node_id={{.NodeID}}" hx-trigger="change" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}, #sd-{{.NodeID}}, #rt-{{.NodeID}}, #pm-{{.NodeID}}, #jira-tc-{{.NodeID}}, #jira-tc-present-{{.NodeID}}" hx-sync="closest form:replace">
         <option value="">Select a Request Type…</option>
         {{range .RequestTypes}}
         <option value="{{.ID}}"{{if .Selected}} selected{{end}}>{{.Name}}</option>
@@ -116,7 +132,7 @@
     <div class="field">
       <label for="it-{{.NodeID}}">Jira issue type</label>
       {{if .IssueTypesLoaded}}
-      <select id="it-{{.NodeID}}" name="param_issue_type"{{if .IssueTypeError}} aria-invalid="true"{{if .IssueTypeErrID}} aria-errormessage="{{.IssueTypeErrID}}"{{end}}{{end}} hx-get="/integrations/jira-editor?node_id={{.NodeID}}" hx-trigger="change" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}, #it-{{.NodeID}}, #pm-{{.NodeID}}" hx-sync="closest form:replace">
+      <select id="it-{{.NodeID}}" name="param_issue_type"{{if .IssueTypeError}} aria-invalid="true"{{if .IssueTypeErrID}} aria-errormessage="{{.IssueTypeErrID}}"{{end}}{{end}} hx-get="/integrations/jira-editor?node_id={{.NodeID}}" hx-trigger="change" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}, #it-{{.NodeID}}, #pm-{{.NodeID}}, #jira-tc-{{.NodeID}}, #jira-tc-present-{{.NodeID}}" hx-sync="closest form:replace">
         <option value="">Select an issue type…</option>
         {{range .IssueTypes}}
         <option value="{{.Name}}"{{if .Selected}} selected{{end}}>{{.Name}}</option>
@@ -132,6 +148,17 @@
     {{end}}
   {{end}}
 
+  <div class="field">
+    {{if not .ThreadCommentsDisabled}}
+    <input type="hidden" id="jira-tc-present-{{.NodeID}}" name="param_thread_comments_present" value="1">
+    {{end}}
+    <label class="check-row"><input type="checkbox" id="jira-tc-{{.NodeID}}" name="param_thread_comments" value="1"{{if .ThreadComments}} checked{{end}}{{if .ThreadCommentsDisabled}} disabled{{end}}> Add future replies on the same thread as comments (internal notes on JSM; standard comments on Jira projects)</label>
+    {{if .ThreadCommentsDisabled}}
+    <div class="jira-notice jira-notice--info" role="status">Thread comments are disabled globally by administrator configuration (<code>INTEGRATION_THREAD_COMMENTS=false</code>).</div>
+    {{end}}
+    <span class="field-hint">Only unread Inbox mail is synced; add a Known conversation thread rule (with its Yes lane left empty) if replies should follow the linked ticket.</span>
+  </div>
+
   {{if and .ShowRetry (not .JSMFields)}}
     {{range .PreservedFieldValues}}
     <input type="hidden" name="jsm_field_val_{{.FieldID}}" value="{{.Value}}">
@@ -139,7 +166,7 @@
   {{end}}
   {{if .ShowRetry}}
   <div>
-    <button type="button" class="button-quiet button-sm" hx-get="/integrations/jira-editor?node_id={{.NodeID}}" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}, #sd-{{.NodeID}}, #rt-{{.NodeID}}, #it-{{.NodeID}}, #pm-{{.NodeID}}, #jira-editor-{{.NodeID}} [name^='jsm_field_val_']" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-sync="closest form:replace">Retry loading Jira options</button>
+    <button type="button" class="button-quiet button-sm" hx-get="/integrations/jira-editor?node_id={{.NodeID}}" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}, #sd-{{.NodeID}}, #rt-{{.NodeID}}, #it-{{.NodeID}}, #pm-{{.NodeID}}, #jira-tc-{{.NodeID}}, #jira-tc-present-{{.NodeID}}, #jira-editor-{{.NodeID}} [name^='jsm_field_val_']" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-sync="closest form:replace">Retry loading Jira options</button>
   </div>
   {{end}}
 
@@ -179,8 +206,14 @@
   {{range .PreservedFieldValues}}
   <input type="hidden" name="jsm_field_val_{{.FieldID}}" value="{{.Value}}">
   {{end}}
+  {{if or .ThreadCommentsPresent .ThreadComments}}
+  <input type="hidden" id="jira-tc-present-{{.NodeID}}" name="param_thread_comments_present" value="1">
+  {{end}}
+  {{if .ThreadComments}}
+  <input type="hidden" id="jira-tc-{{.NodeID}}" name="param_thread_comments" value="1">
+  {{end}}
   <div>
-    <button type="button" class="button-quiet button-sm" hx-get="/integrations/jira-editor?node_id={{.NodeID}}" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}, #sd-{{.NodeID}}, #rt-{{.NodeID}}, #it-{{.NodeID}}, #pm-{{.NodeID}}, #jira-editor-{{.NodeID}} [name^='jsm_field_val_']" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-sync="closest form:replace">Retry loading Jira options</button>
+    <button type="button" class="button-quiet button-sm" hx-get="/integrations/jira-editor?node_id={{.NodeID}}" hx-include="#conn-{{.NodeID}}, #pk-{{.NodeID}}, #sd-{{.NodeID}}, #rt-{{.NodeID}}, #it-{{.NodeID}}, #pm-{{.NodeID}}, #jira-tc-{{.NodeID}}, #jira-tc-present-{{.NodeID}}, #jira-editor-{{.NodeID}} [name^='jsm_field_val_']" hx-target="#jira-editor-{{.NodeID}}" hx-swap="outerHTML" hx-sync="closest form:replace">Retry loading Jira options</button>
   </div>
   {{if .FieldError}}
   <p class="field-error" id="err-params-{{.NodeID}}">{{.FieldError}}</p>

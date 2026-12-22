@@ -21,6 +21,7 @@ import (
 type Email struct {
 	ImmutableID        string
 	ConversationID     string
+	ReplyTargetIDs     []string
 	FromAddress        string
 	FromName           string
 	To                 []string
@@ -42,6 +43,10 @@ type ThreadRoute struct {
 
 // KnownThreadLookup returns the tracked route for a conversation, if any.
 type KnownThreadLookup func(ctx context.Context, conversationID string) (ThreadRoute, bool, error)
+
+// JiraThreadFollowUpLookup returns active integration node IDs linked to a
+// tracked Jira thread whose stored Message-ID matches replyTargetIDs.
+type JiraThreadFollowUpLookup func(ctx context.Context, conversationID string, replyTargetIDs []string) ([]string, error)
 
 // GALMemberLookup checks whether senderEmail belongs to a cached GAL ref
 // ('dept:<name>' or 'group:<entra_id>').
@@ -75,10 +80,11 @@ type DeciderFunc func(ctx context.Context, node *ir.Node, email Email) (DeciderA
 
 // Deps are the injected inputs that make Trace deterministic.
 type Deps struct {
-	Now             time.Time // required when the tree has an age_days rule
-	KnownThread     KnownThreadLookup
-	GALMemberLookup GALMemberLookup
-	Decide          DeciderFunc
+	Now                time.Time // required when the tree has an age_days rule
+	KnownThread        KnownThreadLookup
+	JiraThreadFollowUp JiraThreadFollowUpLookup
+	GALMemberLookup    GALMemberLookup
+	Decide             DeciderFunc
 }
 
 // Trace errors.
@@ -152,6 +158,7 @@ type PlannedIntegration struct {
 	IncludeBody     bool              `json:"include_body,omitempty"`
 	Params          map[string]string `json:"params,omitempty"`
 	MatchedPath     string            `json:"matched_path,omitempty"`
+	FollowThread    bool              `json:"follow_thread,omitempty"`
 }
 
 // Effects is the net result of the path. Placement is keep_inbox whenever no
@@ -182,9 +189,10 @@ type Result struct {
 }
 
 // Trace walks w for email. A known_thread rule whose Yes lane is open follows
-// the tracked route's destination, which is how "Replies follow here" takes
-// effect; conversation_routes are consulted nowhere else. On a decider or
-// lookup failure Trace returns the steps taken so far with the error.
+// the tracked folder route and any active Jira thread follow-up integrations,
+// which is how "Replies follow here" and thread-linked Jira comments take
+// effect. On a decider or lookup failure Trace returns the steps taken so far
+// with the error.
 func Trace(ctx context.Context, w *ir.Workflow, email Email, deps Deps) (Result, error) {
 	res := Result{Effects: Effects{Placement: ir.PlacementKeepInbox, Folder: ir.BinInbox, Categories: []string{}}}
 	if w == nil || w.RootID == "" || w.Nodes[w.RootID] == nil {
@@ -217,7 +225,7 @@ func traceFrom(ctx context.Context, w *ir.Workflow, res *Result, visited map[ir.
 		var err error
 		switch {
 		case node.Type == ir.TypeRule && node.Rule != nil:
-			next, err = traceRule(ctx, res, node, email, deps)
+			next, err = traceRule(ctx, w, res, node, path, email, deps)
 			if err == nil {
 				last := res.Steps[len(res.Steps)-1]
 				path = append(path, fmt.Sprintf("%s:%s", node.ID, last.BranchID))
@@ -290,7 +298,15 @@ func traceIntegration(res *Result, node *ir.Node, path []string) ir.NodeID {
 		next = in.NextID
 	}
 	res.Steps = append(res.Steps, step)
-	res.Effects.Integrations = append(res.Effects.Integrations, PlannedIntegration{
+	if !hasPlannedIntegration(res.Effects.Integrations, node.ID) {
+		res.Effects.Integrations = append(res.Effects.Integrations, plannedIntegrationForNode(node, matchedPath))
+	}
+	return next
+}
+
+func plannedIntegrationForNode(node *ir.Node, matchedPath string) PlannedIntegration {
+	in := node.Integration
+	return PlannedIntegration{
 		NodeID:          node.ID,
 		Title:           node.Title,
 		ConnectionID:    in.ConnectionID,
@@ -299,12 +315,11 @@ func traceIntegration(res *Result, node *ir.Node, path []string) ir.NodeID {
 		IncludeBody:     in.IncludeBody,
 		Params:          maps.Clone(in.Params),
 		MatchedPath:     matchedPath,
-	})
-	return next
+	}
 }
 
-func traceRule(ctx context.Context, res *Result, node *ir.Node, email Email, deps Deps) (ir.NodeID, error) {
-	out, err := evalRule(ctx, node.Rule, email, deps)
+func traceRule(ctx context.Context, w *ir.Workflow, res *Result, node *ir.Node, path []string, email Email, deps Deps) (ir.NodeID, error) {
+	out, err := evalRule(ctx, w, node.Rule, email, deps)
 	if err != nil {
 		return "", err
 	}
@@ -330,29 +345,66 @@ func traceRule(ctx context.Context, res *Result, node *ir.Node, email Email, dep
 	}
 	res.Steps = append(res.Steps, step)
 
-	if out.matched && out.thread != nil && next == "" {
-		followThread(res, node, *out.thread)
+	if out.matched && next == "" && (out.thread != nil || len(out.jiraNodeIDs) > 0) {
+		followThread(w, res, node, path, out.thread, out.jiraNodeIDs)
 	}
 	return next, nil
 }
 
-func followThread(res *Result, node *ir.Node, route ThreadRoute) {
-	placement, folder := placementForFolder(route.DestinationFolder)
-	res.Effects.Placement = placement
-	res.Effects.Folder = folder
-	res.Effects.TrackThread = false
-	res.Effects.TrackNodeID = ""
-	res.Effects.FollowedThread = &route
-	res.Steps = append(res.Steps, TraceStep{
-		NodeID:      node.ID,
-		NodeType:    ir.TypeRule,
-		Title:       node.Title,
-		BranchID:    BranchFollowThread,
-		BranchLabel: "Follow thread",
-		SureWord:    "Thread memory",
-		Reason:      "Reply follows its conversation to " + folder + ".",
-		Thread:      &route,
-	})
+func followThread(w *ir.Workflow, res *Result, node *ir.Node, path []string, route *ThreadRoute, jiraNodeIDs []string) {
+	if route != nil {
+		r := *route
+		placement, folder := placementForFolder(r.DestinationFolder)
+		res.Effects.Placement = placement
+		res.Effects.Folder = folder
+		res.Effects.TrackThread = false
+		res.Effects.TrackNodeID = ""
+		res.Effects.FollowedThread = &r
+		res.Steps = append(res.Steps, TraceStep{
+			NodeID:      node.ID,
+			NodeType:    ir.TypeRule,
+			Title:       node.Title,
+			BranchID:    BranchFollowThread,
+			BranchLabel: "Follow thread",
+			SureWord:    "Thread memory",
+			Reason:      "Reply follows its conversation to " + folder + ".",
+			Thread:      &r,
+		})
+	}
+	if w == nil || len(jiraNodeIDs) == 0 {
+		return
+	}
+	for _, nodeID := range jiraNodeIDs {
+		if len(res.Effects.Integrations) >= ir.MaxIntegrationsPerPath {
+			break
+		}
+		n := w.Nodes[ir.NodeID(nodeID)]
+		if !isActiveThreadedIntegration(n) || hasPlannedIntegration(res.Effects.Integrations, n.ID) {
+			continue
+		}
+		matchedPath := strings.Join(append(append([]string(nil), path...), fmt.Sprintf("%s:%s", node.ID, BranchFollowThread), string(n.ID)), " > ")
+		pi := plannedIntegrationForNode(n, matchedPath)
+		pi.FollowThread = true
+		res.Effects.Integrations = append(res.Effects.Integrations, pi)
+		res.Steps = append(res.Steps, TraceStep{
+			NodeID:      n.ID,
+			NodeType:    ir.TypeIntegration,
+			Title:       n.Title,
+			BranchID:    BranchFollowThread,
+			BranchLabel: "Follow thread",
+			SureWord:    "Thread memory",
+			Reason:      fmt.Sprintf("Reply follows its Jira thread via %q (%s).", n.Title, n.Integration.ConnectionID),
+		})
+	}
+}
+
+func hasPlannedIntegration(planned []PlannedIntegration, id ir.NodeID) bool {
+	for _, pi := range planned {
+		if pi.NodeID == id {
+			return true
+		}
+	}
+	return false
 }
 
 func placementForFolder(folder string) (ir.Placement, string) {

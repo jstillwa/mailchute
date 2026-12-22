@@ -309,6 +309,19 @@ func scanVersion(row interface{ Scan(...any) error }) (WorkflowVersion, error) {
 const clearOrphanRoutes = `DELETE FROM conversation_routes WHERE user_id = ? AND origin_node_id NOT IN (
 	SELECT key FROM json_each((SELECT ir_json FROM workflow_versions WHERE id = ? AND user_id = ?), '$.nodes'))`
 
+// clearOrphanThreadLinks deletes the user's integration thread links whose
+// (origin_node_id, connection_id, project_key) no longer matches an
+// integration node with thread commenting enabled in the given version's IR.
+const clearOrphanThreadLinks = `DELETE FROM integration_thread_links
+WHERE user_id = ? AND NOT EXISTS (
+	SELECT 1 FROM json_each((SELECT ir_json FROM workflow_versions WHERE id = ? AND user_id = ?), '$.nodes') j
+	WHERE j.key = integration_thread_links.origin_node_id
+		AND json_extract(j.value, '$.type') = 'integration'
+		AND json_extract(j.value, '$.connection_id') = integration_thread_links.connection_id
+		AND json_extract(j.value, '$.params.project_key') = integration_thread_links.project_key
+		AND json_extract(j.value, '$.params.thread_comments') = '1'
+)`
+
 // extractIntegrationConnIDs collects unique connection IDs referenced by
 // integration nodes in irJSON.
 func extractIntegrationConnIDs(irJSON []byte) ([]string, error) {
@@ -396,7 +409,10 @@ func (r *UserRepo) PublishDraft(ctx context.Context, expectedRevision int64) (Wo
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, clearOrphanRoutes, r.userID, id, r.userID)
+		if _, err := tx.ExecContext(ctx, clearOrphanRoutes, r.userID, id, r.userID); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, clearOrphanThreadLinks, r.userID, id, r.userID)
 		return err
 	})
 	if err != nil {
@@ -429,7 +445,10 @@ func (r *UserRepo) ActivateVersion(ctx context.Context, versionID int64) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE workflow_versions SET is_active = 1 WHERE id = ? AND user_id = ?`, versionID, r.userID); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, clearOrphanRoutes, r.userID, versionID, r.userID)
+		if _, err := tx.ExecContext(ctx, clearOrphanRoutes, r.userID, versionID, r.userID); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, clearOrphanThreadLinks, r.userID, versionID, r.userID)
 		return err
 	})
 	return wrap("activate version", err)

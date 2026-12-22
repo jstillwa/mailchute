@@ -112,6 +112,12 @@ func TestLoadProduction(t *testing.T) {
 	if c.IntegrationAllowBody {
 		t.Fatal("prod IntegrationAllowBody default must be false")
 	}
+	if len(c.IntegrationAllowBodyProviders) != 0 {
+		t.Fatalf("prod IntegrationAllowBodyProviders default = %v, want empty", c.IntegrationAllowBodyProviders)
+	}
+	if !c.IntegrationThreadComments {
+		t.Fatal("prod IntegrationThreadComments default must be true")
+	}
 }
 
 func TestRejectsHostlessURLsAcrossAllURLFields(t *testing.T) {
@@ -498,6 +504,12 @@ func TestIntegrationConfigDevModeDefaultsAndOverrides(t *testing.T) {
 	if !c1.IntegrationAllowBody {
 		t.Fatal("DevMode IntegrationAllowBody default must be true")
 	}
+	if len(c1.IntegrationAllowBodyProviders) != 0 {
+		t.Fatalf("DevMode IntegrationAllowBodyProviders default = %v, want empty", c1.IntegrationAllowBodyProviders)
+	}
+	if !c1.IntegrationThreadComments {
+		t.Fatal("DevMode IntegrationThreadComments default must be true")
+	}
 
 	// Two DevMode loads without an explicit key generate distinct ephemeral keys.
 	c2, err := load(t, minimal())
@@ -517,6 +529,8 @@ func TestIntegrationConfigDevModeDefaultsAndOverrides(t *testing.T) {
 	envOverride["INTEGRATION_ENCRYPTION_KEY"] = testIntegrationKey
 	envOverride["INTEGRATION_WEBHOOK_ALLOWED_HOSTS"] = "hooks.dev.local"
 	envOverride["INTEGRATION_ALLOW_BODY"] = "0"
+	envOverride["INTEGRATION_ALLOW_BODY_PROVIDERS"] = "jira"
+	envOverride["INTEGRATION_THREAD_COMMENTS"] = "false"
 	c3, err := load(t, envOverride)
 	if err != nil {
 		t.Fatalf("DevMode explicit override Load: %v", err)
@@ -530,6 +544,12 @@ func TestIntegrationConfigDevModeDefaultsAndOverrides(t *testing.T) {
 	}
 	if c3.IntegrationAllowBody {
 		t.Fatal("explicit INTEGRATION_ALLOW_BODY=0 in DevMode must be false")
+	}
+	if !slices.Equal(c3.IntegrationAllowBodyProviders, []string{"jira"}) {
+		t.Fatalf("explicit DevMode IntegrationAllowBodyProviders = %v, want [jira]", c3.IntegrationAllowBodyProviders)
+	}
+	if c3.IntegrationThreadComments {
+		t.Fatal("explicit INTEGRATION_THREAD_COMMENTS=false in DevMode must be false")
 	}
 
 	// Explicit invalid key in DevMode must still fail Load without echoing key.
@@ -607,4 +627,188 @@ func TestCSRFSecret(t *testing.T) {
 			t.Fatalf("CSRFSecret.String() = %q, want %q", c.CSRFSecret.String(), redacted)
 		}
 	})
+}
+
+func configBaseEnv() map[string]string {
+	if IsDevBuild {
+		return map[string]string{
+			"ENV":            "development",
+			"DEV_MODE":       "1",
+			"BASE_URL":       "http://localhost:8080",
+			"DB_PATH":        "dev.db",
+			"SESSION_SECRET": testSecret,
+		}
+	}
+	return prodEnv()
+}
+
+func TestIntegrationAllowBodyProvidersParsingAndNormalization(t *testing.T) {
+	t.Run("unset_defaults_to_empty", func(t *testing.T) {
+		env := configBaseEnv()
+		delete(env, "INTEGRATION_ALLOW_BODY_PROVIDERS")
+		c, err := load(t, env)
+		if err != nil {
+			t.Fatalf("Load(unset INTEGRATION_ALLOW_BODY_PROVIDERS): %v", err)
+		}
+		if len(c.IntegrationAllowBodyProviders) != 0 {
+			t.Fatalf("unset IntegrationAllowBodyProviders = %v, want empty", c.IntegrationAllowBodyProviders)
+		}
+	})
+
+	cases := []struct {
+		name string
+		raw  string
+		want []string
+	}{
+		{"single_jira", "jira", []string{"jira"}},
+		{"mixed_case_spaces_and_dupes", "JIRA, slack, jira", []string{"jira", "slack"}},
+		{"all_valid_providers_normalized", "  Webhook , SLACK , Teams , JIRA , slack , , ", []string{"webhook", "slack", "teams", "jira"}},
+		{"empty_string", "", nil},
+		{"whitespace_and_commas_only", " ,  , ", nil},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := configBaseEnv()
+			env["INTEGRATION_ALLOW_BODY_PROVIDERS"] = tc.raw
+			c, err := load(t, env)
+			if err != nil {
+				t.Fatalf("Load(INTEGRATION_ALLOW_BODY_PROVIDERS=%q): %v", tc.raw, err)
+			}
+			if !slices.Equal(c.IntegrationAllowBodyProviders, tc.want) {
+				t.Fatalf("IntegrationAllowBodyProviders = %v, want %v", c.IntegrationAllowBodyProviders, tc.want)
+			}
+		})
+	}
+}
+
+func TestIntegrationAllowBodyProvidersRejectsUnknownWithoutSecretEcho(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		leak string
+	}{
+		{"unknown_single", "pagerduty-secret-token-99", "pagerduty-secret-token-99"},
+		{"valid_and_unknown", "jira, linear-secret-987", "linear-secret-987"},
+		{"wildcard_rejected", "*", "*"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := configBaseEnv()
+			env["INTEGRATION_ALLOW_BODY_PROVIDERS"] = tc.raw
+			_, err := load(t, env)
+			if err == nil {
+				t.Fatalf("Load(INTEGRATION_ALLOW_BODY_PROVIDERS=%q) succeeded, want error", tc.raw)
+			}
+			if !strings.Contains(err.Error(), "INTEGRATION_ALLOW_BODY_PROVIDERS") {
+				t.Fatalf("error = %v, want message naming INTEGRATION_ALLOW_BODY_PROVIDERS", err)
+			}
+			for _, secret := range []string{tc.leak, testSecret, testIntegrationKey} {
+				if secret != "*" && strings.Contains(err.Error(), secret) {
+					t.Fatalf("error echoed secret/raw value %q: %v", secret, err)
+				}
+			}
+		})
+	}
+}
+
+func TestConfigAllowsBodyForProvider(t *testing.T) {
+	t.Run("nil_config_returns_false", func(t *testing.T) {
+		var nilCfg *Config
+		if nilCfg.AllowsBodyForProvider("jira") {
+			t.Fatal("nil *Config must return false")
+		}
+	})
+
+	t.Run("global_allow_body_allows_all_providers", func(t *testing.T) {
+		cfg := &Config{IntegrationAllowBody: true}
+		for _, p := range []string{"jira", "slack", "teams", "webhook", "JIRA"} {
+			if !cfg.AllowsBodyForProvider(p) {
+				t.Errorf("AllowsBodyForProvider(%q) = false, want true when IntegrationAllowBody=true", p)
+			}
+		}
+	})
+
+	t.Run("scoped_provider_list_allows_only_configured_provider_case_insensitively", func(t *testing.T) {
+		cfg := &Config{
+			IntegrationAllowBody:          false,
+			IntegrationAllowBodyProviders: []string{"jira"},
+		}
+		for _, allowed := range []string{"jira", "JIRA", "  Jira  "} {
+			if !cfg.AllowsBodyForProvider(allowed) {
+				t.Errorf("AllowsBodyForProvider(%q) = false, want true", allowed)
+			}
+		}
+		for _, denied := range []string{"slack", "teams", "webhook", ""} {
+			if cfg.AllowsBodyForProvider(denied) {
+				t.Errorf("AllowsBodyForProvider(%q) = true, want false", denied)
+			}
+		}
+	})
+
+	t.Run("empty_config_denies_all_providers", func(t *testing.T) {
+		cfg := &Config{}
+		for _, p := range []string{"jira", "slack", "teams", "webhook"} {
+			if cfg.AllowsBodyForProvider(p) {
+				t.Errorf("AllowsBodyForProvider(%q) = true, want false", p)
+			}
+		}
+	})
+}
+
+func TestIntegrationThreadCommentsParsing(t *testing.T) {
+	t.Run("unset_defaults_to_true", func(t *testing.T) {
+		env := configBaseEnv()
+		delete(env, "INTEGRATION_THREAD_COMMENTS")
+		c, err := load(t, env)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if !c.IntegrationThreadComments {
+			t.Fatal("unset INTEGRATION_THREAD_COMMENTS must default to true")
+		}
+	})
+
+	validCases := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{"empty", "", true},
+		{"whitespace", "   ", true},
+		{"true", "true", true},
+		{"TRUE", "TRUE", true},
+		{"one", "1", true},
+		{"false", "false", false},
+		{"FALSE", "FALSE", false},
+		{"zero", "0", false},
+	}
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			env := configBaseEnv()
+			env["INTEGRATION_THREAD_COMMENTS"] = tc.raw
+			c, err := load(t, env)
+			if err != nil {
+				t.Fatalf("Load(INTEGRATION_THREAD_COMMENTS=%q): %v", tc.raw, err)
+			}
+			if c.IntegrationThreadComments != tc.want {
+				t.Fatalf("IntegrationThreadComments(%q) = %v, want %v", tc.raw, c.IntegrationThreadComments, tc.want)
+			}
+		})
+	}
+
+	for _, bad := range []string{"maybe", "yes", "2", "secret-bad-bool"} {
+		t.Run("invalid_"+bad, func(t *testing.T) {
+			env := configBaseEnv()
+			env["INTEGRATION_THREAD_COMMENTS"] = bad
+			_, err := load(t, env)
+			if err == nil || !strings.Contains(err.Error(), "INTEGRATION_THREAD_COMMENTS") {
+				t.Fatalf("Load(INTEGRATION_THREAD_COMMENTS=%q) err = %v, want error naming INTEGRATION_THREAD_COMMENTS", bad, err)
+			}
+			if strings.Contains(err.Error(), bad) {
+				t.Fatalf("error echoed raw value %q: %v", bad, err)
+			}
+		})
+	}
 }

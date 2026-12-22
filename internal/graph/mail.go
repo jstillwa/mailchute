@@ -27,6 +27,8 @@ const (
 	MaxBodyRunes    = 4000
 
 	maxCategoryPatchRetries = 3
+	maxReplyTargetIDs       = 64
+	maxReplyTargetIDBytes   = 512
 
 	// DeltaSelectFields contains no spaces so Graph never rejects the query with a control-character error.
 	DeltaSelectFields = "id,parentFolderId,internetMessageId,conversationId,subject,from,sender,toRecipients,ccRecipients,receivedDateTime,isRead,isDraft,hasAttachments,flag,categories,bodyPreview,internetMessageHeaders"
@@ -114,7 +116,74 @@ func (m MessageSummary) HasUnsubscribeHeader() bool {
 	return false
 }
 
-// IsAtlassianNotification reports whether msg carries Jira/Atlassian automated-notification headers.
+// ReplyTargetIDs parses RFC 5322 <...> message IDs from In-Reply-To and References
+// headers in order of first appearance, deduplicated and bounded.
+func ReplyTargetIDs(msg MessageSummary) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, headerName := range []string{"In-Reply-To", "References"} {
+		for _, v := range msg.HeaderValues(headerName) {
+			for _, id := range extractBracketedMessageIDs(v) {
+				if len(id) > maxReplyTargetIDBytes || seen[id] {
+					continue
+				}
+				seen[id] = true
+				out = append(out, id)
+				if len(out) >= maxReplyTargetIDs {
+					return out
+				}
+			}
+		}
+	}
+	return out
+}
+
+func extractBracketedMessageIDs(raw string) []string {
+	var out []string
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '<' {
+			continue
+		}
+		start := i
+		for j := i + 1; j < len(raw); j++ {
+			if raw[j] == '<' {
+				start = j
+				continue
+			}
+			if raw[j] == '>' {
+				inner := raw[start+1 : j]
+				if isValidRFC5322MessageIDInner(inner) {
+					out = append(out, "<"+inner+">")
+				}
+				i = j
+				break
+			}
+			if j == len(raw)-1 {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+func isValidRFC5322MessageIDInner(inner string) bool {
+	if inner == "" {
+		return false
+	}
+	at := strings.IndexByte(inner, '@')
+	if at <= 0 || at >= len(inner)-1 {
+		return false
+	}
+	for _, r := range inner {
+		if r <= 0x20 || r == 0x7f || r == '<' || r == '>' {
+			return false
+		}
+	}
+	return true
+}
+
+// IsAtlassianNotification reports whether msg carries Jira/Atlassian automated-notification headers
+// or an Atlassian-originated Message-ID.
 func IsAtlassianNotification(msg MessageSummary) (reason string, ok bool) {
 	for _, v := range msg.HeaderValues("X-JIRA-FingerPrint") {
 		if strings.TrimSpace(v) != "" {
@@ -142,7 +211,35 @@ func IsAtlassianNotification(msg MessageSummary) (reason string, ok bool) {
 			}
 		}
 	}
+	if isAtlassianMessageID(msg.InternetMessageID) {
+		return "atlassian-message-id", true
+	}
+	for _, v := range msg.HeaderValues("Message-ID") {
+		if isAtlassianMessageID(v) {
+			return "atlassian-message-id", true
+		}
+	}
 	return "", false
+}
+
+func isAtlassianMessageID(raw string) bool {
+	for _, token := range extractBracketedMessageIDs(raw) {
+		inner := token[1 : len(token)-1]
+		at := strings.IndexByte(inner, '@')
+		if at <= 0 || at != strings.LastIndexByte(inner, '@') {
+			continue
+		}
+		host := strings.ToLower(inner[at+1:])
+		if strings.HasSuffix(host, ".") && !strings.HasSuffix(host, "..") {
+			host = strings.TrimSuffix(host, ".")
+		}
+		if host == "atlassian.jira" ||
+			matchesBaseDomain(host, "atlassian.net") ||
+			matchesBaseDomain(host, "atlassian.com") {
+			return true
+		}
+	}
+	return false
 }
 
 func isAtlassianDomain(raw string) bool {
@@ -323,12 +420,15 @@ func (c *Client) GetMessage(ctx context.Context, mailboxID, messageID string) (M
 	return msg, nil
 }
 
+type messageBodyContent struct {
+	ContentType string `json:"contentType"`
+	Content     string `json:"content"`
+}
+
 type messageBodyEnvelope struct {
-	ID   string `json:"id"`
-	Body struct {
-		ContentType string `json:"contentType"`
-		Content     string `json:"content"`
-	} `json:"body"`
+	ID         string             `json:"id"`
+	Body       messageBodyContent `json:"body"`
+	UniqueBody messageBodyContent `json:"uniqueBody"`
 }
 
 func (c *Client) GetBodyPlainText(ctx context.Context, mailboxID, messageID string) (string, error) {
@@ -340,61 +440,111 @@ func (c *Client) GetBodyPlainText(ctx context.Context, mailboxID, messageID stri
 	if err != nil {
 		return "", err
 	}
+	return c.fetchMessageBodyField(ctx, mailboxID, escapedMailbox, escapedMsg, "body", MaxBodyRunes, false)
+}
 
-	reqURL := c.endpointURL("/v1.0/users/" + escapedMailbox + "/messages/" + escapedMsg + "?$select=id,body")
+func (c *Client) GetMessageBody(ctx context.Context, mailboxID, messageID string, maxRunes int, uniqueOnly bool) (string, error) {
+	escapedMailbox, err := requirePathSegment("mailboxID", mailboxID)
+	if err != nil {
+		return "", err
+	}
+	escapedMsg, err := requirePathSegment("messageID", messageID)
+	if err != nil {
+		return "", err
+	}
+	if maxRunes <= 0 {
+		maxRunes = MaxBodyRunes
+	}
+
+	if uniqueOnly {
+		text, err := c.fetchMessageBodyField(ctx, mailboxID, escapedMailbox, escapedMsg, "uniqueBody", maxRunes, true)
+		if err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(text) != "" {
+			return text, nil
+		}
+	}
+
+	return c.fetchMessageBodyField(ctx, mailboxID, escapedMailbox, escapedMsg, "body", maxRunes, true)
+}
+
+func (c *Client) fetchMessageBodyField(ctx context.Context, mailboxID, escapedMailbox, escapedMsg, fieldName string, maxRunes int, preserveParagraphs bool) (string, error) {
+	reqURL := c.endpointURL("/v1.0/users/" + escapedMailbox + "/messages/" + escapedMsg + "?$select=id," + fieldName)
 	raw, _, err := c.doRaw(ctx, mailboxID, http.MethodGet, reqURL, nil, MaxRawBodyBytes, true)
 	if err != nil {
 		return "", err
 	}
 
-	contentType, content, err := decodeMessageBodyPayload(raw)
+	contentType, content, err := decodeMessageBodyPayload(raw, fieldName)
 	if err != nil {
 		return "", err
 	}
 
 	limitedContent := io.LimitReader(strings.NewReader(content), MaxRawBodyBytes)
 	if strings.EqualFold(strings.TrimSpace(contentType), "text") {
-		return extractPlainTextFromText(limitedContent, MaxBodyRunes), nil
+		return extractPlainTextFromText(limitedContent, maxRunes), nil
 	}
-	return ExtractPlainTextFromHTML(limitedContent, MaxBodyRunes), nil
+	if preserveParagraphs {
+		return ExtractPlainTextPreserveParagraphs(limitedContent, maxRunes), nil
+	}
+	return ExtractPlainTextFromHTML(limitedContent, maxRunes), nil
 }
 
-func decodeMessageBodyPayload(raw []byte) (contentType string, content string, err error) {
+func decodeMessageBodyPayload(raw []byte, fieldName string) (contentType string, content string, err error) {
 	var env messageBodyEnvelope
 	if unmarshalErr := json.Unmarshal(raw, &env); unmarshalErr == nil {
+		if fieldName == "uniqueBody" {
+			return env.UniqueBody.ContentType, env.UniqueBody.Content, nil
+		}
 		return env.Body.ContentType, env.Body.Content, nil
 	} else if int64(len(raw)) < MaxRawBodyBytes {
-		return "", "", fmt.Errorf("graph: decode message body JSON: %w", unmarshalErr)
+		return "", "", fmt.Errorf("graph: decode message %s JSON: %w", fieldName, unmarshalErr)
 	}
 
 	// Salvage truncated JSON when io.LimitReader(2<<20) cuts a >2 MiB Graph body mid-string.
-	ct, salvaged, ok := salvageTruncatedBodyJSON(raw)
+	ct, salvaged, ok := salvageTruncatedBodyJSON(raw, fieldName)
 	if !ok {
-		return "", "", errors.New("graph: decode truncated 2 MiB message body JSON failed")
+		return "", "", fmt.Errorf("graph: decode truncated 2 MiB message %s JSON failed", fieldName)
 	}
 	return ct, salvaged, nil
 }
 
-func salvageTruncatedBodyJSON(raw []byte) (contentType string, content string, ok bool) {
-	contentType = "html"
-	if ctIdx := bytes.Index(raw, []byte(`"contentType"`)); ctIdx >= 0 {
-		if val, _, parsed := parsePartialJSONStringField(raw[ctIdx+len(`"contentType"`):]); parsed {
-			contentType = val
-		}
+func salvageTruncatedBodyJSON(raw []byte, fieldNames ...string) (contentType string, content string, ok bool) {
+	fieldName := "body"
+	if len(fieldNames) > 0 && strings.TrimSpace(fieldNames[0]) != "" {
+		fieldName = strings.TrimSpace(fieldNames[0])
 	}
 
 	search := raw
-	if bodyIdx := bytes.Index(raw, []byte(`"body"`)); bodyIdx >= 0 {
-		search = raw[bodyIdx+len(`"body"`):]
+	fieldKey := []byte(`"` + fieldName + `"`)
+	if fieldIdx := bytes.Index(raw, fieldKey); fieldIdx >= 0 {
+		search = raw[fieldIdx+len(fieldKey):]
 	}
+
 	cIdx := bytes.Index(search, []byte(`"content"`))
 	if cIdx < 0 {
 		return "", "", false
 	}
-	val, _, parsed := parsePartialJSONStringField(search[cIdx+len(`"content"`):])
+	afterContentKey := search[cIdx+len(`"content"`):]
+	val, consumed, parsed := parsePartialJSONStringField(afterContentKey)
 	if !parsed {
 		return "", "", false
 	}
+
+	contentType = "html"
+	if ctIdx := bytes.Index(search[:cIdx], []byte(`"contentType"`)); ctIdx >= 0 {
+		if ct, _, ok := parsePartialJSONStringField(search[ctIdx+len(`"contentType"`) : cIdx]); ok {
+			contentType = ct
+		}
+	} else if after := afterContentKey[consumed:]; len(after) > 0 {
+		if ctIdx := bytes.Index(after, []byte(`"contentType"`)); ctIdx >= 0 {
+			if ct, _, ok := parsePartialJSONStringField(after[ctIdx+len(`"contentType"`):]); ok {
+				contentType = ct
+			}
+		}
+	}
+
 	return contentType, val, true
 }
 
@@ -517,25 +667,70 @@ func truncateRunes(s string, maxRunes int) string {
 // ExtractPlainTextFromHTML streams HTML tokens from r (capped at 2 MiB), strips <head>,
 // <style>, <script>, and <title> subtrees, normalizes whitespace, and stops at maxRunes.
 func ExtractPlainTextFromHTML(r io.Reader, maxRunes int) string {
+	return extractPlainTextFromHTML(r, maxRunes, false)
+}
+
+// ExtractPlainTextPreserveParagraphs streams HTML tokens from r (capped at 2 MiB), strips
+// <head>, <style>, <script>, and <title> subtrees, preserves double-newline paragraph breaks
+// between block tags, retains https:// anchor URLs, and stops at maxRunes.
+func ExtractPlainTextPreserveParagraphs(r io.Reader, maxRunes int) string {
+	return extractPlainTextFromHTML(r, maxRunes, true)
+}
+
+func extractPlainTextFromHTML(r io.Reader, maxRunes int, preserveParagraphs bool) string {
 	if maxRunes <= 0 {
 		return ""
 	}
 
 	z := html.NewTokenizer(io.LimitReader(r, MaxRawBodyBytes))
-	var out runeCappedTextBuilder
-	out.maxRunes = maxRunes
+	out := runeCappedTextBuilder{
+		maxRunes:           maxRunes,
+		preserveParagraphs: preserveParagraphs,
+	}
 
 	var inHead bool
 	var styleDepth, scriptDepth, titleDepth int
+	var anchorHref string
+	var anchorText strings.Builder
+
+	flushAnchor := func() {
+		if anchorHref == "" || out.done {
+			anchorHref = ""
+			anchorText.Reset()
+			return
+		}
+		href := anchorHref
+		text := strings.TrimSpace(anchorText.String())
+		anchorHref = ""
+		anchorText.Reset()
+
+		if text != "" && strings.Contains(strings.ToLower(text), strings.ToLower(href)) {
+			return
+		}
+		if text != "" {
+			if out.pendingBreak > breakSpace {
+				out.pendingBreak = breakSpace
+			}
+			out.writeText(" (" + href + ")")
+			return
+		}
+		if out.hasContent && out.pendingBreak == breakNone {
+			out.raiseBreak(breakSpace)
+		}
+		out.writeText(href)
+	}
 
 	for !out.done {
 		tt := z.Next()
 		switch tt {
 		case html.ErrorToken:
+			if preserveParagraphs {
+				flushAnchor()
+			}
 			return out.String()
 
 		case html.StartTagToken:
-			tn, _ := z.TagName()
+			tn, hasAttr := z.TagName()
 			tag := string(tn)
 			switch tag {
 			case "head":
@@ -554,6 +749,15 @@ func ExtractPlainTextFromHTML(r io.Reader, maxRunes int) string {
 						inHead = false
 					}
 					if !inHead {
+						if preserveParagraphs && tag == "a" {
+							flushAnchor()
+							if hasAttr {
+								anchorHref = extractAnchorHTTPSHref(z)
+							}
+						}
+						if tag == "pre" {
+							out.preDepth++
+						}
 						out.noteTagBoundary(tag)
 					}
 				}
@@ -581,6 +785,12 @@ func ExtractPlainTextFromHTML(r io.Reader, maxRunes int) string {
 				}
 			default:
 				if !inHead && styleDepth+scriptDepth+titleDepth == 0 {
+					if preserveParagraphs && tag == "a" {
+						flushAnchor()
+					}
+					if tag == "pre" && out.preDepth > 0 {
+						out.preDepth--
+					}
 					out.noteTagBoundary(tag)
 				}
 			}
@@ -608,11 +818,60 @@ func ExtractPlainTextFromHTML(r io.Reader, maxRunes int) string {
 				}
 				inHead = false
 			}
+			if preserveParagraphs && anchorHref != "" && anchorText.Len() < 4096 {
+				anchorText.WriteString(data)
+			}
 			out.writeText(data)
 		}
 	}
 
 	return out.String()
+}
+
+func extractAnchorHTTPSHref(z *html.Tokenizer) string {
+	for {
+		key, val, more := z.TagAttr()
+		if string(key) == "href" {
+			if href := safeHTTPSHref(string(val)); href != "" {
+				return href
+			}
+		}
+		if !more {
+			return ""
+		}
+	}
+}
+
+func isUnsafeHrefRune(r rune) bool {
+	if r <= 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+		return true
+	}
+	switch {
+	case r == 0x061c,
+		r == 0x200e || r == 0x200f,
+		r >= 0x202a && r <= 0x202e,
+		r >= 0x2066 && r <= 0x2069:
+		return true
+	default:
+		return false
+	}
+}
+
+func safeHTTPSHref(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 2048 {
+		return ""
+	}
+	for _, r := range trimmed {
+		if isUnsafeHrefRune(r) {
+			return ""
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" || u.Opaque != "" || u.User != nil {
+		return ""
+	}
+	return trimmed
 }
 
 func isHeadMetadataTag(tag string) bool {
@@ -624,27 +883,67 @@ func isHeadMetadataTag(tag string) bool {
 	}
 }
 
+type textBreakLevel uint8
+
+const (
+	breakNone textBreakLevel = iota
+	breakSpace
+	breakLine
+	breakParagraph
+)
+
 type runeCappedTextBuilder struct {
-	buf          strings.Builder
-	runes        int
-	maxRunes     int
-	pendingBreak byte
-	hasContent   bool
-	done         bool
+	buf                strings.Builder
+	runes              int
+	maxRunes           int
+	pendingBreak       textBreakLevel
+	preDepth           int
+	preserveParagraphs bool
+	hasContent         bool
+	done               bool
+}
+
+func (b *runeCappedTextBuilder) raiseBreak(lvl textBreakLevel) {
+	if lvl > b.pendingBreak {
+		b.pendingBreak = lvl
+	}
+}
+
+func (b *runeCappedTextBuilder) breakString() (string, int) {
+	switch b.pendingBreak {
+	case breakSpace:
+		return " ", 1
+	case breakLine:
+		return "\n", 1
+	case breakParagraph:
+		return "\n\n", 2
+	default:
+		return "", 0
+	}
 }
 
 func (b *runeCappedTextBuilder) noteTagBoundary(tag string) {
 	if !b.hasContent {
 		return
 	}
+	if b.preserveParagraphs {
+		switch tag {
+		case "p", "div", "ul", "ol", "table", "blockquote", "pre", "hr",
+			"h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "header", "footer":
+			b.raiseBreak(breakParagraph)
+		case "br", "li", "tr":
+			b.raiseBreak(breakLine)
+		case "td", "th":
+			b.raiseBreak(breakSpace)
+		}
+		return
+	}
 	switch tag {
 	case "br", "p", "div", "li", "tr", "ul", "ol", "table", "blockquote", "pre", "hr",
 		"h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "header", "footer":
-		b.pendingBreak = '\n'
+		b.raiseBreak(breakLine)
 	case "td", "th":
-		if b.pendingBreak == 0 {
-			b.pendingBreak = ' '
-		}
+		b.raiseBreak(breakSpace)
 	}
 }
 
@@ -657,22 +956,23 @@ func (b *runeCappedTextBuilder) writeText(text string) {
 			if !b.hasContent {
 				continue
 			}
-			if r == '\n' || r == '\r' {
-				b.pendingBreak = '\n'
-			} else if b.pendingBreak == 0 {
-				b.pendingBreak = ' '
+			if (r == '\n' || r == '\r') && (!b.preserveParagraphs || b.preDepth > 0) {
+				b.raiseBreak(breakLine)
+			} else {
+				b.raiseBreak(breakSpace)
 			}
 			continue
 		}
 
-		if b.pendingBreak != 0 {
-			if b.runes+2 > b.maxRunes {
+		if b.pendingBreak != breakNone {
+			sep, sepRunes := b.breakString()
+			if b.runes+sepRunes+1 > b.maxRunes {
 				b.done = true
 				return
 			}
-			b.buf.WriteByte(b.pendingBreak)
-			b.runes++
-			b.pendingBreak = 0
+			b.buf.WriteString(sep)
+			b.runes += sepRunes
+			b.pendingBreak = breakNone
 		} else if b.runes >= b.maxRunes {
 			b.done = true
 			return

@@ -32,6 +32,7 @@ const (
 	DeferredExpiry               = 24 * time.Hour
 	FolderCacheTTL               = 60 * time.Minute
 	DefaultDeferredWait          = 5 * time.Minute
+	jiraFullBodyMaxRunes         = 128000
 )
 
 var (
@@ -90,7 +91,8 @@ type Executor struct {
 	decider               decider.Decider
 	stormLimiter          *decider.StormLimiter
 	keystore              *integration.Keystore
-	integrationAllowBody  bool
+	allowsBody            func(providerID string) bool
+	disableThreadComments bool
 	onDeliveriesEnqueued  func()
 	integrationRateLimit  int
 	integrationRateWindow time.Duration
@@ -116,7 +118,8 @@ type ExecutorConfig struct {
 	Decider               decider.Decider
 	StormLimiter          *decider.StormLimiter
 	Keystore              *integration.Keystore
-	IntegrationAllowBody  bool
+	AllowsBody            func(providerID string) bool
+	DisableThreadComments bool
 	OnDeliveriesEnqueued  func()
 	IntegrationRateLimit  int
 	IntegrationRateWindow time.Duration
@@ -168,7 +171,8 @@ func NewExecutor(cfg ExecutorConfig) (*Executor, error) {
 		decider:               cfg.Decider,
 		stormLimiter:          limiter,
 		keystore:              cfg.Keystore,
-		integrationAllowBody:  cfg.IntegrationAllowBody,
+		allowsBody:            cfg.AllowsBody,
+		disableThreadComments: cfg.DisableThreadComments,
 		onDeliveriesEnqueued:  cfg.OnDeliveriesEnqueued,
 		integrationRateLimit:  intRateLimit,
 		integrationRateWindow: intRateWindow,
@@ -179,6 +183,13 @@ func NewExecutor(cfg ExecutorConfig) (*Executor, error) {
 		moveRates:             newRateWindow(MoveRateLimit, MoveRateWindow, nowFn),
 		intRates:              newRateWindow(intRateLimit, intRateWindow, nowFn),
 	}, nil
+}
+
+func (e *Executor) allowsBodyFor(providerID string) bool {
+	if e.allowsBody == nil || providerID == "" {
+		return false
+	}
+	return e.allowsBody(providerID)
 }
 
 func mailboxForUser(u db.User) (string, error) {
@@ -619,115 +630,32 @@ func (e *Executor) finalizeIntentAndDecision(
 		}
 	}
 
+	convID := planned.ConversationID
+	if convID == "" {
+		convID = msg.ConversationID
+	}
+	internetMsgID := msg.InternetMessageID
+	if internetMsgID == "" {
+		internetMsgID = intent.InternetMessageID
+	}
+
 	var deliveries []db.NewIntegrationDelivery
 	if len(planned.Integrations) > 0 && e.keystore != nil {
-		webLink := strings.TrimSpace(applied.WebLink)
-		if webLink == "" {
-			wl, wlErr := e.graph.GetWebLink(ctx, mailboxID, finalID)
-			if wlErr != nil {
-				e.logger.Warn("mailrun: lazy GetWebLink failed",
-					"user_id", repo.UserID(),
-					"msg_id", finalID,
-					"error", scrubErrorForDB(wlErr),
-				)
-				if isOutageError(wlErr) {
-					return wlErr
-				}
-			} else {
-				webLink = strings.TrimSpace(wl)
-				applied.WebLink = webLink
-			}
-		}
-
-		needsBody := false
-		for _, pi := range planned.Integrations {
-			if pi.IncludeBody {
-				needsBody = true
-				break
-			}
-		}
-		body := ""
-		if needsBody && e.integrationAllowBody {
-			if hasCachedBody {
-				body = cachedBody
-			} else {
-				fetched, bErr := e.graph.GetBodyPlainText(ctx, mailboxID, finalID)
-				if bErr != nil {
-					e.logger.Warn("mailrun: lazy GetBodyPlainText failed",
-						"user_id", repo.UserID(),
-						"msg_id", finalID,
-						"error", scrubErrorForDB(bErr),
-					)
-					if isOutageError(bErr) {
-						return bErr
-					}
-				} else {
-					body = fetched
-				}
-			}
-		}
-
-		userID := repo.UserID()
-		deliveries = make([]db.NewIntegrationDelivery, 0, len(planned.Integrations))
-		for _, pi := range planned.Integrations {
-			delID, err := db.NewPrefixedID("del")
-			if err != nil {
-				return err
-			}
-			incBody := pi.IncludeBody && e.integrationAllowBody
-			emBody := ""
-			if incBody {
-				emBody = body
-			}
-			payload := integration.DeliveryPayload{
-				Email: integration.EmailContext{
-					From:           planned.Sender,
-					FromName:       msg.FromName(),
-					Subject:        planned.Subject,
-					BodyPreview:    msg.BodyPreview,
-					Body:           emBody,
-					Folder:         planned.Folder,
-					MatchedPath:    pi.MatchedPath,
-					WebLink:        webLink,
-					ReceivedAt:     intent.ReceivedAt,
-					WorkflowName:   fmt.Sprintf("v%d", intent.WorkflowVersionID),
-					NodeTitle:      pi.Title,
-					DeliveryID:     delID,
-					ImmutableMsgID: intent.ImmutableMsgID,
-				},
-				Node: integration.NodeConfig{
-					NodeID:          string(pi.NodeID),
-					Title:           pi.Title,
-					TitleTemplate:   pi.TitleTemplate,
-					MessageTemplate: pi.MessageTemplate,
-					IncludeBody:     pi.IncludeBody,
-					Params:          pi.Params,
-				},
-				AllowBody: e.integrationAllowBody,
-			}
-			payloadJSON, err := json.Marshal(payload)
-			if err != nil {
-				return err
-			}
-			ct, err := e.keystore.Encrypt(payloadJSON, integration.DeliveryAAD(userID, delID))
-			if err != nil {
-				return err
-			}
-			deliveries = append(deliveries, db.NewIntegrationDelivery{
-				ID:                delID,
-				NodeID:            string(pi.NodeID),
-				ConnectionID:      pi.ConnectionID,
-				PayloadCiphertext: ct,
-			})
+		var err error
+		deliveries, err = e.buildIntegrationDeliveries(
+			ctx, repo, mailboxID, intent, planned, &applied, msg, finalID, convID, internetMsgID, hasCachedBody, cachedBody,
+		)
+		if err != nil {
+			return err
 		}
 	}
 
 	appliedBytes, _ := json.Marshal(applied)
 
 	var route *db.ConversationRoute
-	if planned.TrackThread && planned.TrackNodeID != "" && planned.ConversationID != "" {
+	if planned.TrackThread && planned.TrackNodeID != "" && convID != "" {
 		route = &db.ConversationRoute{
-			ConversationID:    planned.ConversationID,
+			ConversationID:    convID,
 			WorkflowVersionID: intent.WorkflowVersionID,
 			OriginNodeID:      string(planned.TrackNodeID),
 			DestinationFolder: planned.Folder,
@@ -741,8 +669,8 @@ func (e *Executor) finalizeIntentAndDecision(
 		Decision: db.Decision{
 			ImmutableMsgID:      intent.ImmutableMsgID,
 			FinalImmutableMsgID: finalID,
-			InternetMessageID:   intent.InternetMessageID,
-			ConversationID:      planned.ConversationID,
+			InternetMessageID:   internetMsgID,
+			ConversationID:      convID,
 			WorkflowVersionID:   intent.WorkflowVersionID,
 			Sender:              planned.Sender,
 			Subject:             planned.Subject,
@@ -772,6 +700,236 @@ func (e *Executor) finalizeIntentAndDecision(
 		}
 	}
 	return nil
+}
+
+type deliveryBodyCache struct {
+	exec          *Executor
+	userID        string
+	mailboxID     string
+	msgID         string
+	plainFetched  bool
+	plainBody     string
+	fullFetched   bool
+	fullBody      string
+	uniqueFetched bool
+	uniqueBody    string
+}
+
+func (c *deliveryBodyCache) plain(ctx context.Context) (string, error) {
+	if c.plainFetched {
+		return c.plainBody, nil
+	}
+	c.plainFetched = true
+	fetched, err := c.exec.graph.GetBodyPlainText(ctx, c.mailboxID, c.msgID)
+	if err != nil {
+		c.exec.logger.Warn("mailrun: lazy GetBodyPlainText failed",
+			"user_id", c.userID,
+			"msg_id", c.msgID,
+			"error", scrubErrorForDB(err),
+		)
+		if isOutageError(err) {
+			return "", err
+		}
+		return "", nil
+	}
+	c.plainBody = fetched
+	return c.plainBody, nil
+}
+
+func (c *deliveryBodyCache) jira(ctx context.Context, uniqueOnly bool) (string, error) {
+	if uniqueOnly {
+		if c.uniqueFetched {
+			return c.uniqueBody, nil
+		}
+		c.uniqueFetched = true
+	} else {
+		if c.fullFetched {
+			return c.fullBody, nil
+		}
+		c.fullFetched = true
+	}
+	fetched, err := c.exec.graph.GetMessageBody(ctx, c.mailboxID, c.msgID, jiraFullBodyMaxRunes, uniqueOnly)
+	if err != nil {
+		c.exec.logger.Warn("mailrun: lazy GetMessageBody failed",
+			"user_id", c.userID,
+			"msg_id", c.msgID,
+			"unique_only", uniqueOnly,
+			"error", scrubErrorForDB(err),
+		)
+		if isOutageError(err) {
+			return "", err
+		}
+		return "", nil
+	}
+	if uniqueOnly {
+		c.uniqueBody = fetched
+	} else {
+		c.fullBody = fetched
+	}
+	return fetched, nil
+}
+
+func loadConnectionsByID(
+	ctx context.Context,
+	repo *db.UserRepo,
+	integrations []engine.PlannedIntegration,
+) (map[string]db.IntegrationConnection, error) {
+	connIDs := make([]string, 0, len(integrations))
+	seen := make(map[string]struct{}, len(integrations))
+	for _, pi := range integrations {
+		if pi.ConnectionID == "" {
+			continue
+		}
+		if _, ok := seen[pi.ConnectionID]; ok {
+			continue
+		}
+		seen[pi.ConnectionID] = struct{}{}
+		connIDs = append(connIDs, pi.ConnectionID)
+	}
+	conns, err := repo.ListConnectionsByIDs(ctx, connIDs)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]db.IntegrationConnection, len(conns))
+	for _, c := range conns {
+		byID[c.ID] = c
+	}
+	return byID, nil
+}
+
+func (e *Executor) buildIntegrationDeliveries(
+	ctx context.Context,
+	repo *db.UserRepo,
+	mailboxID string,
+	intent db.Intent,
+	planned PlannedEffects,
+	applied *AppliedEffects,
+	msg graph.MessageSummary,
+	finalID string,
+	convID string,
+	internetMsgID string,
+	hasCachedBody bool,
+	cachedBody string,
+) ([]db.NewIntegrationDelivery, error) {
+	connByID, err := loadConnectionsByID(ctx, repo, planned.Integrations)
+	if err != nil {
+		return nil, err
+	}
+
+	userID := repo.UserID()
+	webLink := strings.TrimSpace(applied.WebLink)
+	if webLink == "" {
+		wl, wlErr := e.graph.GetWebLink(ctx, mailboxID, finalID)
+		if wlErr != nil {
+			e.logger.Warn("mailrun: lazy GetWebLink failed",
+				"user_id", userID,
+				"msg_id", finalID,
+				"error", scrubErrorForDB(wlErr),
+			)
+			if isOutageError(wlErr) {
+				return nil, wlErr
+			}
+		} else {
+			webLink = strings.TrimSpace(wl)
+			applied.WebLink = webLink
+		}
+	}
+
+	bodies := deliveryBodyCache{
+		exec:         e,
+		userID:       userID,
+		mailboxID:    mailboxID,
+		msgID:        finalID,
+		plainFetched: hasCachedBody,
+		plainBody:    cachedBody,
+	}
+
+	deliveries := make([]db.NewIntegrationDelivery, 0, len(planned.Integrations))
+	for _, pi := range planned.Integrations {
+		conn := connByID[pi.ConnectionID]
+		isJira := conn.Provider == "jira"
+		threadedJira := isJira && pi.Params["thread_comments"] == "1" && !e.disableThreadComments
+		allowProviderBody := e.allowsBodyFor(conn.Provider)
+		incBody := pi.IncludeBody && allowProviderBody
+
+		emBody := ""
+		emUniqueBody := ""
+		if incBody && conn.Status != db.ConnDeleted {
+			if isJira {
+				emBody, err = bodies.jira(ctx, false)
+				if err != nil {
+					return nil, err
+				}
+				if threadedJira {
+					emUniqueBody, err = bodies.jira(ctx, true)
+					if err != nil {
+						return nil, err
+					}
+				}
+			} else {
+				emBody, err = bodies.plain(ctx)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+
+		delID, err := db.NewPrefixedID("del")
+		if err != nil {
+			return nil, err
+		}
+		payload := integration.DeliveryPayload{
+			Email: integration.EmailContext{
+				From:              planned.Sender,
+				FromName:          msg.FromName(),
+				Subject:           planned.Subject,
+				BodyPreview:       msg.BodyPreview,
+				Body:              emBody,
+				UniqueBody:        emUniqueBody,
+				Folder:            planned.Folder,
+				MatchedPath:       pi.MatchedPath,
+				WebLink:           webLink,
+				ReceivedAt:        intent.ReceivedAt,
+				WorkflowName:      fmt.Sprintf("v%d", intent.WorkflowVersionID),
+				NodeTitle:         pi.Title,
+				DeliveryID:        delID,
+				ImmutableMsgID:    intent.ImmutableMsgID,
+				ConversationID:    convID,
+				InternetMessageID: internetMsgID,
+				IncludeBody:       incBody,
+			},
+			Node: integration.NodeConfig{
+				NodeID:          string(pi.NodeID),
+				Title:           pi.Title,
+				TitleTemplate:   pi.TitleTemplate,
+				MessageTemplate: pi.MessageTemplate,
+				IncludeBody:     pi.IncludeBody,
+				Params:          pi.Params,
+			},
+			AllowBody:    allowProviderBody,
+			FollowThread: pi.FollowThread,
+		}
+		payloadJSON, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		ct, err := e.keystore.Encrypt(payloadJSON, integration.DeliveryAAD(userID, delID))
+		if err != nil {
+			return nil, err
+		}
+		deliveryConvID := ""
+		if threadedJira {
+			deliveryConvID = convID
+		}
+		deliveries = append(deliveries, db.NewIntegrationDelivery{
+			ID:                delID,
+			NodeID:            string(pi.NodeID),
+			ConnectionID:      pi.ConnectionID,
+			ConversationID:    deliveryConvID,
+			PayloadCiphertext: ct,
+		})
+	}
+	return deliveries, nil
 }
 
 func (e *Executor) executeLiveIntent(

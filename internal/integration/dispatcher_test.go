@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -1765,4 +1766,1342 @@ func TestDispatcherForwardsLoggerToJiraProvider(t *testing.T) {
 	if !strings.Contains(logs, "jsm dedup label put failed") || !strings.Contains(logs, "jsm dedup label put disabled cached") {
 		t.Fatalf("expected Jira warnings in Dispatcher's injected logger, got:\n%s", logs)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Provider-Scoped Body Policy, Thread Commenting, FIFO, Overflow, and Caps
+// ---------------------------------------------------------------------------
+
+type multiDeliverySpec struct {
+	delID   string
+	nodeID  string
+	connID  string
+	convID  string
+	payload DeliveryPayload
+}
+
+func enqueueMultiDeliveries(
+	t *testing.T,
+	r *db.UserRepo,
+	ks *Keystore,
+	wfVerID int64,
+	msgID, convID string,
+	specs []multiDeliverySpec,
+) int64 {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := r.CreateIntent(ctx, db.Intent{
+		ImmutableMsgID:    msgID,
+		WorkflowVersionID: wfVerID,
+		Status:            db.IntentPatching,
+	}); err != nil {
+		t.Fatalf("CreateIntent(%s): %v", msgID, err)
+	}
+
+	dels := make([]db.NewIntegrationDelivery, 0, len(specs))
+	var sender, subject string
+	for _, sp := range specs {
+		pl := sp.payload
+		if pl.Email.DeliveryID == "" {
+			pl.Email.DeliveryID = sp.delID
+		}
+		if pl.Node.NodeID == "" {
+			pl.Node.NodeID = sp.nodeID
+		}
+		if sender == "" {
+			sender = pl.Email.From
+			subject = pl.Email.Subject
+		}
+		raw, err := json.Marshal(pl)
+		if err != nil {
+			t.Fatalf("marshal DeliveryPayload(%s): %v", sp.delID, err)
+		}
+		ct, err := ks.Encrypt(raw, DeliveryAAD(r.UserID(), sp.delID))
+		if err != nil {
+			t.Fatalf("Encrypt(%s): %v", sp.delID, err)
+		}
+		dels = append(dels, db.NewIntegrationDelivery{
+			ID:                sp.delID,
+			NodeID:            sp.nodeID,
+			ConnectionID:      sp.connID,
+			ConversationID:    sp.convID,
+			PayloadCiphertext: ct,
+		})
+	}
+
+	if err := r.CompleteIntentWithDecision(ctx, db.CompleteIntentInput{
+		ImmutableMsgID:    msgID,
+		WorkflowVersionID: wfVerID,
+		Decision: db.Decision{
+			ImmutableMsgID:    msgID,
+			ConversationID:    convID,
+			WorkflowVersionID: wfVerID,
+			Sender:            sender,
+			Subject:           subject,
+			DestinationFolder: "Inbox",
+		},
+		Deliveries: dels,
+	}); err != nil {
+		t.Fatalf("CompleteIntentWithDecision(%s): %v", msgID, err)
+	}
+
+	decs, err := r.ListDecisions(ctx, db.DecisionQuery{Limit: 1000})
+	if err != nil {
+		t.Fatalf("ListDecisions: %v", err)
+	}
+	for _, dc := range decs {
+		if dc.ImmutableMsgID == msgID {
+			return dc.ID
+		}
+	}
+	t.Fatalf("decision for %s not found", msgID)
+	return 0
+}
+
+func sqlCountThreadLinks(t *testing.T, dbPath, userID, convID string) int {
+	t.Helper()
+	conn, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)&_pragma=query_only(ON)")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer conn.Close()
+	var n int
+	if err := conn.QueryRow(`SELECT COUNT(*) FROM integration_thread_links WHERE user_id = ? AND conversation_id = ?`, userID, convID).Scan(&n); err != nil {
+		t.Fatalf("query integration_thread_links: %v", err)
+	}
+	return n
+}
+
+func TestDispatcherAllowsBodyNilFailsClosedAndProviderScoped(t *testing.T) {
+	t.Run("nil_AllowsBody_fails_closed_and_strips_Body_and_UniqueBody", func(t *testing.T) {
+		d, _ := openDispDB(t)
+		ks := newTestKeystore(t)
+		u := createActiveSortingUser(t, d, "ab_nil")
+		r := d.ForUser(u.ID)
+		v := publishMinimalVersion(t, r)
+
+		reg := NewDefaultRegistry(DefaultRegistryConfig{WebhookAllowedHosts: []string{"*"}})
+		jp, _ := reg.Get("jira")
+		sp, _ := reg.Get("slack")
+		cJira, _ := seedJiraClassicConnection(t, r, ks, jp, "Jira", "abnil.atlassian.net", "bot@acme.example", "tok")
+		cSlack, _ := seedConnection(t, r, ks, sp, ConnectionInput{
+			Name: "Slack",
+			URL:  config.Secret("https://hooks.slack.com/triggers/T1/123/abnil"),
+		}, nil)
+
+		em := sampleEmailContext()
+		em.Body = "CANARY_STRIP_FULL_BODY_NIL"
+		em.UniqueBody = "CANARY_STRIP_UNIQUE_BODY_NIL"
+
+		decJira := enqueueDelivery(t, r, ks, v.ID, "msg_abn_j", "del_abn_j", "n_jira", cJira.ID, DeliveryPayload{
+			Email: em,
+			Node: NodeConfig{
+				NodeID:          "n_jira",
+				MessageTemplate: "{{body}}",
+				IncludeBody:     true,
+				Params:          map[string]string{"project_key": "OPS", "issue_type": "Task"},
+			},
+			AllowBody: true,
+		})
+		decSlack := enqueueDelivery(t, r, ks, v.ID, "msg_abn_s", "del_abn_s", "n_slack", cSlack.ID, DeliveryPayload{
+			Email: em,
+			Node: NodeConfig{
+				NodeID:          "n_slack",
+				MessageTemplate: "Slack: {{body}}",
+				IncludeBody:     true,
+			},
+			AllowBody: true,
+		})
+
+		var mu sync.Mutex
+		var jiraReq, slackReq string
+		client := NewSafeHTTPClient(SafeClientConfig{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				b, _ := io.ReadAll(req.Body)
+				mu.Lock()
+				switch req.URL.Hostname() {
+				case "abnil.atlassian.net":
+					if strings.Contains(req.URL.Path, "/createmeta/") {
+						mu.Unlock()
+						if strings.HasSuffix(req.URL.Path, "/issuetypes") {
+							return makeHTTPResp(http.StatusOK, []byte(`{"isLast":true,"values":[{"id":"10001","name":"Task"}]}`), nil), nil
+						}
+						return makeHTTPResp(http.StatusOK, []byte(`{"isLast":true,"values":[{"fieldId":"labels","key":"labels"}]}`), nil), nil
+					}
+					jiraReq = string(b)
+					mu.Unlock()
+					return makeHTTPResp(http.StatusCreated, []byte(`{"id":"1","key":"OPS-1"}`), nil), nil
+				case "hooks.slack.com":
+					slackReq = string(b)
+					mu.Unlock()
+					return makeHTTPResp(http.StatusOK, []byte(`{"ok":true}`), nil), nil
+				default:
+					mu.Unlock()
+					return makeHTTPResp(http.StatusNotFound, nil, nil), nil
+				}
+			}),
+		})
+
+		disp, err := NewDispatcher(DispatcherConfig{
+			DB:           d,
+			Keystore:     ks,
+			Client:       client,
+			Registry:     reg,
+			Workers:      2,
+			PollInterval: 15 * time.Millisecond,
+			AllowsBody:   nil, // explicit nil -> fail closed
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop := startDispatcher(t, disp)
+		defer stop()
+
+		waitUntil(t, 5*time.Second, "both nil-AllowsBody deliveries complete", func() bool {
+			return loadDelivery(t, r, decJira, "del_abn_j").Status == db.DeliveryDelivered &&
+				loadDelivery(t, r, decSlack, "del_abn_s").Status == db.DeliveryDelivered
+		})
+
+		mu.Lock()
+		defer mu.Unlock()
+		assertNoCanary(t, "jira req with nil AllowsBody", jiraReq, "CANARY_STRIP_FULL_BODY_NIL", "CANARY_STRIP_UNIQUE_BODY_NIL")
+		assertNoCanary(t, "slack req with nil AllowsBody", slackReq, "CANARY_STRIP_FULL_BODY_NIL", "CANARY_STRIP_UNIQUE_BODY_NIL")
+	})
+
+	t.Run("provider_scoped_AllowsBody_allows_jira_and_strips_slack", func(t *testing.T) {
+		d, _ := openDispDB(t)
+		ks := newTestKeystore(t)
+		u := createActiveSortingUser(t, d, "ab_scoped")
+		r := d.ForUser(u.ID)
+		v := publishMinimalVersion(t, r)
+
+		reg := NewDefaultRegistry(DefaultRegistryConfig{WebhookAllowedHosts: []string{"*"}})
+		jp, _ := reg.Get("jira")
+		sp, _ := reg.Get("slack")
+		cJira, _ := seedJiraClassicConnection(t, r, ks, jp, "Jira", "abscoped.atlassian.net", "bot@acme.example", "tok")
+		cSlack, _ := seedConnection(t, r, ks, sp, ConnectionInput{
+			Name: "Slack",
+			URL:  config.Secret("https://hooks.slack.com/triggers/T1/123/abscoped"),
+		}, nil)
+
+		emJira := sampleEmailContext()
+		emJira.Body = "CANARY_JIRA_BODY_ALLOWED"
+		emSlack := sampleEmailContext()
+		emSlack.Body = "CANARY_SLACK_BODY_STRIPPED"
+
+		decJira := enqueueDelivery(t, r, ks, v.ID, "msg_abs_j", "del_abs_j", "n_jira", cJira.ID, DeliveryPayload{
+			Email: emJira,
+			Node: NodeConfig{
+				NodeID:          "n_jira",
+				MessageTemplate: "{{body_preview}}",
+				IncludeBody:     true,
+				Params:          map[string]string{"project_key": "OPS", "issue_type": "Task"},
+			},
+			AllowBody: true,
+		})
+		decSlack := enqueueDelivery(t, r, ks, v.ID, "msg_abs_s", "del_abs_s", "n_slack", cSlack.ID, DeliveryPayload{
+			Email: emSlack,
+			Node: NodeConfig{
+				NodeID:          "n_slack",
+				MessageTemplate: "Slack: {{body}}",
+				IncludeBody:     true,
+			},
+			AllowBody: true,
+		})
+
+		var mu sync.Mutex
+		var jiraReq, slackReq string
+		client := NewSafeHTTPClient(SafeClientConfig{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				b, _ := io.ReadAll(req.Body)
+				mu.Lock()
+				switch req.URL.Hostname() {
+				case "abscoped.atlassian.net":
+					if strings.Contains(req.URL.Path, "/createmeta/") {
+						mu.Unlock()
+						if strings.HasSuffix(req.URL.Path, "/issuetypes") {
+							return makeHTTPResp(http.StatusOK, []byte(`{"isLast":true,"values":[{"id":"10001","name":"Task"}]}`), nil), nil
+						}
+						return makeHTTPResp(http.StatusOK, []byte(`{"isLast":true,"values":[{"fieldId":"labels","key":"labels"}]}`), nil), nil
+					}
+					jiraReq = string(b)
+					mu.Unlock()
+					return makeHTTPResp(http.StatusCreated, []byte(`{"id":"2","key":"OPS-2"}`), nil), nil
+				case "hooks.slack.com":
+					slackReq = string(b)
+					mu.Unlock()
+					return makeHTTPResp(http.StatusOK, []byte(`{"ok":true}`), nil), nil
+				default:
+					mu.Unlock()
+					return makeHTTPResp(http.StatusNotFound, nil, nil), nil
+				}
+			}),
+		})
+
+		disp, err := NewDispatcher(DispatcherConfig{
+			DB:           d,
+			Keystore:     ks,
+			Client:       client,
+			Registry:     reg,
+			Workers:      2,
+			PollInterval: 15 * time.Millisecond,
+			AllowsBody:   func(providerID string) bool { return providerID == "jira" },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop := startDispatcher(t, disp)
+		defer stop()
+
+		waitUntil(t, 5*time.Second, "both provider-scoped deliveries complete", func() bool {
+			return loadDelivery(t, r, decJira, "del_abs_j").Status == db.DeliveryDelivered &&
+				loadDelivery(t, r, decSlack, "del_abs_s").Status == db.DeliveryDelivered
+		})
+
+		mu.Lock()
+		defer mu.Unlock()
+		if !strings.Contains(jiraReq, "CANARY_JIRA_BODY_ALLOWED") {
+			t.Fatalf("expected Jira request to include body when AllowsBody(\"jira\")=true, got: %s", jiraReq)
+		}
+		assertNoCanary(t, "slack req with AllowsBody(\"slack\")=false", slackReq, "CANARY_SLACK_BODY_STRIPPED")
+	})
+}
+
+func TestDispatcherSameConversationFIFOCreatesIssueThenPostsPrivateComment(t *testing.T) {
+	d, dbPath := openDispDB(t)
+	ks := newTestKeystore(t)
+	u := createActiveSortingUser(t, d, "fifo_conv")
+	r := d.ForUser(u.ID)
+	v := publishMinimalVersion(t, r)
+
+	reg := NewDefaultRegistry(DefaultRegistryConfig{})
+	jp, _ := reg.Get("jira")
+	conn, _ := seedJiraClassicConnection(t, r, ks, jp, "JSM FIFO", "fifo-jsm.atlassian.net", "bot@acme.example", "tok")
+
+	const convID = "conv-fifo-thread-1"
+	params := map[string]string{
+		"project_key":     "ITHELP",
+		"service_desk_id": "2",
+		"request_type_id": "1",
+		"thread_comments": "1",
+	}
+
+	em1 := sampleEmailContext()
+	em1.ConversationID = convID
+	em1.InternetMessageID = "<root-fifo@example.com>"
+	em1.Body = "Original full email creating the ticket."
+	dec1 := enqueueMultiDeliveries(t, r, ks, v.ID, "msg_fifo_1", convID, []multiDeliverySpec{
+		{
+			delID: "del_fifo_1", nodeID: "n_jsm", connID: conn.ID, convID: convID,
+			payload: DeliveryPayload{
+				Email:     em1,
+				Node:      NodeConfig{NodeID: "n_jsm", MessageTemplate: "{{body_preview}}", IncludeBody: true, Params: params},
+				AllowBody: true,
+			},
+		},
+	})
+
+	em2 := sampleEmailContext()
+	em2.ConversationID = convID
+	em2.InternetMessageID = "<reply-fifo@example.com>"
+	em2.Body = "Unique reply text\n> Original full email creating the ticket."
+	em2.UniqueBody = "Unique reply text"
+	dec2 := enqueueMultiDeliveries(t, r, ks, v.ID, "msg_fifo_2", convID, []multiDeliverySpec{
+		{
+			delID: "del_fifo_2", nodeID: "n_jsm", connID: conn.ID, convID: convID,
+			payload: DeliveryPayload{
+				Email:     em2,
+				Node:      NodeConfig{NodeID: "n_jsm", MessageTemplate: "{{body_preview}}", IncludeBody: true, Params: params},
+				AllowBody: true,
+			},
+		},
+	})
+
+	now := time.Now()
+	sqlBackdateCreatedAt(t, dbPath, "del_fifo_1", now.Add(-2*time.Minute))
+	sqlBackdateCreatedAt(t, dbPath, "del_fifo_2", now.Add(-1*time.Minute))
+	if err := d.MarkDeliveryDeferred(context.Background(), "del_fifo_1", now.Add(-2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.MarkDeliveryDeferred(context.Background(), "del_fifo_2", now.Add(-1*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	var createCalls, commentCalls atomic.Int32
+	var mu sync.Mutex
+	var commentPayload []byte
+	client := NewSafeHTTPClient(SafeClientConfig{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch {
+			case req.Method == http.MethodPost && req.URL.Path == "/rest/servicedeskapi/request":
+				createCalls.Add(1)
+				// Hold create briefly to verify Email #2 waits via FIFO instead of racing concurrently.
+				time.Sleep(60 * time.Millisecond)
+				return makeHTTPResp(http.StatusCreated, []byte(`{"issueKey":"ITHELP-101"}`), nil), nil
+			case req.Method == http.MethodPut:
+				return makeHTTPResp(http.StatusNoContent, nil, nil), nil
+			case req.Method == http.MethodPost && req.URL.Path == "/rest/servicedeskapi/request/ITHELP-101/comment":
+				commentCalls.Add(1)
+				b, _ := io.ReadAll(req.Body)
+				mu.Lock()
+				commentPayload = b
+				mu.Unlock()
+				return makeHTTPResp(http.StatusCreated, []byte(`{"id":"55501"}`), nil), nil
+			default:
+				return makeHTTPResp(http.StatusNotFound, nil, nil), nil
+			}
+		}),
+	})
+
+	disp, err := NewDispatcher(DispatcherConfig{
+		DB:           d,
+		Keystore:     ks,
+		Client:       client,
+		Registry:     reg,
+		Workers:      4,
+		PollInterval: 15 * time.Millisecond,
+		AllowsBody:   func(providerID string) bool { return providerID == "jira" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := startDispatcher(t, disp)
+	defer stop()
+
+	waitUntil(t, 5*time.Second, "both FIFO same-conversation deliveries complete", func() bool {
+		return loadDelivery(t, r, dec1, "del_fifo_1").Status == db.DeliveryDelivered &&
+			loadDelivery(t, r, dec2, "del_fifo_2").Status == db.DeliveryDelivered
+	})
+
+	if createCalls.Load() != 1 || commentCalls.Load() != 1 {
+		t.Fatalf("createCalls=%d commentCalls=%d, want 1 / 1", createCalls.Load(), commentCalls.Load())
+	}
+	if n := sqlCountThreadLinks(t, dbPath, u.ID, convID); n != 1 {
+		t.Fatalf("integration_thread_links count = %d, want 1", n)
+	}
+	dl1 := loadDelivery(t, r, dec1, "del_fifo_1")
+	dl2 := loadDelivery(t, r, dec2, "del_fifo_2")
+	if dl1.ExternalURL != "https://fifo-jsm.atlassian.net/browse/ITHELP-101" {
+		t.Fatalf("Email #1 ExternalURL = %q, want ITHELP-101", dl1.ExternalURL)
+	}
+	if dl2.ExternalURL != "https://fifo-jsm.atlassian.net/browse/ITHELP-101?focusedCommentId=55501" {
+		t.Fatalf("Email #2 ExternalURL = %q, want ITHELP-101?focusedCommentId=55501", dl2.ExternalURL)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	var cmtDoc map[string]any
+	if err := json.Unmarshal(commentPayload, &cmtDoc); err != nil {
+		t.Fatalf("unmarshal comment payload: %v", err)
+	}
+	if pub, ok := cmtDoc["public"]; !ok || pub != false {
+		t.Fatalf("Email #2 comment must be private (public:false), got %s", commentPayload)
+	}
+	bodyStr, _ := cmtDoc["body"].(string)
+	if !strings.Contains(bodyStr, "Unique reply text") || strings.Contains(bodyStr, "> Original full email") {
+		t.Fatalf("Email #2 comment should use UniqueBody without quoted history, got %q", bodyStr)
+	}
+}
+
+func TestDispatcherTwoJiraNodesUnderAndSameConnectionProjectCreateTwoDistinctTickets(t *testing.T) {
+	d, dbPath := openDispDB(t)
+	ks := newTestKeystore(t)
+	u := createActiveSortingUser(t, d, "two_nodes_and")
+	r := d.ForUser(u.ID)
+	v := publishMinimalVersion(t, r)
+
+	reg := NewDefaultRegistry(DefaultRegistryConfig{})
+	jp, _ := reg.Get("jira")
+	conn, _ := seedJiraClassicConnection(t, r, ks, jp, "JSM And", "and-nodes.atlassian.net", "bot@acme.example", "tok")
+
+	const convID = "conv-and-two-nodes"
+	params := map[string]string{
+		"project_key":     "ITHELP",
+		"service_desk_id": "2",
+		"request_type_id": "1",
+		"thread_comments": "1",
+	}
+	em := sampleEmailContext()
+	em.ConversationID = convID
+	em.InternetMessageID = "<and-both@example.com>"
+
+	decID := enqueueMultiDeliveries(t, r, ks, v.ID, "msg_and_both", convID, []multiDeliverySpec{
+		{
+			delID: "del_and_1", nodeID: "n_jira_1", connID: conn.ID, convID: convID,
+			payload: DeliveryPayload{Email: em, Node: NodeConfig{NodeID: "n_jira_1", Params: params}},
+		},
+		{
+			delID: "del_and_2", nodeID: "n_jira_2", connID: conn.ID, convID: convID,
+			payload: DeliveryPayload{Email: em, Node: NodeConfig{NodeID: "n_jira_2", Params: params}},
+		},
+	})
+
+	var seq atomic.Int32
+	var commentCalls atomic.Int32
+	client := NewSafeHTTPClient(SafeClientConfig{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch {
+			case req.Method == http.MethodPost && req.URL.Path == "/rest/servicedeskapi/request":
+				n := seq.Add(1)
+				return makeHTTPResp(http.StatusCreated, []byte(fmt.Sprintf(`{"issueKey":"ITHELP-%d"}`, 200+n)), nil), nil
+			case req.Method == http.MethodPut:
+				return makeHTTPResp(http.StatusNoContent, nil, nil), nil
+			case strings.Contains(req.URL.Path, "/comment"):
+				commentCalls.Add(1)
+				return makeHTTPResp(http.StatusCreated, []byte(`{"id":"bad"}`), nil), nil
+			default:
+				return makeHTTPResp(http.StatusNotFound, nil, nil), nil
+			}
+		}),
+	})
+
+	disp, err := NewDispatcher(DispatcherConfig{
+		DB:           d,
+		Keystore:     ks,
+		Client:       client,
+		Registry:     reg,
+		Workers:      2,
+		PollInterval: 15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := startDispatcher(t, disp)
+	defer stop()
+
+	waitUntil(t, 5*time.Second, "both And Jira nodes delivered", func() bool {
+		return loadDelivery(t, r, decID, "del_and_1").Status == db.DeliveryDelivered &&
+			loadDelivery(t, r, decID, "del_and_2").Status == db.DeliveryDelivered
+	})
+
+	if seq.Load() != 2 || commentCalls.Load() != 0 {
+		t.Fatalf("OPUS-03 violation: creates=%d comments=%d, want 2 creates and 0 comments", seq.Load(), commentCalls.Load())
+	}
+	dl1 := loadDelivery(t, r, decID, "del_and_1")
+	dl2 := loadDelivery(t, r, decID, "del_and_2")
+	if dl1.ExternalURL == dl2.ExternalURL || dl1.ExternalURL == "" || dl2.ExternalURL == "" {
+		t.Fatalf("expected two distinct ticket URLs, got dl1=%q dl2=%q", dl1.ExternalURL, dl2.ExternalURL)
+	}
+	if n := sqlCountThreadLinks(t, dbPath, u.ID, convID); n != 2 {
+		t.Fatalf("integration_thread_links count = %d, want 2 (PK must include origin_node_id)", n)
+	}
+}
+
+func TestDispatcherPostCommitOverflowAttachmentFailurePreservesDeliveredAndThreadLink(t *testing.T) {
+	d, dbPath := openDispDB(t)
+	ks := newTestKeystore(t)
+	u := createActiveSortingUser(t, d, "ovf_postcommit")
+	r := d.ForUser(u.ID)
+	v := publishMinimalVersion(t, r)
+
+	reg := NewDefaultRegistry(DefaultRegistryConfig{})
+	jp, _ := reg.Get("jira")
+	conn, _ := seedJiraClassicConnection(t, r, ks, jp, "JSM OVF", "ovf-pc.atlassian.net", "bot@acme.example", "tok")
+
+	const convID = "conv-ovf-pc-1"
+	em := sampleEmailContext()
+	em.ConversationID = convID
+	em.InternetMessageID = "<ovf-pc@example.com>"
+	em.Body = strings.Repeat("Overflow body paragraph requiring attachment.\n\n", 1000)
+
+	decID := enqueueMultiDeliveries(t, r, ks, v.ID, "msg_ovf_pc", convID, []multiDeliverySpec{
+		{
+			delID: "del_ovf_pc", nodeID: "n_ovf", connID: conn.ID, convID: convID,
+			payload: DeliveryPayload{
+				Email: em,
+				Node: NodeConfig{
+					NodeID:          "n_ovf",
+					MessageTemplate: "{{body_preview}}",
+					IncludeBody:     true,
+					Params: map[string]string{
+						"project_key":     "ITHELP",
+						"service_desk_id": "2",
+						"request_type_id": "1",
+						"thread_comments": "1",
+					},
+				},
+				AllowBody: true,
+			},
+		},
+	})
+
+	var attachCalls atomic.Int32
+	client := NewSafeHTTPClient(SafeClientConfig{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch {
+			case req.Method == http.MethodPost && req.URL.Path == "/rest/servicedeskapi/request":
+				return makeHTTPResp(http.StatusCreated, []byte(`{"issueKey":"ITHELP-301"}`), nil), nil
+			case req.Method == http.MethodPut:
+				return makeHTTPResp(http.StatusNoContent, nil, nil), nil
+			case strings.Contains(req.URL.Path, "attachTemporaryFile") || strings.HasSuffix(req.URL.Path, "/attachments"):
+				attachCalls.Add(1)
+				return makeHTTPResp(http.StatusInternalServerError, []byte(`{"errorMessage":"attachment storage outage"}`), nil), nil
+			default:
+				return makeHTTPResp(http.StatusNotFound, nil, nil), nil
+			}
+		}),
+	})
+
+	disp, err := NewDispatcher(DispatcherConfig{
+		DB:           d,
+		Keystore:     ks,
+		Client:       client,
+		Registry:     reg,
+		Workers:      1,
+		PollInterval: 15 * time.Millisecond,
+		AllowsBody:   func(providerID string) bool { return providerID == "jira" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := startDispatcher(t, disp)
+
+	waitUntil(t, 5*time.Second, "overflow delivery delivered and attachment attempted", func() bool {
+		return loadDelivery(t, r, decID, "del_ovf_pc").Status == db.DeliveryDelivered && attachCalls.Load() >= 1
+	})
+	stop()
+
+	dl := loadDelivery(t, r, decID, "del_ovf_pc")
+	if dl.Status != db.DeliveryDelivered || dl.ExternalURL != "https://ovf-pc.atlassian.net/browse/ITHELP-301" {
+		t.Fatalf("delivery after attachment 500 = status:%s url:%q, want delivered / ITHELP-301", dl.Status, dl.ExternalURL)
+	}
+	if n := sqlCountThreadLinks(t, dbPath, u.ID, convID); n != 1 {
+		t.Fatalf("thread link must remain saved after post-commit attachment 500, got count=%d", n)
+	}
+	c, err := r.GetConnection(context.Background(), conn.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Status != db.ConnActive || c.ConsecutiveErrors != 0 {
+		t.Fatalf("attachment 500 must not penalize connection: status=%s errors=%d", c.Status, c.ConsecutiveErrors)
+	}
+}
+
+func TestDispatcherPerUserPerIssueCommentCapFails11thVisiblyWithoutTrippingConnection(t *testing.T) {
+	d, dbPath := openDispDB(t)
+	ks := newTestKeystore(t)
+	u := createActiveSortingUser(t, d, "cmt_cap")
+	r := d.ForUser(u.ID)
+	v := publishMinimalVersion(t, r)
+
+	reg := NewDefaultRegistry(DefaultRegistryConfig{})
+	jp, _ := reg.Get("jira")
+	conn, _ := seedJiraClassicConnection(t, r, ks, jp, "JSM Cap", "cap-jsm.atlassian.net", "bot@acme.example", "tok")
+
+	const convID = "conv-cmt-cap-1"
+	params := map[string]string{
+		"project_key":     "ITHELP",
+		"service_desk_id": "2",
+		"request_type_id": "1",
+		"thread_comments": "1",
+	}
+
+	var commentPosts atomic.Int32
+	client := NewSafeHTTPClient(SafeClientConfig{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch {
+			case req.Method == http.MethodPost && req.URL.Path == "/rest/servicedeskapi/request":
+				return makeHTTPResp(http.StatusCreated, []byte(`{"issueKey":"ITHELP-401"}`), nil), nil
+			case req.Method == http.MethodPut:
+				return makeHTTPResp(http.StatusNoContent, nil, nil), nil
+			case req.Method == http.MethodPost && req.URL.Path == "/rest/servicedeskapi/request/ITHELP-401/comment":
+				n := commentPosts.Add(1)
+				return makeHTTPResp(http.StatusCreated, []byte(fmt.Sprintf(`{"id":"%d"}`, 7000+n)), nil), nil
+			default:
+				return makeHTTPResp(http.StatusNotFound, nil, nil), nil
+			}
+		}),
+	})
+
+	// Phase 1: Seed root issue and wait for thread link to commit, then stop disp1 before enqueueing follow-ups.
+	disp1, err := NewDispatcher(DispatcherConfig{
+		DB:              d,
+		Keystore:        ks,
+		Client:          client,
+		Registry:        reg,
+		Workers:         1,
+		PollInterval:    15 * time.Millisecond,
+		HourlyUserQuota: 100,
+		AllowsBody:      func(providerID string) bool { return providerID == "jira" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop1 := startDispatcher(t, disp1)
+
+	em0 := sampleEmailContext()
+	em0.ConversationID = convID
+	em0.InternetMessageID = "<cap-root@example.com>"
+	dec0 := enqueueMultiDeliveries(t, r, ks, v.ID, "msg_cap_0", convID, []multiDeliverySpec{
+		{
+			delID: "del_cap_0", nodeID: "n_cap", connID: conn.ID, convID: convID,
+			payload: DeliveryPayload{Email: em0, Node: NodeConfig{NodeID: "n_cap", Params: params}},
+		},
+	})
+	disp1.Notify()
+	waitUntil(t, 5*time.Second, "root issue ITHELP-401 created", func() bool {
+		return loadDelivery(t, r, dec0, "del_cap_0").Status == db.DeliveryDelivered
+	})
+	stop1()
+
+	// Phase 2: Enqueue and backdate all 11 follow-up comments while NO dispatcher is polling.
+	type tracked struct {
+		decID int64
+		delID string
+	}
+	followUps := make([]tracked, 11)
+	baseTime := time.Now().Add(-30 * time.Second)
+	for i := 0; i < 11; i++ {
+		delID := fmt.Sprintf("del_cap_%02d", i+1)
+		msgID := fmt.Sprintf("msg_cap_%02d", i+1)
+		em := sampleEmailContext()
+		em.ConversationID = convID
+		em.InternetMessageID = fmt.Sprintf("<cap-%d@example.com>", i+1)
+		em.UniqueBody = fmt.Sprintf("Reply #%d", i+1)
+		decID := enqueueMultiDeliveries(t, r, ks, v.ID, msgID, convID, []multiDeliverySpec{
+			{
+				delID: delID, nodeID: "n_cap", connID: conn.ID, convID: convID,
+				payload: DeliveryPayload{
+					Email:     em,
+					Node:      NodeConfig{NodeID: "n_cap", IncludeBody: true, Params: params},
+					AllowBody: true,
+				},
+			},
+		})
+		ts := baseTime.Add(time.Duration(i) * time.Second)
+		sqlBackdateCreatedAt(t, dbPath, delID, ts)
+		if err := d.MarkDeliveryDeferred(context.Background(), delID, ts); err != nil {
+			t.Fatal(err)
+		}
+		followUps[i] = tracked{decID: decID, delID: delID}
+	}
+
+	// Phase 3: Start disp2 after all 11 deliveries are enqueued & ordered.
+	disp2, err := NewDispatcher(DispatcherConfig{
+		DB:              d,
+		Keystore:        ks,
+		Client:          client,
+		Registry:        reg,
+		Workers:         2,
+		PollInterval:    15 * time.Millisecond,
+		HourlyUserQuota: 100,
+		AllowsBody:      func(providerID string) bool { return providerID == "jira" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop2 := startDispatcher(t, disp2)
+	defer stop2()
+	disp2.Notify()
+
+	waitUntil(t, 5*time.Second, "all 11 follow-up comments reach terminal state", func() bool {
+		for _, fu := range followUps {
+			st := loadDelivery(t, r, fu.decID, fu.delID).Status
+			if st != db.DeliveryDelivered && st != db.DeliveryFailed {
+				return false
+			}
+		}
+		return true
+	})
+
+	if commentPosts.Load() != 10 {
+		t.Fatalf("HTTP comment POST calls = %d, want 10 (11th must make zero HTTP POST)", commentPosts.Load())
+	}
+	for i := 0; i < 10; i++ {
+		if dl := loadDelivery(t, r, followUps[i].decID, followUps[i].delID); dl.Status != db.DeliveryDelivered {
+			t.Fatalf("follow-up #%d status = %s, want delivered", i+1, dl.Status)
+		}
+	}
+	dl11 := loadDelivery(t, r, followUps[10].decID, followUps[10].delID)
+	if dl11.Status != db.DeliveryFailed {
+		t.Fatalf("11th delivery status = %s, want failed", dl11.Status)
+	}
+	if !strings.Contains(strings.ToLower(dl11.LastError), "comment limit") {
+		t.Fatalf("11th delivery LastError = %q, want substring \"comment limit\"", dl11.LastError)
+	}
+	c, err := r.GetConnection(context.Background(), conn.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Status != db.ConnActive || c.ConsecutiveErrors != 0 {
+		t.Fatalf("comment cap must not pause connection: status=%s errors=%d", c.Status, c.ConsecutiveErrors)
+	}
+}
+
+func TestDispatcherDisableThreadCommentsSkipsJiraCommentAPI(t *testing.T) {
+	d, _ := openDispDB(t)
+	ks := newTestKeystore(t)
+	u := createActiveSortingUser(t, d, "disable_tc")
+	r := d.ForUser(u.ID)
+	v := publishMinimalVersion(t, r)
+
+	reg := NewDefaultRegistry(DefaultRegistryConfig{})
+	jp, _ := reg.Get("jira")
+	conn, _ := seedJiraClassicConnection(t, r, ks, jp, "JSM KillSwitch", "ks-jsm.atlassian.net", "bot@acme.example", "tok")
+
+	const convID = "conv-killswitch-1"
+	params := map[string]string{
+		"project_key":     "ITHELP",
+		"service_desk_id": "2",
+		"request_type_id": "1",
+		"thread_comments": "1",
+	}
+
+	var createCalls, commentCalls atomic.Int32
+	client := NewSafeHTTPClient(SafeClientConfig{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch {
+			case req.Method == http.MethodPost && req.URL.Path == "/rest/servicedeskapi/request":
+				createCalls.Add(1)
+				return makeHTTPResp(http.StatusCreated, []byte(`{"issueKey":"ITHELP-501"}`), nil), nil
+			case req.Method == http.MethodPut:
+				return makeHTTPResp(http.StatusNoContent, nil, nil), nil
+			case strings.Contains(req.URL.Path, "/comment"):
+				commentCalls.Add(1)
+				return makeHTTPResp(http.StatusCreated, []byte(`{"id":"bad"}`), nil), nil
+			default:
+				return makeHTTPResp(http.StatusNotFound, nil, nil), nil
+			}
+		}),
+	})
+
+	// Phase 1: Create root issue and commit integration_thread_links.
+	disp1, err := NewDispatcher(DispatcherConfig{
+		DB:           d,
+		Keystore:     ks,
+		Client:       client,
+		Registry:     reg,
+		Workers:      1,
+		PollInterval: 15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop1 := startDispatcher(t, disp1)
+
+	em1 := sampleEmailContext()
+	em1.ConversationID = convID
+	em1.InternetMessageID = "<ks-1@example.com>"
+	dec1 := enqueueMultiDeliveries(t, r, ks, v.ID, "msg_ks_1", convID, []multiDeliverySpec{
+		{
+			delID: "del_ks_1", nodeID: "n_ks", connID: conn.ID, convID: convID,
+			payload: DeliveryPayload{Email: em1, Node: NodeConfig{NodeID: "n_ks", Params: params}},
+		},
+	})
+	disp1.Notify()
+	waitUntil(t, 5*time.Second, "root issue ITHELP-501 created", func() bool {
+		return loadDelivery(t, r, dec1, "del_ks_1").Status == db.DeliveryDelivered
+	})
+	stop1()
+
+	// Phase 2: Dispatcher with DisableThreadComments: true must fail cleanly without creating a duplicate issue or calling comment API.
+	em2 := sampleEmailContext()
+	em2.ConversationID = convID
+	em2.InternetMessageID = "<ks-2@example.com>"
+	em2.UniqueBody = "CANARY_KILLSWITCH_UNIQUE_BODY"
+	dec2 := enqueueMultiDeliveries(t, r, ks, v.ID, "msg_ks_2", convID, []multiDeliverySpec{
+		{
+			delID: "del_ks_2", nodeID: "n_ks", connID: conn.ID, convID: convID,
+			payload: DeliveryPayload{Email: em2, Node: NodeConfig{NodeID: "n_ks", Params: params}},
+		},
+	})
+
+	disp2, err := NewDispatcher(DispatcherConfig{
+		DB:                    d,
+		Keystore:              ks,
+		Client:                client,
+		Registry:              reg,
+		Workers:               1,
+		PollInterval:          15 * time.Millisecond,
+		DisableThreadComments: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop2 := startDispatcher(t, disp2)
+	defer stop2()
+	disp2.Notify()
+
+	waitUntil(t, 5*time.Second, "kill-switch delivery reached terminal state", func() bool {
+		st := loadDelivery(t, r, dec2, "del_ks_2").Status
+		return st == db.DeliveryDelivered || st == db.DeliveryFailed
+	})
+
+	if createCalls.Load() != 1 {
+		t.Fatalf("DisableThreadComments=true caused duplicate issue create: createCalls=%d, want 1 (Phase 1 only)", createCalls.Load())
+	}
+	if commentCalls.Load() != 0 {
+		t.Fatalf("DisableThreadComments=true called Jira comment API %d times, want 0", commentCalls.Load())
+	}
+	dl2 := loadDelivery(t, r, dec2, "del_ks_2")
+	if dl2.Status != db.DeliveryFailed {
+		t.Fatalf("Phase 2 delivery status = %s, want failed", dl2.Status)
+	}
+	if dl2.LastError == "" {
+		t.Fatal("Phase 2 failed delivery must record scrubbed LastError")
+	}
+	assertNoCanary(t, "kill-switch LastError", dl2.LastError, "CANARY_KILLSWITCH_UNIQUE_BODY")
+	if len(dl2.PayloadCiphertext) != 0 {
+		t.Fatalf("Phase 2 failed delivery retained PayloadCiphertext (len=%d)", len(dl2.PayloadCiphertext))
+	}
+	c, err := r.GetConnection(context.Background(), conn.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Status != db.ConnActive || c.ConsecutiveErrors != 0 {
+		t.Fatalf("DisableThreadComments must keep connection active with 0 errors: status=%s errors=%d", c.Status, c.ConsecutiveErrors)
+	}
+}
+
+func sqlInsertStaleThreadLink(
+	t *testing.T,
+	dbPath, userID, convID, connID, projectKey, originNodeID, origin, issueKey string,
+	isJSM bool,
+) {
+	t.Helper()
+	conn, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)&_txlock=immediate")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer conn.Close()
+	jsmInt := 0
+	if isJSM {
+		jsmInt = 1
+	}
+	if _, err := conn.Exec(`INSERT INTO integration_thread_links
+		(user_id, conversation_id, connection_id, project_key, origin_node_id, origin, issue_key, is_jsm, root_internet_msg_id, last_internet_msg_id, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, '<stale-root@example.com>', '<stale-root@example.com>', ?)`,
+		userID, convID, connID, projectKey, originNodeID, origin, issueKey, jsmInt, time.Now().UnixMilli(),
+	); err != nil {
+		t.Fatalf("insert stale integration_thread_links: %v", err)
+	}
+}
+
+type fakeTestProvider struct {
+	id        string
+	deliverFn func(ctx context.Context, client *SafeHTTPClient, configJSON, secretsJSON []byte, payload DeliveryPayload, attempt int) (DeliverResult, error)
+}
+
+func (f *fakeTestProvider) ID() string          { return f.id }
+func (f *fakeTestProvider) DisplayName() string { return "Fake " + f.id }
+func (f *fakeTestProvider) ValidateConnection(in ConnectionInput) (ValidatedConnection, error) {
+	return ValidatedConnection{
+		Origin:      "https://fake.example.com",
+		ConfigJSON:  []byte(`{"origin":"https://fake.example.com"}`),
+		SecretsJSON: []byte(`{"tok":"x"}`),
+	}, nil
+}
+func (f *fakeTestProvider) ValidateNodeParams(map[string]string) error { return nil }
+func (f *fakeTestProvider) TestConnection(context.Context, *SafeHTTPClient, []byte, []byte) (TestResult, error) {
+	return TestResult{OK: true}, nil
+}
+func (f *fakeTestProvider) Deliver(ctx context.Context, client *SafeHTTPClient, configJSON, secretsJSON []byte, payload DeliveryPayload, attempt int) (DeliverResult, error) {
+	return f.deliverFn(ctx, client, configJSON, secretsJSON, payload, attempt)
+}
+
+func TestDispatcherDeletesAndReplacesStaleOriginLinkWhenDeleteStaleLinkTrue(t *testing.T) {
+	t.Run("replaces_stale_origin_link_with_new_site_link_end_to_end", func(t *testing.T) {
+		d, dbPath := openDispDB(t)
+		ks := newTestKeystore(t)
+		u := createActiveSortingUser(t, d, "stale_replace")
+		r := d.ForUser(u.ID)
+		v := publishMinimalVersion(t, r)
+
+		reg := NewDefaultRegistry(DefaultRegistryConfig{})
+		jp, _ := reg.Get("jira")
+		conn, _ := seedJiraClassicConnection(t, r, ks, jp, "Current Jira", "current-site.atlassian.net", "bot@acme.example", "tok")
+
+		const convID = "conv-stale-replace"
+		sqlInsertStaleThreadLink(t, dbPath, u.ID, convID, conn.ID, "OPS", "n_stale", "https://old-site.atlassian.net", "OPS-42", false)
+
+		em := sampleEmailContext()
+		em.ConversationID = convID
+		em.InternetMessageID = "<stale-repl@example.com>"
+		decID := enqueueMultiDeliveries(t, r, ks, v.ID, "msg_stale_repl", convID, []multiDeliverySpec{
+			{
+				delID: "del_stale_repl", nodeID: "n_stale", connID: conn.ID, convID: convID,
+				payload: DeliveryPayload{
+					Email: em,
+					Node: NodeConfig{
+						NodeID: "n_stale",
+						Params: map[string]string{"project_key": "OPS", "issue_type": "Task", "thread_comments": "1"},
+					},
+				},
+			},
+		})
+
+		var wrongSiteCalls, commentCalls atomic.Int32
+		client := NewSafeHTTPClient(SafeClientConfig{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Host != "current-site.atlassian.net" {
+					wrongSiteCalls.Add(1)
+				}
+				if strings.Contains(req.URL.Path, "/comment") {
+					commentCalls.Add(1)
+				}
+				switch {
+				case strings.Contains(req.URL.Path, "/createmeta/"):
+					if strings.HasSuffix(req.URL.Path, "/issuetypes") {
+						return makeHTTPResp(http.StatusOK, []byte(`{"isLast":true,"values":[{"id":"10001","name":"Task"}]}`), nil), nil
+					}
+					return makeHTTPResp(http.StatusOK, []byte(`{"isLast":true,"values":[{"fieldId":"labels","key":"labels"}]}`), nil), nil
+				case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/rest/api/3/issue"):
+					return makeHTTPResp(http.StatusCreated, []byte(`{"id":"300","key":"OPS-300"}`), nil), nil
+				default:
+					return makeHTTPResp(http.StatusNotFound, nil, nil), nil
+				}
+			}),
+		})
+
+		disp, err := NewDispatcher(DispatcherConfig{
+			DB:           d,
+			Keystore:     ks,
+			Client:       client,
+			Registry:     reg,
+			Workers:      1,
+			PollInterval: 15 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop := startDispatcher(t, disp)
+		defer stop()
+
+		waitUntil(t, 5*time.Second, "stale-origin replacement delivered", func() bool {
+			return loadDelivery(t, r, decID, "del_stale_repl").Status == db.DeliveryDelivered
+		})
+
+		if wrongSiteCalls.Load() != 0 || commentCalls.Load() != 0 {
+			t.Fatalf("wrongSiteCalls=%d commentCalls=%d, want 0 / 0", wrongSiteCalls.Load(), commentCalls.Load())
+		}
+		dl := loadDelivery(t, r, decID, "del_stale_repl")
+		if dl.ExternalURL != "https://current-site.atlassian.net/browse/OPS-300" {
+			t.Fatalf("ExternalURL = %q, want OPS-300 on current-site", dl.ExternalURL)
+		}
+		link, err := r.GetThreadLink(context.Background(), conn.ID, "OPS", "n_stale", convID)
+		if err != nil {
+			t.Fatalf("GetThreadLink after replacement: %v", err)
+		}
+		if link.Origin != "https://current-site.atlassian.net" || link.IssueKey != "OPS-300" {
+			t.Fatalf("thread link = (%q, %q), want (https://current-site.atlassian.net, OPS-300)", link.Origin, link.IssueKey)
+		}
+	})
+
+	t.Run("deletes_stale_link_when_DeleteStaleLink_true_without_upsert", func(t *testing.T) {
+		d, dbPath := openDispDB(t)
+		ks := newTestKeystore(t)
+		u := createActiveSortingUser(t, d, "stale_delete")
+		r := d.ForUser(u.ID)
+		v := publishMinimalVersion(t, r)
+
+		realJira := NewJiraProvider()
+		conn, _ := seedJiraClassicConnection(t, r, ks, realJira, "Current Jira", "current-del.atlassian.net", "bot@acme.example", "tok")
+
+		const convID = "conv-stale-delete"
+		sqlInsertStaleThreadLink(t, dbPath, u.ID, convID, conn.ID, "OPS", "n_del", "https://old-site.atlassian.net", "OPS-42", false)
+
+		var sawStaleLink atomic.Bool
+		fakeJira := &fakeTestProvider{
+			id: "jira",
+			deliverFn: func(_ context.Context, _ *SafeHTTPClient, _, _ []byte, payload DeliveryPayload, _ int) (DeliverResult, error) {
+				if payload.ThreadLink != nil && payload.ThreadLink.Origin == "https://old-site.atlassian.net" && payload.ThreadLink.IssueKey == "OPS-42" {
+					sawStaleLink.Store(true)
+				}
+				return DeliverResult{
+					ExternalURL:     "https://current-del.atlassian.net/browse/OPS-301",
+					DeliveryKind:    "create",
+					TargetIssueKey:  "OPS-301",
+					DeleteStaleLink: true,
+					ConnErrorClass:  ConnErrNone,
+				}, nil
+			},
+		}
+
+		em := sampleEmailContext()
+		em.ConversationID = convID
+		decID := enqueueMultiDeliveries(t, r, ks, v.ID, "msg_stale_del", convID, []multiDeliverySpec{
+			{
+				delID: "del_stale_del", nodeID: "n_del", connID: conn.ID, convID: convID,
+				payload: DeliveryPayload{
+					Email: em,
+					Node: NodeConfig{
+						NodeID: "n_del",
+						Params: map[string]string{"project_key": "OPS", "issue_type": "Task", "thread_comments": "1"},
+					},
+				},
+			},
+		})
+
+		disp, err := NewDispatcher(DispatcherConfig{
+			DB:           d,
+			Keystore:     ks,
+			Client:       NewSafeHTTPClient(SafeClientConfig{}),
+			Registry:     NewRegistry(fakeJira),
+			Workers:      1,
+			PollInterval: 15 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop := startDispatcher(t, disp)
+		defer stop()
+
+		waitUntil(t, 5*time.Second, "stale-link deletion delivered", func() bool {
+			return loadDelivery(t, r, decID, "del_stale_del").Status == db.DeliveryDelivered
+		})
+
+		if !sawStaleLink.Load() {
+			t.Fatal("expected Dispatcher to hydrate stale ThreadLink onto payload before Deliver")
+		}
+		if _, err := r.GetThreadLink(context.Background(), conn.ID, "OPS", "n_del", convID); !errors.Is(err, db.ErrNotFound) {
+			t.Fatalf("expected stale thread link deleted (db.ErrNotFound), got err=%v", err)
+		}
+		if n := sqlCountThreadLinks(t, dbPath, u.ID, convID); n != 0 {
+			t.Fatalf("integration_thread_links count = %d, want 0", n)
+		}
+	})
+}
+
+func TestDispatcherDeliverContextHas30SecondDeadlineBelowStaleReclaim(t *testing.T) {
+	d, _ := openDispDB(t)
+	ks := newTestKeystore(t)
+	u := createActiveSortingUser(t, d, "deadline30s")
+	r := d.ForUser(u.ID)
+	v := publishMinimalVersion(t, r)
+
+	var (
+		mu        sync.Mutex
+		hasDL     bool
+		remaining time.Duration
+	)
+	probe := &fakeTestProvider{
+		id: "webhook",
+		deliverFn: func(ctx context.Context, _ *SafeHTTPClient, _, _ []byte, _ DeliveryPayload, _ int) (DeliverResult, error) {
+			dl, ok := ctx.Deadline()
+			mu.Lock()
+			hasDL = ok
+			if ok {
+				remaining = time.Until(dl)
+			}
+			mu.Unlock()
+			return DeliverResult{ConnErrorClass: ConnErrNone}, nil
+		},
+	}
+
+	conn, _ := seedConnection(t, r, ks, probe, ConnectionInput{Name: "DeadlineProbe"}, nil)
+	decID := enqueueDelivery(t, r, ks, v.ID, "msg_dl30", "del_dl30", "n1", conn.ID, DeliveryPayload{
+		Email: sampleEmailContext(),
+		Node:  NodeConfig{NodeID: "n1"},
+	})
+
+	disp, err := NewDispatcher(DispatcherConfig{
+		DB:           d,
+		Keystore:     ks,
+		Client:       NewSafeHTTPClient(SafeClientConfig{}),
+		Registry:     NewRegistry(probe),
+		Workers:      1,
+		PollInterval: 15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := startDispatcher(t, disp)
+	defer stop()
+
+	waitUntil(t, 5*time.Second, "deadline probe delivered", func() bool {
+		return loadDelivery(t, r, decID, "del_dl30").Status == db.DeliveryDelivered
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !hasDL {
+		t.Fatal("Deliver ctx must have an explicit deadline, got none")
+	}
+	if remaining <= 0 || remaining > 30*time.Second+500*time.Millisecond {
+		t.Fatalf("Deliver ctx remaining deadline = %v, want in (0, 30.5s]", remaining)
+	}
+	if remaining >= staleSendingReclaimAfter {
+		t.Fatalf("Deliver ctx deadline (%v) must be strictly less than staleSendingReclaimAfter (%v)", remaining, staleSendingReclaimAfter)
+	}
+}
+
+func TestDispatcherPrunedLinkFollowThreadDeliveryFailsWithoutCreatingDuplicateIssue(t *testing.T) {
+	t.Run("pruned_link_follow_thread_fails_without_http_or_duplicate_issue", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			params map[string]string
+		}{
+			{
+				name:   "standard_jira",
+				params: map[string]string{"project_key": "OPS", "issue_type": "Task", "thread_comments": "1"},
+			},
+			{
+				name:   "jsm",
+				params: map[string]string{"project_key": "ITHELP", "service_desk_id": "2", "request_type_id": "1", "thread_comments": "1"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				d, dbPath := openDispDB(t)
+				ks := newTestKeystore(t)
+				u := createActiveSortingUser(t, d, "pruned_ft_"+tc.name)
+				r := d.ForUser(u.ID)
+				v := publishMinimalVersion(t, r)
+
+				reg := NewDefaultRegistry(DefaultRegistryConfig{})
+				jp, _ := reg.Get("jira")
+				conn, _ := seedJiraClassicConnection(t, r, ks, jp, "Jira Pruned", "pruned-ft.atlassian.net", "bot@acme.example", "tok")
+
+				const convID = "conv-pruned"
+				em := sampleEmailContext()
+				em.ConversationID = convID
+				em.InternetMessageID = "<pruned-reply-" + tc.name + "@example.com>"
+
+				decID := enqueueMultiDeliveries(t, r, ks, v.ID, "msg_pruned_"+tc.name, convID, []multiDeliverySpec{
+					{
+						delID: "del_pruned_" + tc.name, nodeID: "n_jira_ft", connID: conn.ID, convID: convID,
+						payload: DeliveryPayload{
+							Email:        em,
+							Node:         NodeConfig{NodeID: "n_jira_ft", Params: tc.params},
+							FollowThread: true,
+						},
+					},
+				})
+				if n := sqlCountThreadLinks(t, dbPath, u.ID, convID); n != 0 {
+					t.Fatalf("precondition failed: expected 0 thread links for %q, got %d", convID, n)
+				}
+
+				var httpCalls atomic.Int32
+				client := NewSafeHTTPClient(SafeClientConfig{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						httpCalls.Add(1)
+						return makeHTTPResp(http.StatusCreated, []byte(`{"id":"999","key":"OPS-999","issueKey":"ITHELP-999"}`), nil), nil
+					}),
+				})
+
+				disp, err := NewDispatcher(DispatcherConfig{
+					DB:           d,
+					Keystore:     ks,
+					Client:       client,
+					Registry:     reg,
+					Workers:      1,
+					PollInterval: 15 * time.Millisecond,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				stop := startDispatcher(t, disp)
+				defer stop()
+				disp.Notify()
+
+				delID := "del_pruned_" + tc.name
+				waitUntil(t, 5*time.Second, "pruned follow-thread delivery terminal", func() bool {
+					st := loadDelivery(t, r, decID, delID).Status
+					return st == db.DeliveryFailed || st == db.DeliveryDelivered
+				})
+
+				if httpCalls.Load() != 0 {
+					t.Fatalf("pruned-link FollowThread=true made %d HTTP requests to Jira, want 0", httpCalls.Load())
+				}
+				dl := loadDelivery(t, r, decID, delID)
+				if dl.Status != db.DeliveryFailed {
+					t.Fatalf("delivery status = %s, want failed", dl.Status)
+				}
+				if !strings.Contains(strings.ToLower(dl.LastError), "thread link") {
+					t.Fatalf("LastError = %q, want scrubbed error containing %q", dl.LastError, "thread link")
+				}
+				if len(dl.PayloadCiphertext) != 0 {
+					t.Fatalf("failed delivery retained PayloadCiphertext (len=%d)", len(dl.PayloadCiphertext))
+				}
+				if n := sqlCountThreadLinks(t, dbPath, u.ID, convID); n != 0 {
+					t.Fatalf("integration_thread_links count = %d, want 0 (must not insert a new thread link)", n)
+				}
+				c, err := r.GetConnection(context.Background(), conn.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if c.Status != db.ConnActive || c.ConsecutiveErrors != 0 {
+					t.Fatalf("pruned-link failure must not pause or penalize connection: status=%s consecutive_errors=%d", c.Status, c.ConsecutiveErrors)
+				}
+			})
+		}
+	})
+
+	t.Run("normal_delivery_follow_thread_false_creates_fresh_ticket", func(t *testing.T) {
+		d, dbPath := openDispDB(t)
+		ks := newTestKeystore(t)
+		u := createActiveSortingUser(t, d, "normal_ft_false")
+		r := d.ForUser(u.ID)
+		v := publishMinimalVersion(t, r)
+
+		reg := NewDefaultRegistry(DefaultRegistryConfig{})
+		jp, _ := reg.Get("jira")
+		conn, _ := seedJiraClassicConnection(t, r, ks, jp, "Jira Normal", "normal-ft.atlassian.net", "bot@acme.example", "tok")
+
+		const convID = "conv-fresh-normal"
+		em := sampleEmailContext()
+		em.ConversationID = convID
+		em.InternetMessageID = "<fresh-normal@example.com>"
+
+		decID := enqueueMultiDeliveries(t, r, ks, v.ID, "msg_normal_ft", convID, []multiDeliverySpec{
+			{
+				delID: "del_normal_ft", nodeID: "n_jira_new", connID: conn.ID, convID: convID,
+				payload: DeliveryPayload{
+					Email: em,
+					Node: NodeConfig{
+						NodeID: "n_jira_new",
+						Params: map[string]string{"project_key": "OPS", "issue_type": "Task", "thread_comments": "1"},
+					},
+					FollowThread: false,
+				},
+			},
+		})
+
+		var createCalls atomic.Int32
+		client := NewSafeHTTPClient(SafeClientConfig{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				switch {
+				case strings.Contains(req.URL.Path, "/createmeta/"):
+					if strings.HasSuffix(req.URL.Path, "/issuetypes") {
+						return makeHTTPResp(http.StatusOK, []byte(`{"isLast":true,"values":[{"id":"10001","name":"Task"}]}`), nil), nil
+					}
+					return makeHTTPResp(http.StatusOK, []byte(`{"isLast":true,"values":[{"fieldId":"labels","key":"labels"}]}`), nil), nil
+				case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/rest/api/3/issue"):
+					createCalls.Add(1)
+					return makeHTTPResp(http.StatusCreated, []byte(`{"id":"101","key":"OPS-101"}`), nil), nil
+				default:
+					return makeHTTPResp(http.StatusNotFound, nil, nil), nil
+				}
+			}),
+		})
+
+		disp, err := NewDispatcher(DispatcherConfig{
+			DB:           d,
+			Keystore:     ks,
+			Client:       client,
+			Registry:     reg,
+			Workers:      1,
+			PollInterval: 15 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop := startDispatcher(t, disp)
+		defer stop()
+		disp.Notify()
+
+		waitUntil(t, 5*time.Second, "normal FollowThread=false delivery delivered", func() bool {
+			return loadDelivery(t, r, decID, "del_normal_ft").Status == db.DeliveryDelivered
+		})
+
+		if createCalls.Load() != 1 {
+			t.Fatalf("createCalls = %d, want 1", createCalls.Load())
+		}
+		dl := loadDelivery(t, r, decID, "del_normal_ft")
+		if dl.ExternalURL != "https://normal-ft.atlassian.net/browse/OPS-101" {
+			t.Fatalf("ExternalURL = %q, want https://normal-ft.atlassian.net/browse/OPS-101", dl.ExternalURL)
+		}
+		if n := sqlCountThreadLinks(t, dbPath, u.ID, convID); n != 1 {
+			t.Fatalf("integration_thread_links count = %d, want 1", n)
+		}
+	})
 }

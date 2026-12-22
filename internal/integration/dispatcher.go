@@ -32,41 +32,46 @@ const (
 	jiraMinRetryBackoff      = 30 * time.Second
 	quotaDeferDelay          = time.Minute
 	staleSendingReclaimAfter = 45 * time.Second
+	deliverTimeout           = 30 * time.Second
+	overflowAttachTimeout    = 8 * time.Second
+	hourlyIssueCommentCap    = 10
 	commitTimeout            = 6 * time.Second
 	drainTimeout             = 6 * time.Second
 )
 
 // DispatcherConfig configures the durable integration outbox Dispatcher.
 type DispatcherConfig struct {
-	DB              *db.DB
-	Keystore        *Keystore
-	Client          *SafeHTTPClient
-	Registry        *Registry
-	Workers         int
-	PollInterval    time.Duration
-	ScrubInterval   time.Duration
-	HourlyUserQuota int
-	DisallowBody    bool
-	Logger          *slog.Logger
+	DB                    *db.DB
+	Keystore              *Keystore
+	Client                *SafeHTTPClient
+	Registry              *Registry
+	Workers               int
+	PollInterval          time.Duration
+	ScrubInterval         time.Duration
+	HourlyUserQuota       int
+	AllowsBody            func(providerID string) bool
+	DisableThreadComments bool
+	Logger                *slog.Logger
 }
 
 // Dispatcher claims due integration_deliveries and executes them via a lease-fenced worker pool.
 type Dispatcher struct {
-	db              *db.DB
-	ks              *Keystore
-	client          *SafeHTTPClient
-	registry        *Registry
-	workers         int
-	pollInterval    time.Duration
-	scrubInterval   time.Duration
-	hourlyUserQuota int
-	disallowBody    bool
-	logger          *slog.Logger
-	customLogger    bool
-	notifyCh        chan struct{}
-	inFlight        atomic.Int64
-	quotaMu         sync.Mutex
-	inFlightQuota   map[string]int
+	db                    *db.DB
+	ks                    *Keystore
+	client                *SafeHTTPClient
+	registry              *Registry
+	workers               int
+	pollInterval          time.Duration
+	scrubInterval         time.Duration
+	hourlyUserQuota       int
+	allowsBody            func(providerID string) bool
+	disableThreadComments bool
+	logger                *slog.Logger
+	customLogger          bool
+	notifyCh              chan struct{}
+	inFlight              atomic.Int64
+	quotaMu               sync.Mutex
+	inFlightQuota         map[string]int
 }
 
 // NewDispatcher validates cfg and constructs a Dispatcher.
@@ -103,19 +108,20 @@ func NewDispatcher(cfg DispatcherConfig) (*Dispatcher, error) {
 		logger = slog.Default()
 	}
 	return &Dispatcher{
-		db:              cfg.DB,
-		ks:              cfg.Keystore,
-		client:          cfg.Client,
-		registry:        cfg.Registry,
-		workers:         workers,
-		pollInterval:    poll,
-		scrubInterval:   scrub,
-		hourlyUserQuota: quota,
-		disallowBody:    cfg.DisallowBody,
-		logger:          logger,
-		customLogger:    customLogger,
-		notifyCh:        make(chan struct{}, 1),
-		inFlightQuota:   make(map[string]int),
+		db:                    cfg.DB,
+		ks:                    cfg.Keystore,
+		client:                cfg.Client,
+		registry:              cfg.Registry,
+		workers:               workers,
+		pollInterval:          poll,
+		scrubInterval:         scrub,
+		hourlyUserQuota:       quota,
+		allowsBody:            cfg.AllowsBody,
+		disableThreadComments: cfg.DisableThreadComments,
+		logger:                logger,
+		customLogger:          customLogger,
+		notifyCh:              make(chan struct{}, 1),
+		inFlightQuota:         make(map[string]int),
 	}, nil
 }
 
@@ -336,22 +342,7 @@ func (d *Dispatcher) processDelivery(runCtx context.Context, item db.ClaimedDeli
 	now := time.Now()
 	allowed, err := d.reserveQuota(runCtx, dl.UserID, now)
 	if err != nil {
-		deferred = true
-		if runCtx.Err() != nil {
-			commit(func(cctx context.Context) error {
-				return d.db.MarkDeliveryDeferred(cctx, dl.ID, time.Now())
-			})
-			return
-		}
-		d.logger.Warn("integration quota check failed",
-			"delivery_id", dl.ID,
-			"connection_id", conn.ID,
-			"provider", conn.Provider,
-			"error", err,
-		)
-		commit(func(cctx context.Context) error {
-			return d.db.MarkDeliveryDeferred(cctx, dl.ID, now.Add(quotaDeferDelay))
-		})
+		d.deferOnError(runCtx, dl, conn, now, "integration quota check failed", err, &deferred, commit)
 		return
 	}
 	if !allowed {
@@ -398,21 +389,67 @@ func (d *Dispatcher) processDelivery(runCtx context.Context, item db.ClaimedDeli
 		failPreSend("invalid delivery payload", err)
 		return
 	}
-	if d.disallowBody {
+	if d.allowsBody == nil || !d.allowsBody(conn.Provider) {
 		payload.AllowBody = false
 		payload.Email.Body = ""
+		payload.Email.UniqueBody = ""
 	}
 	payload.PriorClaimed = dl.EverClaimed
+	payload.ThreadLink = nil
 
-	deliverCtx := runCtx
+	var linkedProjectKey string
+	if stop := d.hydrateThreadLink(runCtx, dl, conn, meta.Origin, &payload, now, &deferred, commit, failPreSend); stop {
+		return
+	}
+	if payload.ThreadLink != nil {
+		linkedProjectKey = payload.Node.Params["project_key"]
+	}
+
+	deliverCtx, deliverCancel := context.WithTimeout(runCtx, deliverTimeout)
 	if d.customLogger {
-		deliverCtx = withProviderLogger(runCtx, d.logger)
+		deliverCtx = withProviderLogger(deliverCtx, d.logger)
 	}
 	res, derr := provider.Deliver(deliverCtx, d.client, conn.ConfigJSON, secJSON, payload, dl.Attempts)
+	deliverCancel()
 	if derr == nil {
-		commit(func(cctx context.Context) error {
-			return d.db.MarkDeliveryDelivered(cctx, dl.ID, res.ExternalURL)
-		})
+		if res.DeleteStaleLink && linkedProjectKey != "" && payload.Node.NodeID != "" && payload.Email.ConversationID != "" {
+			if err := d.commitWithRetry(func(cctx context.Context) error {
+				return d.db.ForUser(dl.UserID).DeleteThreadLink(cctx, dl.ConnectionID, linkedProjectKey, payload.Node.NodeID, payload.Email.ConversationID)
+			}); err != nil {
+				d.logger.Warn("integration delete stale thread link failed",
+					"delivery_id", dl.ID,
+					"connection_id", conn.ID,
+					"provider", conn.Provider,
+					"error", err,
+				)
+			}
+		}
+		if err := d.commitWithRetry(func(cctx context.Context) error {
+			return d.db.MarkDeliveryDeliveredWithLink(cctx, dl.ID, res.ExternalURL, res.DeliveryKind, res.TargetIssueKey, res.ThreadLinkUpsert)
+		}); err != nil {
+			d.logger.Warn("integration delivery status commit failed",
+				"delivery_id", dl.ID,
+				"connection_id", conn.ID,
+				"provider", conn.Provider,
+				"error", err,
+			)
+			return
+		}
+		if len(res.OverflowBody) > 0 && res.TargetIssueKey != "" {
+			if oa, ok := provider.(OverflowAttacher); ok {
+				attachCtx, attachCancel := context.WithTimeout(runCtx, overflowAttachTimeout)
+				if aerr := oa.AttachOverflowBody(attachCtx, d.client, conn.ConfigJSON, secJSON, res.TargetIssueKey, res.OverflowIsJSM, res.OverflowServiceDeskID, res.OverflowBody); aerr != nil {
+					d.logger.Warn("integration overflow attachment failed",
+						"delivery_id", dl.ID,
+						"connection_id", conn.ID,
+						"provider", conn.Provider,
+						"issue_key", res.TargetIssueKey,
+						"error", aerr,
+					)
+				}
+				attachCancel()
+			}
+		}
 		return
 	}
 
@@ -462,6 +499,88 @@ func (d *Dispatcher) processDelivery(runCtx context.Context, item db.ClaimedDeli
 		delay := computeRetryBackoff(minBackoff, dl.Attempts, res.RetryAfter)
 		return d.db.MarkDeliveryRetry(cctx, dl.ID, time.Now().Add(delay), scrubMsg)
 	})
+}
+
+func (d *Dispatcher) deferOnError(
+	runCtx context.Context,
+	dl db.IntegrationDelivery,
+	conn db.IntegrationConnection,
+	now time.Time,
+	logMsg string,
+	err error,
+	deferred *bool,
+	commit func(func(context.Context) error),
+) {
+	*deferred = true
+	if runCtx.Err() != nil {
+		commit(func(cctx context.Context) error {
+			return d.db.MarkDeliveryDeferred(cctx, dl.ID, time.Now())
+		})
+		return
+	}
+	d.logger.Warn(logMsg,
+		"delivery_id", dl.ID,
+		"connection_id", conn.ID,
+		"provider", conn.Provider,
+		"error", err,
+	)
+	commit(func(cctx context.Context) error {
+		return d.db.MarkDeliveryDeferred(cctx, dl.ID, now.Add(quotaDeferDelay))
+	})
+}
+
+func (d *Dispatcher) hydrateThreadLink(
+	runCtx context.Context,
+	dl db.IntegrationDelivery,
+	conn db.IntegrationConnection,
+	connOrigin string,
+	payload *DeliveryPayload,
+	now time.Time,
+	deferred *bool,
+	commit func(func(context.Context) error),
+	failPreSend func(string, error),
+) bool {
+	if conn.Provider != "jira" || payload.Node.Params["thread_comments"] != "1" || payload.Email.ConversationID == "" {
+		return false
+	}
+	projectKey := payload.Node.Params["project_key"]
+	if projectKey == "" || payload.Node.NodeID == "" {
+		return false
+	}
+
+	link, err := d.db.ForUser(dl.UserID).GetThreadLink(runCtx, dl.ConnectionID, projectKey, payload.Node.NodeID, payload.Email.ConversationID)
+	if errors.Is(err, db.ErrNotFound) {
+		if payload.FollowThread {
+			failPreSend("thread link no longer active", nil)
+			return true
+		}
+		return false
+	}
+	if err != nil {
+		d.deferOnError(runCtx, dl, conn, now, "integration thread link lookup failed", err, deferred, commit)
+		return true
+	}
+	if d.disableThreadComments {
+		failPreSend("thread comments disabled", nil)
+		return true
+	}
+	if link.Origin == connOrigin {
+		cmtCount, cerr := d.db.ForUser(dl.UserID).CountDeliveredIssueCommentsSince(runCtx, dl.ConnectionID, link.IssueKey, now.Add(-time.Hour))
+		if cerr != nil {
+			d.deferOnError(runCtx, dl, conn, now, "integration issue comment cap check failed", cerr, deferred, commit)
+			return true
+		}
+		if cmtCount >= hourlyIssueCommentCap {
+			failPreSend("hourly comment limit reached", nil)
+			return true
+		}
+	}
+	payload.ThreadLink = &ThreadLinkContext{
+		Origin:   link.Origin,
+		IssueKey: link.IssueKey,
+		IsJSM:    link.IsJSM,
+	}
+	return false
 }
 
 func (d *Dispatcher) commitFailureOutcome(

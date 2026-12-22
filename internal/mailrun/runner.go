@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -585,13 +586,14 @@ func (r *Runner) maybePrune(ctx context.Context) {
 	r.stateMu.Lock()
 	r.lastPrune = now
 	r.stateMu.Unlock()
-	if res.Decisions+res.Intents+res.Failures+res.Sessions+res.Deliveries > 0 {
+	if res.Decisions+res.Intents+res.Failures+res.Sessions+res.Deliveries+res.ThreadLinks > 0 {
 		r.logger.Info("mailrun: daily prune complete",
 			"decisions", res.Decisions,
 			"intents", res.Intents,
 			"failures", res.Failures,
 			"sessions", res.Sessions,
 			"deliveries", res.Deliveries,
+			"thread_links", res.ThreadLinks,
 		)
 	}
 }
@@ -783,7 +785,10 @@ func (r *Runner) sweepUser(ctx context.Context, userID string) error {
 			}
 		}
 
-		for _, msg := range deltaRes.Messages {
+		msgs := append([]graph.MessageSummary(nil), deltaRes.Messages...)
+		slices.SortStableFunc(msgs, compareMessagesOldestFirst)
+
+		for _, msg := range msgs {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -862,4 +867,15 @@ func (r *Runner) sweepUser(ctx context.Context, userID string) error {
 		return nil
 	}
 	return r.executor.ReplayDeferred(ctx, user, wfVersion)
+}
+
+func compareMessagesOldestFirst(a, b graph.MessageSummary) int {
+	aZero, bZero := a.ReceivedDateTime.IsZero(), b.ReceivedDateTime.IsZero()
+	if aZero != bZero {
+		if aZero {
+			return 1
+		}
+		return -1
+	}
+	return a.ReceivedDateTime.Compare(b.ReceivedDateTime)
 }

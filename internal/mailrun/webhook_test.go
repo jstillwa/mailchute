@@ -66,6 +66,9 @@ func (f *subGraphFake) GetMessage(context.Context, string, string) (graph.Messag
 func (f *subGraphFake) GetBodyPlainText(context.Context, string, string) (string, error) {
 	return "", nil
 }
+func (f *subGraphFake) GetMessageBody(context.Context, string, string, int, bool) (string, error) {
+	return "", nil
+}
 func (f *subGraphFake) FindByInternetMessageID(context.Context, string, string) ([]graph.MessageSummary, error) {
 	return nil, nil
 }

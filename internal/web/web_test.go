@@ -176,6 +176,9 @@ func (g *stubGraph) GetMessage(_ context.Context, _, id string) (graph.MessageSu
 func (g *stubGraph) GetBodyPlainText(context.Context, string, string) (string, error) {
 	return "", nil
 }
+func (g *stubGraph) GetMessageBody(context.Context, string, string, int, bool) (string, error) {
+	return "", nil
+}
 func (g *stubGraph) FindByInternetMessageID(context.Context, string, string) ([]graph.MessageSummary, error) {
 	return nil, nil
 }
@@ -300,6 +303,16 @@ func newTestServerWithIntegration(
 	rt *stubIntegrationTransport,
 ) (*Server, *db.DB, *auth.SessionManager, *stubGraph, *integration.Keystore, *integration.Registry, *stubIntegrationTransport) {
 	t.Helper()
+	return newTestServerWithBodyPolicy(t, devMode, func(string) bool { return allowBody }, rt)
+}
+
+func newTestServerWithBodyPolicy(
+	t *testing.T,
+	devMode bool,
+	allowsBody func(providerID string) bool,
+	rt *stubIntegrationTransport,
+) (*Server, *db.DB, *auth.SessionManager, *stubGraph, *integration.Keystore, *integration.Registry, *stubIntegrationTransport) {
+	t.Helper()
 	database, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "web.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -358,20 +371,20 @@ func newTestServerWithIntegration(
 	})
 
 	srv, err := NewServer(Config{
-		DB:                   database,
-		Sessions:             sessions,
-		Coach:                stubCoach{},
-		Decider:              stubDecider{},
-		StormLimiter:         decider.NewStormLimiter(500, nil),
-		Executor:             exec,
-		WebhookHandler:       wh,
-		Keystore:             ks,
-		IntegrationClient:    intClient,
-		IntegrationRegistry:  intReg,
-		IntegrationAllowBody: allowBody,
-		OktaOrigin:           "https://idp.example.com",
-		HooksHost:            "mailchute-hooks.example.com",
-		DevMode:              devMode,
+		DB:                  database,
+		Sessions:            sessions,
+		Coach:               stubCoach{},
+		Decider:             stubDecider{},
+		StormLimiter:        decider.NewStormLimiter(500, nil),
+		Executor:            exec,
+		WebhookHandler:      wh,
+		Keystore:            ks,
+		IntegrationClient:   intClient,
+		IntegrationRegistry: intReg,
+		AllowsBody:          allowsBody,
+		OktaOrigin:          "https://idp.example.com",
+		HooksHost:           "mailchute-hooks.example.com",
+		DevMode:             devMode,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -4416,5 +4429,494 @@ func TestAdminKillSwitchAuditLogs(t *testing.T) {
 	if !foundGlobal {
 		t.Fatalf("expected WARN audit log for global kill switch with actor_user_id=%q actor_email=%q scope=global paused_users=1 paused_connections=1; got records=%v",
 			admin.ID, admin.Email, logBuf.Records(t))
+	}
+}
+
+func extractIntegrationPreviewItems(t *testing.T, rawHTML string) []string {
+	t.Helper()
+	doc := parseHTMLDoc(t, rawHTML)
+	var items []string
+	walkHTML(doc, func(n *html.Node) {
+		if n.Type != html.ElementNode || n.Data != "section" || !hasHTMLClass(n, "trace-integrations") {
+			return
+		}
+		walkHTML(n, func(li *html.Node) {
+			if li.Type == html.ElementNode && li.Data == "li" {
+				items = append(items, nodeText(li))
+			}
+		})
+	})
+	return items
+}
+
+func TestChutePreview_JiraIncludeBodyRendersFullStructuredEmailBody(t *testing.T) {
+	jiraOnly := func(providerID string) bool { return providerID == "jira" }
+	srv, database, sessions, _, ks, reg, rt := newTestServerWithBodyPolicy(t, false, jiraOnly, nil)
+	ctx := context.Background()
+	user, cookie, csrfTok := seedNamedUser(t, database, sessions, "chute-jira-full", false)
+	repo := database.ForUser(user.ID)
+
+	jiraConn := seedConnectionDirect(t, database, ks, reg, user.ID, "jira", "Ops Jira", integration.ConnectionInput{
+		SiteHost: "acme.atlassian.net",
+		Email:    "bot@acme.com",
+		APIToken: config.Secret("CHUTE_JIRA_TOKEN"),
+	})
+
+	wf := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "n_and",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"n_and": {
+				ID:    "n_and",
+				Type:  ir.TypeAnd,
+				Title: "Ticket & File",
+				And: &ir.And{Branches: []ir.AndBranch{
+					{ID: "b1", Label: "Create ticket", NextID: "n_jira"},
+					{ID: "b2", Label: "File mail", NextID: "n_act"},
+				}},
+			},
+			"n_jira": {
+				ID:    "n_jira",
+				Type:  ir.TypeIntegration,
+				Title: "Open Jira Ticket",
+				Integration: &ir.Integration{
+					ConnectionID:    jiraConn.ID,
+					TitleTemplate:   "{{subject}}",
+					MessageTemplate: "{{body_preview}}",
+					IncludeBody:     true,
+					Params:          map[string]string{"project_key": "ZAM", "issue_type": "Task"},
+				},
+			},
+			"n_act": {
+				ID:     "n_act",
+				Type:   ir.TypeAction,
+				Title:  "Move to Support",
+				Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Support"},
+			},
+		},
+	}
+	rawIR, err := ir.Marshal(wf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.SaveDraft(ctx, 0, rawIR, "seed jira full preview"); err != nil {
+		t.Fatal(err)
+	}
+
+	const tailCanary = "JIRA_FULL_EMAIL_TAIL_CANARY_99"
+	longBody := "Intro paragraph of incident report. " + strings.Repeat("Detailed diagnostic line. ", 15) + tailCanary
+	rt.reset()
+
+	dropRec := doUIFormPost(srv, "/test/drop", cookie, csrfTok, url.Values{
+		"mode":       {"custom"},
+		"from_name":  {"Alice Sender"},
+		"from_email": {"alice@example.com"},
+		"subject":    {"Production Alert 99"},
+		"body":       {longBody},
+	}, true)
+	if dropRec.Code != http.StatusOK {
+		t.Fatalf("POST /test/drop status = %d, want 200 (body=%.300s)", dropRec.Code, dropRec.Body.String())
+	}
+
+	items := extractIntegrationPreviewItems(t, dropRec.Body.String())
+	if len(items) != 1 {
+		t.Fatalf("expected 1 integration preview item, got %d: %+v", len(items), items)
+	}
+	jiraPreview := items[0]
+	if !strings.Contains(jiraPreview, tailCanary) {
+		t.Fatalf("Jira preview with IncludeBody=true and MessageTemplate={{body_preview}} must render full email body beyond 240-rune preview (missing %q); got: %q", tailCanary, jiraPreview)
+	}
+	if !strings.Contains(jiraPreview, "alice@example.com") {
+		t.Fatalf("Jira structured email preview must include sender metadata (alice@example.com); got: %q", jiraPreview)
+	}
+	if rt.callCount() != 0 {
+		t.Fatalf("test drop must make 0 outbound HTTP calls, got %d", rt.callCount())
+	}
+}
+
+func TestChutePreview_SlackUnderJiraOnlyPolicyPreviewsBodyPreviewOnly(t *testing.T) {
+	jiraOnly := func(providerID string) bool { return providerID == "jira" }
+	srv, database, sessions, _, ks, reg, rt := newTestServerWithBodyPolicy(t, false, jiraOnly, nil)
+	ctx := context.Background()
+	user, cookie, csrfTok := seedNamedUser(t, database, sessions, "chute-jira-vs-slack", false)
+	repo := database.ForUser(user.ID)
+
+	jiraConn := seedConnectionDirect(t, database, ks, reg, user.ID, "jira", "Ops Jira", integration.ConnectionInput{
+		SiteHost: "acme.atlassian.net",
+		Email:    "bot@acme.com",
+		APIToken: config.Secret("CHUTE_MIX_JIRA_TOKEN"),
+	})
+	slackConn := seedConnectionDirect(t, database, ks, reg, user.ID, "slack", "Ops Slack", integration.ConnectionInput{
+		URL: config.Secret("https://hooks.slack.com/triggers/T1/B1/CHUTEMIX1"),
+	})
+
+	wf := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "n_and",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"n_and": {
+				ID:    "n_and",
+				Type:  ir.TypeAnd,
+				Title: "Jira & Slack",
+				And: &ir.And{Branches: []ir.AndBranch{
+					{ID: "b1", Label: "Jira lane", NextID: "n_jira"},
+					{ID: "b2", Label: "Slack lane", NextID: "n_slack"},
+				}},
+			},
+			"n_jira": {
+				ID:    "n_jira",
+				Type:  ir.TypeIntegration,
+				Title: "Jira Ticket Step",
+				Integration: &ir.Integration{
+					ConnectionID:    jiraConn.ID,
+					TitleTemplate:   "{{subject}}",
+					MessageTemplate: "{{body_preview}}",
+					IncludeBody:     true,
+					Params:          map[string]string{"project_key": "ZAM", "issue_type": "Task"},
+				},
+			},
+			"n_slack": {
+				ID:    "n_slack",
+				Type:  ir.TypeIntegration,
+				Title: "Slack Notify Step",
+				Integration: &ir.Integration{
+					ConnectionID:    slackConn.ID,
+					TitleTemplate:   "{{subject}}",
+					MessageTemplate: "{{body_preview}}",
+					IncludeBody:     true,
+				},
+			},
+		},
+	}
+	rawIR, err := ir.Marshal(wf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.SaveDraft(ctx, 0, rawIR, "seed jira+slack preview"); err != nil {
+		t.Fatal(err)
+	}
+
+	const headMarker = "SAFE_PREVIEW_HEAD_101"
+	const tailCanary = "TAIL_CANARY_JIRA_ONLY_101"
+	longBody := headMarker + " " + strings.Repeat("Routine context sentence. ", 15) + tailCanary
+	rt.reset()
+
+	dropRec := doUIFormPost(srv, "/test/drop", cookie, csrfTok, url.Values{
+		"mode":       {"custom"},
+		"from_name":  {"Alice Sender"},
+		"from_email": {"alice@example.com"},
+		"subject":    {"Dual Channel Alert 101"},
+		"body":       {longBody},
+	}, true)
+	if dropRec.Code != http.StatusOK {
+		t.Fatalf("POST /test/drop status = %d, want 200", dropRec.Code)
+	}
+
+	items := extractIntegrationPreviewItems(t, dropRec.Body.String())
+	if len(items) != 2 {
+		t.Fatalf("expected 2 integration preview items (Jira + Slack), got %d: %+v", len(items), items)
+	}
+	var jiraPreview, slackPreview string
+	for _, it := range items {
+		if strings.Contains(it, "Jira Ticket Step") {
+			jiraPreview = it
+		}
+		if strings.Contains(it, "Slack Notify Step") {
+			slackPreview = it
+		}
+	}
+	if jiraPreview == "" || slackPreview == "" {
+		t.Fatalf("expected both Jira and Slack preview items, got %+v", items)
+	}
+	if !strings.Contains(jiraPreview, tailCanary) || !strings.Contains(jiraPreview, "alice@example.com") {
+		t.Fatalf("Jira preview under jira-only policy must include full structured body (%q + sender); got: %q", tailCanary, jiraPreview)
+	}
+	if !strings.Contains(slackPreview, headMarker) {
+		t.Fatalf("Slack preview must contain BodyPreview head %q; got: %q", headMarker, slackPreview)
+	}
+	if strings.Contains(slackPreview, tailCanary) {
+		t.Fatalf("Slack preview under jira-only policy must NOT leak full body beyond BodyPreview (%q); got: %q", tailCanary, slackPreview)
+	}
+	if rt.callCount() != 0 {
+		t.Fatalf("test drop must make 0 outbound HTTP calls, got %d", rt.callCount())
+	}
+}
+
+func TestChutePreview_JiraIncludeBodyFalsePreviewsBodyPreviewOnly(t *testing.T) {
+	jiraOnly := func(providerID string) bool { return providerID == "jira" }
+	srv, database, sessions, _, ks, reg, _ := newTestServerWithBodyPolicy(t, false, jiraOnly, nil)
+	ctx := context.Background()
+	user, cookie, csrfTok := seedNamedUser(t, database, sessions, "chute-jira-off", false)
+	repo := database.ForUser(user.ID)
+
+	jiraConn := seedConnectionDirect(t, database, ks, reg, user.ID, "jira", "Ops Jira", integration.ConnectionInput{
+		SiteHost: "acme.atlassian.net",
+		Email:    "bot@acme.com",
+		APIToken: config.Secret("CHUTE_OFF_JIRA_TOKEN"),
+	})
+
+	wf := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "n_jira",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"n_jira": {
+				ID:    "n_jira",
+				Type:  ir.TypeIntegration,
+				Title: "Jira Preview Only",
+				Integration: &ir.Integration{
+					ConnectionID:    jiraConn.ID,
+					TitleTemplate:   "{{subject}}",
+					MessageTemplate: "{{body_preview}}",
+					IncludeBody:     false,
+					Params:          map[string]string{"project_key": "ZAM", "issue_type": "Task"},
+				},
+			},
+		},
+	}
+	rawIR, _ := ir.Marshal(wf)
+	if _, err := repo.SaveDraft(ctx, 0, rawIR, "seed jira include_body false"); err != nil {
+		t.Fatal(err)
+	}
+
+	const headMarker = "SAFE_PREVIEW_HEAD_102"
+	const tailCanary = "TAIL_CANARY_DISABLED_102"
+	longBody := headMarker + " " + strings.Repeat("Routine context sentence. ", 15) + tailCanary
+
+	dropRec := doUIFormPost(srv, "/test/drop", cookie, csrfTok, url.Values{
+		"mode":       {"custom"},
+		"from_name":  {"Alice Sender"},
+		"from_email": {"alice@example.com"},
+		"subject":    {"Preview Only Subject"},
+		"body":       {longBody},
+	}, true)
+	if dropRec.Code != http.StatusOK {
+		t.Fatalf("POST /test/drop status = %d, want 200", dropRec.Code)
+	}
+
+	items := extractIntegrationPreviewItems(t, dropRec.Body.String())
+	if len(items) != 1 {
+		t.Fatalf("expected 1 integration preview item, got %d", len(items))
+	}
+	if !strings.Contains(items[0], headMarker) {
+		t.Fatalf("expected BodyPreview head %q in Jira preview, got %q", headMarker, items[0])
+	}
+	if strings.Contains(items[0], tailCanary) {
+		t.Fatalf("Jira preview with IncludeBody=false must NOT leak tail canary %q; got %q", tailCanary, items[0])
+	}
+}
+
+func TestChutePreview_NilAllowsBodyFailsClosedForJira(t *testing.T) {
+	srv, database, sessions, _, ks, reg, _ := newTestServerWithBodyPolicy(t, false, nil, nil)
+	ctx := context.Background()
+	user, cookie, csrfTok := seedNamedUser(t, database, sessions, "chute-nil-policy", false)
+	repo := database.ForUser(user.ID)
+
+	jiraConn := seedConnectionDirect(t, database, ks, reg, user.ID, "jira", "Ops Jira", integration.ConnectionInput{
+		SiteHost: "acme.atlassian.net",
+		Email:    "bot@acme.com",
+		APIToken: config.Secret("CHUTE_NIL_JIRA_TOKEN"),
+	})
+
+	wf := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "n_jira",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"n_jira": {
+				ID:    "n_jira",
+				Type:  ir.TypeIntegration,
+				Title: "Jira Nil Policy",
+				Integration: &ir.Integration{
+					ConnectionID:    jiraConn.ID,
+					TitleTemplate:   "{{subject}}",
+					MessageTemplate: "{{body_preview}}",
+					IncludeBody:     true,
+					Params:          map[string]string{"project_key": "ZAM", "issue_type": "Task"},
+				},
+			},
+		},
+	}
+	rawIR, _ := ir.Marshal(wf)
+	if _, err := repo.SaveDraft(ctx, 0, rawIR, "seed jira nil policy"); err != nil {
+		t.Fatal(err)
+	}
+
+	const tailCanary = "TAIL_CANARY_NIL_POLICY_103"
+	longBody := strings.Repeat("Routine context sentence. ", 15) + tailCanary
+
+	dropRec := doUIFormPost(srv, "/test/drop", cookie, csrfTok, url.Values{
+		"mode":       {"custom"},
+		"from_name":  {"Alice Sender"},
+		"from_email": {"alice@example.com"},
+		"subject":    {"Nil Policy Subject"},
+		"body":       {longBody},
+	}, true)
+	if dropRec.Code != http.StatusOK {
+		t.Fatalf("POST /test/drop status = %d, want 200", dropRec.Code)
+	}
+
+	items := extractIntegrationPreviewItems(t, dropRec.Body.String())
+	if len(items) != 1 {
+		t.Fatalf("expected 1 integration preview item, got %d", len(items))
+	}
+	if strings.Contains(items[0], tailCanary) {
+		t.Fatalf("nil AllowsBody policy must fail closed and suppress full email body %q; got %q", tailCanary, items[0])
+	}
+}
+
+func TestChutePreview_JSMOmitDescriptionSuppressesFullBodyPreview(t *testing.T) {
+	jiraOnly := func(providerID string) bool { return providerID == "jira" }
+	srv, database, sessions, _, ks, reg, rt := newTestServerWithBodyPolicy(t, false, jiraOnly, nil)
+	ctx := context.Background()
+	user, cookie, csrfTok := seedNamedUser(t, database, sessions, "chute-jsm-omit-desc", false)
+	repo := database.ForUser(user.ID)
+
+	jiraConn := seedConnectionDirect(t, database, ks, reg, user.ID, "jira", "Ops Jira", integration.ConnectionInput{
+		SiteHost: "acme.atlassian.net",
+		Email:    "bot@acme.com",
+		APIToken: config.Secret("CHUTE_OMIT_DESC_TOKEN"),
+	})
+
+	encodedOmit, err := integration.EncodeJSMFieldPayload(integration.JSMFieldPayload{
+		Omit: []string{"description"},
+	})
+	if err != nil {
+		t.Fatalf("EncodeJSMFieldPayload: %v", err)
+	}
+
+	wf := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "n_jsm",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"n_jsm": {
+				ID:    "n_jsm",
+				Type:  ir.TypeIntegration,
+				Title: "Password Reset JSM",
+				Integration: &ir.Integration{
+					ConnectionID:    jiraConn.ID,
+					TitleTemplate:   "{{subject}}",
+					MessageTemplate: "{{body_preview}}",
+					IncludeBody:     true,
+					Params: map[string]string{
+						"project_key":       "ITHELP",
+						"service_desk_id":   "2",
+						"request_type_id":   "30",
+						"request_type_name": "Password Reset",
+						"jsm_fields":        encodedOmit,
+					},
+				},
+			},
+		},
+	}
+	rawIR, err := ir.Marshal(wf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.SaveDraft(ctx, 0, rawIR, "seed jsm omit description"); err != nil {
+		t.Fatal(err)
+	}
+
+	const tailCanary = "TAIL_CANARY_OMIT_DESC_104"
+	longBody := "PREVIEW_HEAD_OMIT_104 " + strings.Repeat("Routine context sentence. ", 15) + tailCanary
+	rt.reset()
+
+	dropRec := doUIFormPost(srv, "/test/drop", cookie, csrfTok, url.Values{
+		"mode":       {"custom"},
+		"from_name":  {"Alice Sender"},
+		"from_email": {"alice@example.com"},
+		"subject":    {"Password Reset Request 104"},
+		"body":       {longBody},
+	}, true)
+	if dropRec.Code != http.StatusOK {
+		t.Fatalf("POST /test/drop status = %d, want 200 (body=%.300s)", dropRec.Code, dropRec.Body.String())
+	}
+
+	items := extractIntegrationPreviewItems(t, dropRec.Body.String())
+	if len(items) != 1 {
+		t.Fatalf("expected 1 integration preview item, got %d: %+v", len(items), items)
+	}
+	if !strings.Contains(items[0], "Password Reset Request 104") {
+		t.Fatalf("expected Title in JSM preview, got %q", items[0])
+	}
+	if strings.Contains(items[0], tailCanary) {
+		t.Fatalf("JSM preview with jsm_fields omit=[description] must NOT render full body %q; got %q", tailCanary, items[0])
+	}
+	if strings.Contains(items[0], "alice@example.com") {
+		t.Fatalf("JSM preview with jsm_fields omit=[description] must NOT render structured full-body description metadata; got %q", items[0])
+	}
+	if rt.callCount() != 0 {
+		t.Fatalf("test drop must make 0 outbound HTTP calls, got %d", rt.callCount())
+	}
+}
+
+func TestChutePreview_JiraCustomMessageTemplatePreservesPrecedence(t *testing.T) {
+	jiraOnly := func(providerID string) bool { return providerID == "jira" }
+	srv, database, sessions, _, ks, reg, rt := newTestServerWithBodyPolicy(t, false, jiraOnly, nil)
+	ctx := context.Background()
+	user, cookie, csrfTok := seedNamedUser(t, database, sessions, "chute-jira-custom-tmpl", false)
+	repo := database.ForUser(user.ID)
+
+	jiraConn := seedConnectionDirect(t, database, ks, reg, user.ID, "jira", "Ops Jira", integration.ConnectionInput{
+		SiteHost: "acme.atlassian.net",
+		Email:    "bot@acme.com",
+		APIToken: config.Secret("CHUTE_CUSTOM_TMPL_TOKEN"),
+	})
+
+	wf := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "n_jira",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"n_jira": {
+				ID:    "n_jira",
+				Type:  ir.TypeIntegration,
+				Title: "Jira Custom Template",
+				Integration: &ir.Integration{
+					ConnectionID:    jiraConn.ID,
+					TitleTemplate:   "{{subject}}",
+					MessageTemplate: "Custom alert: {{subject}} — {{body_preview}}",
+					IncludeBody:     true,
+					Params:          map[string]string{"project_key": "ZAM", "issue_type": "Task"},
+				},
+			},
+		},
+	}
+	rawIR, err := ir.Marshal(wf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.SaveDraft(ctx, 0, rawIR, "seed jira custom template"); err != nil {
+		t.Fatal(err)
+	}
+
+	const headMarker = "CUSTOM_HEAD_105"
+	const tailCanary = "TAIL_CANARY_CUSTOM_TMPL_105"
+	longBody := headMarker + " " + strings.Repeat("Detailed context line. ", 15) + tailCanary
+	rt.reset()
+
+	dropRec := doUIFormPost(srv, "/test/drop", cookie, csrfTok, url.Values{
+		"mode":       {"custom"},
+		"from_name":  {"Alice Sender"},
+		"from_email": {"alice@example.com"},
+		"subject":    {"Escalation 105"},
+		"body":       {longBody},
+	}, true)
+	if dropRec.Code != http.StatusOK {
+		t.Fatalf("POST /test/drop status = %d, want 200 (body=%.300s)", dropRec.Code, dropRec.Body.String())
+	}
+
+	items := extractIntegrationPreviewItems(t, dropRec.Body.String())
+	if len(items) != 1 {
+		t.Fatalf("expected 1 integration preview item, got %d: %+v", len(items), items)
+	}
+	if !strings.Contains(items[0], "Custom alert: Escalation 105 — "+headMarker) {
+		t.Fatalf("Jira preview must expand custom MessageTemplate with precedence; got %q", items[0])
+	}
+	if strings.Contains(items[0], tailCanary) {
+		t.Fatalf("Jira custom MessageTemplate without {{body}} must NOT be overwritten by default full-body description (%q); got %q", tailCanary, items[0])
+	}
+	if strings.Contains(items[0], "alice@example.com") {
+		t.Fatalf("Jira custom MessageTemplate must NOT be replaced by default structured metadata (alice@example.com); got %q", items[0])
+	}
+	if rt.callCount() != 0 {
+		t.Fatalf("test drop must make 0 outbound HTTP calls, got %d", rt.callCount())
 	}
 }

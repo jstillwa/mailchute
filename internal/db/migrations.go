@@ -21,6 +21,7 @@ var migrations = []migration{
 	{3, "user_tutorial", schemaV3},
 	{4, "gal_country", schemaV4},
 	{5, "integrations", schemaV5},
+	{6, "integration_thread_links", schemaV6},
 }
 
 // latestVersion is the newest schema this binary understands.
@@ -289,6 +290,37 @@ CREATE INDEX integration_deliveries_user_decision ON integration_deliveries(user
 CREATE INDEX integration_deliveries_user_created ON integration_deliveries(user_id, created_at);
 CREATE INDEX integration_deliveries_user_attempted ON integration_deliveries(user_id, last_attempted_at);
 CREATE INDEX integration_deliveries_created ON integration_deliveries(created_at);
+`
+
+const schemaV6 = `
+ALTER TABLE integration_deliveries ADD COLUMN conversation_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE integration_deliveries ADD COLUMN delivery_kind TEXT NOT NULL DEFAULT '';
+ALTER TABLE integration_deliveries ADD COLUMN target_issue_key TEXT NOT NULL DEFAULT '';
+
+CREATE INDEX integration_deliveries_conv_idx
+	ON integration_deliveries(user_id, connection_id, conversation_id)
+	WHERE conversation_id != '' AND status IN ('pending', 'sending');
+
+CREATE INDEX integration_deliveries_comment_rate_idx
+	ON integration_deliveries(user_id, connection_id, target_issue_key, updated_at)
+	WHERE delivery_kind = 'comment' AND status = 'delivered';
+
+CREATE TABLE integration_thread_links (
+	user_id              TEXT    NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	conversation_id      TEXT    NOT NULL,
+	connection_id        TEXT    NOT NULL,
+	project_key          TEXT    NOT NULL,
+	origin_node_id       TEXT    NOT NULL,
+	origin               TEXT    NOT NULL,
+	issue_key            TEXT    NOT NULL,
+	is_jsm               INTEGER NOT NULL DEFAULT 0 CHECK (is_jsm IN (0, 1)),
+	root_internet_msg_id TEXT    NOT NULL DEFAULT '',
+	last_internet_msg_id TEXT    NOT NULL DEFAULT '',
+	updated_at           INTEGER NOT NULL,
+	PRIMARY KEY (user_id, conversation_id, connection_id, project_key, origin_node_id),
+	FOREIGN KEY (user_id, connection_id) REFERENCES integration_connections(user_id, id) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX integration_thread_links_updated_idx ON integration_thread_links(updated_at);
 `
 
 // migrate applies pending migrations and refuses a schema newer than this

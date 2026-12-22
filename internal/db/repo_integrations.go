@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -20,6 +21,8 @@ const (
 	maxInFlightPerConnection = 1
 	maxInFlightPerUser       = 2
 	jiraRecoveryDelay        = 30 * time.Second
+	maxReplyTargetIDBytes    = 512
+	maxReplyTargetIDs        = 64
 )
 
 // ConnectionStatus is the integration_connections lifecycle state.
@@ -83,6 +86,9 @@ type IntegrationDelivery struct {
 	WorkflowVersionID int64
 	NodeID            string
 	ConnectionID      string
+	ConversationID    string
+	DeliveryKind      string
+	TargetIssueKey    string
 	PayloadCiphertext []byte
 	Status            DeliveryStatus
 	Attempts          int
@@ -99,7 +105,37 @@ type NewIntegrationDelivery struct {
 	ID                string
 	NodeID            string
 	ConnectionID      string
+	ConversationID    string
 	PayloadCiphertext []byte
+}
+
+// IntegrationThreadLink binds an email conversation to a Jira/JSM issue created
+// by a specific workflow node and connection.
+type IntegrationThreadLink struct {
+	UserID            string
+	ConversationID    string
+	ConnectionID      string
+	ProjectKey        string
+	OriginNodeID      string
+	Origin            string
+	IssueKey          string
+	IsJSM             bool
+	RootInternetMsgID string
+	LastInternetMsgID string
+	UpdatedAt         time.Time
+}
+
+// IntegrationThreadLinkUpsert describes a thread link to record atomically when
+// a Jira/JSM delivery completes.
+type IntegrationThreadLinkUpsert struct {
+	ConversationID string
+	ConnectionID   string
+	ProjectKey     string
+	OriginNodeID   string
+	Origin         string
+	IssueKey       string
+	IsJSM          bool
+	InternetMsgID  string
 }
 
 // ClaimedDelivery pairs a claimed outbox row with its active connection.
@@ -112,8 +148,8 @@ const connectionColumns = `id, user_id, provider, name, config_json, secrets_cip
 	consecutive_errors, last_error, created_at, updated_at`
 
 const deliveryColumns = `id, user_id, decision_id, immutable_msg_id, workflow_version_id, node_id,
-	connection_id, payload_ciphertext, status, attempts, next_attempt_at, ever_claimed, last_error, external_url,
-	created_at, updated_at`
+	connection_id, conversation_id, delivery_kind, target_issue_key, payload_ciphertext, status, attempts,
+	next_attempt_at, ever_claimed, last_error, external_url, created_at, updated_at`
 
 // NewPrefixedID generates a 128-bit random identifier formatted as <prefix>_<32 lowercase hex>.
 func NewPrefixedID(prefix string) (string, error) {
@@ -158,7 +194,8 @@ func scanDelivery(row interface{ Scan(...any) error }) (IntegrationDelivery, err
 	var status string
 	var nextAttempt, created, updated sql.NullInt64
 	err := row.Scan(&dl.ID, &dl.UserID, &dl.DecisionID, &dl.ImmutableMsgID, &dl.WorkflowVersionID, &dl.NodeID,
-		&dl.ConnectionID, &payload, &status, &dl.Attempts, &nextAttempt, &dl.EverClaimed, &dl.LastError, &dl.ExternalURL,
+		&dl.ConnectionID, &dl.ConversationID, &dl.DeliveryKind, &dl.TargetIssueKey, &payload, &status,
+		&dl.Attempts, &nextAttempt, &dl.EverClaimed, &dl.LastError, &dl.ExternalURL,
 		&created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return IntegrationDelivery{}, ErrNotFound
@@ -280,12 +317,23 @@ func (r *UserRepo) GetConnection(ctx context.Context, id string) (IntegrationCon
 }
 
 // UpdateConnection updates name, config, and optionally secrets and error state on a non-deleted connection.
+// Changing json_extract(config_json, '$.origin') purges thread links for that connection in the same transaction.
 func (r *UserRepo) UpdateConnection(ctx context.Context, id string, in UpdateConnectionInput) (IntegrationConnection, error) {
 	if err := r.check(); err != nil {
 		return IntegrationConnection{}, err
 	}
 	var out IntegrationConnection
 	err := r.d.withTx(ctx, func(tx *sql.Tx) error {
+		var oldOrigin sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT json_extract(config_json, '$.origin')
+			FROM integration_connections
+			WHERE id = ? AND user_id = ? AND status != 'deleted'`, id, r.userID).Scan(&oldOrigin)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
 		now := r.d.now().UnixMilli()
 		set := []string{"name = ?", "config_json = ?", "updated_at = ?"}
 		args := []any{in.Name, jsonOr(in.ConfigJSON, "{}"), now}
@@ -297,13 +345,21 @@ func (r *UserRepo) UpdateConnection(ctx context.Context, id string, in UpdateCon
 			set = append(set, "consecutive_errors = 0", "last_error = ''")
 		}
 		args = append(args, id, r.userID)
-		res, err := tx.ExecContext(ctx, `UPDATE integration_connections SET `+strings.Join(set, ", ")+`
-			WHERE id = ? AND user_id = ? AND status != 'deleted'`, args...)
+		var newOrigin sql.NullString
+		err = tx.QueryRowContext(ctx, `UPDATE integration_connections SET `+strings.Join(set, ", ")+`
+			WHERE id = ? AND user_id = ? AND status != 'deleted'
+			RETURNING json_extract(config_json, '$.origin')`, args...).Scan(&newOrigin)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
 		if err != nil {
 			return err
 		}
-		if err := requireRow(res); err != nil {
-			return err
+		if oldOrigin != newOrigin {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM integration_thread_links
+				WHERE user_id = ? AND connection_id = ?`, r.userID, id); err != nil {
+				return err
+			}
 		}
 		out, err = scanConnection(tx.QueryRowContext(ctx, `SELECT `+connectionColumns+` FROM integration_connections
 			WHERE id = ? AND user_id = ?`, id, r.userID))
@@ -363,7 +419,7 @@ func (r *UserRepo) UpdateConnectionConfigIfUnchanged(ctx context.Context, connID
 }
 
 // SoftDeleteConnection wipes secrets and config, marks the connection deleted,
-// and fails any still-pending deliveries for that connection in one transaction.
+// fails any still-pending deliveries, and purges thread links for that connection in one transaction.
 func (r *UserRepo) SoftDeleteConnection(ctx context.Context, id string) error {
 	if err := r.check(); err != nil {
 		return err
@@ -380,10 +436,15 @@ func (r *UserRepo) SoftDeleteConnection(ctx context.Context, id string) error {
 		if err := requireRow(res); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE integration_deliveries
+		if _, err := tx.ExecContext(ctx, `UPDATE integration_deliveries
 			SET status = 'failed', payload_ciphertext = x'', last_error = 'connection deleted', updated_at = ?
 			WHERE user_id = ? AND connection_id = ? AND status = 'pending'`,
-			now, r.userID, id)
+			now, r.userID, id); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `DELETE FROM integration_thread_links
+			WHERE user_id = ? AND connection_id = ?`,
+			r.userID, id)
 		return err
 	})
 	return wrap("soft delete connection", err)
@@ -464,6 +525,146 @@ func (r *UserRepo) CountPendingDeliveries(ctx context.Context) (int64, error) {
 	return count, nil
 }
 
+// GetThreadLink loads the thread link for (user, conversation, connection, project, originNode), or ErrNotFound.
+func (r *UserRepo) GetThreadLink(ctx context.Context, connID, projectKey, originNodeID, conversationID string) (IntegrationThreadLink, error) {
+	if err := r.check(); err != nil {
+		return IntegrationThreadLink{}, err
+	}
+	var link IntegrationThreadLink
+	var updated sql.NullInt64
+	err := r.d.sql.QueryRowContext(ctx, `SELECT user_id, conversation_id, connection_id, project_key, origin_node_id,
+		origin, issue_key, is_jsm, root_internet_msg_id, last_internet_msg_id, updated_at
+		FROM integration_thread_links
+		WHERE user_id = ? AND conversation_id = ? AND connection_id = ? AND project_key = ? AND origin_node_id = ?`,
+		r.userID, conversationID, connID, projectKey, originNodeID).Scan(
+		&link.UserID, &link.ConversationID, &link.ConnectionID, &link.ProjectKey, &link.OriginNodeID,
+		&link.Origin, &link.IssueKey, &link.IsJSM, &link.RootInternetMsgID, &link.LastInternetMsgID, &updated,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return IntegrationThreadLink{}, ErrNotFound
+	}
+	if err != nil {
+		return IntegrationThreadLink{}, fmt.Errorf("db: get thread link: %w", err)
+	}
+	link.UpdatedAt = fromMillis(updated)
+	return link, nil
+}
+
+const listThreadFollowUpNodesSQL = `WITH targets(mid) AS (SELECT value FROM json_each(?))
+	SELECT l.origin_node_id AS node_id
+	FROM integration_thread_links l
+	JOIN integration_connections c ON c.user_id = l.user_id AND c.id = l.connection_id
+	WHERE l.user_id = ? AND l.conversation_id = ? AND c.status = 'active'
+		AND (
+			LOWER(TRIM(l.root_internet_msg_id)) IN (SELECT mid FROM targets)
+			OR LOWER(TRIM(l.last_internet_msg_id)) IN (SELECT mid FROM targets)
+		)
+	UNION
+	SELECT d.node_id AS node_id
+	FROM integration_deliveries d
+	JOIN integration_connections c ON c.user_id = d.user_id AND c.id = d.connection_id
+	JOIN decisions dec ON dec.user_id = d.user_id AND dec.id = d.decision_id
+	WHERE d.user_id = ? AND d.conversation_id = ? AND d.conversation_id != ''
+		AND c.status = 'active'
+		AND LOWER(TRIM(dec.internet_message_id)) IN (SELECT mid FROM targets)
+		AND (
+			d.status IN ('pending', 'sending')
+			OR (
+				d.status = 'delivered'
+				AND EXISTS (
+					SELECT 1 FROM integration_thread_links l2
+					WHERE l2.user_id = d.user_id
+						AND l2.conversation_id = d.conversation_id
+						AND l2.connection_id = d.connection_id
+						AND l2.origin_node_id = d.node_id
+				)
+			)
+		)
+	ORDER BY node_id`
+
+// ListThreadFollowUpNodes returns deduplicated integration node IDs on active connections
+// for conversationID whose tracked thread link or eligible delivery matches at least one
+// normalized Internet Message-ID in replyTargetIDs.
+func (r *UserRepo) ListThreadFollowUpNodes(ctx context.Context, conversationID string, replyTargetIDs []string) ([]string, error) {
+	if err := r.check(); err != nil {
+		return nil, err
+	}
+	if conversationID == "" || len(replyTargetIDs) == 0 {
+		return nil, nil
+	}
+	capHint := min(len(replyTargetIDs), maxReplyTargetIDs)
+	seen := make(map[string]struct{}, capHint)
+	targets := make([]string, 0, capHint)
+	for _, id := range replyTargetIDs {
+		norm := strings.TrimSpace(id)
+		if norm == "" || len(norm) > maxReplyTargetIDBytes {
+			continue
+		}
+		norm = strings.ToLower(norm)
+		if len(norm) > maxReplyTargetIDBytes {
+			continue
+		}
+		if _, ok := seen[norm]; ok {
+			continue
+		}
+		seen[norm] = struct{}{}
+		targets = append(targets, norm)
+		if len(targets) >= maxReplyTargetIDs {
+			break
+		}
+	}
+	if len(targets) == 0 {
+		return nil, nil
+	}
+	targetsJSON, err := json.Marshal(targets)
+	if err != nil {
+		return nil, fmt.Errorf("db: marshal reply targets: %w", err)
+	}
+
+	rows, err := r.d.sql.QueryContext(ctx, listThreadFollowUpNodesSQL,
+		string(targetsJSON), r.userID, conversationID, r.userID, conversationID)
+	if err != nil {
+		return nil, fmt.Errorf("db: list thread follow-up nodes: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var nodeID string
+		if err := rows.Scan(&nodeID); err != nil {
+			return nil, fmt.Errorf("db: list thread follow-up nodes: %w", err)
+		}
+		out = append(out, nodeID)
+	}
+	return out, rows.Err()
+}
+
+// DeleteThreadLink removes a single thread link owned by the user.
+func (r *UserRepo) DeleteThreadLink(ctx context.Context, connID, projectKey, originNodeID, conversationID string) error {
+	if err := r.check(); err != nil {
+		return err
+	}
+	_, err := r.d.exec(ctx, `DELETE FROM integration_thread_links
+		WHERE user_id = ? AND conversation_id = ? AND connection_id = ? AND project_key = ? AND origin_node_id = ?`,
+		r.userID, conversationID, connID, projectKey, originNodeID)
+	return wrap("delete thread link", err)
+}
+
+// CountDeliveredIssueCommentsSince counts delivered comment deliveries for the user,
+// connection, and issue key updated at or after since.
+func (r *UserRepo) CountDeliveredIssueCommentsSince(ctx context.Context, connID, issueKey string, since time.Time) (int, error) {
+	if err := r.check(); err != nil {
+		return 0, err
+	}
+	var count int
+	if err := r.d.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM integration_deliveries
+		WHERE user_id = ? AND connection_id = ? AND target_issue_key = ?
+			AND delivery_kind = 'comment' AND status = 'delivered' AND updated_at >= ?`,
+		r.userID, connID, issueKey, since.UnixMilli()).Scan(&count); err != nil {
+		return 0, fmt.Errorf("db: count delivered issue comments since: %w", err)
+	}
+	return count, nil
+}
+
 // PauseAllConnections pauses every active connection across all users.
 func (d *DB) PauseAllConnections(ctx context.Context) (int64, error) {
 	res, err := d.exec(ctx, `UPDATE integration_connections
@@ -521,8 +722,9 @@ func (d *DB) ReclaimStaleSendingDeliveries(ctx context.Context, olderThan time.D
 }
 
 // ClaimDueDeliveries atomically claims up to limit due deliveries for eligible
-// live users and active connections, capping in-flight deliveries at 1 per
-// connection and 2 per user.
+// live users and active connections, enforcing strict per-conversation FIFO
+// ordering when conversation_id is non-empty and capping in-flight deliveries
+// at 1 per connection and 2 per user.
 func (d *DB) ClaimDueDeliveries(ctx context.Context, limit int) ([]ClaimedDelivery, error) {
 	if limit <= 0 {
 		return nil, nil
@@ -558,7 +760,20 @@ func (d *DB) ClaimDueDeliveries(ctx context.Context, limit int) ([]ClaimedDelive
 		JOIN integration_connections c ON c.user_id = d.user_id AND c.id = d.connection_id
 		WHERE d.status = 'pending' AND d.next_attempt_at <= ?
 			AND u.in_rbac_group = 1 AND u.sorting_enabled = 1 AND u.dry_run_only = 0 AND c.status = 'active'
-		ORDER BY d.next_attempt_at, d.created_at, d.id`, nowMs)
+			AND (d.conversation_id = '' OR NOT EXISTS (
+				SELECT 1 FROM integration_deliveries prev
+				WHERE prev.user_id = d.user_id
+					AND prev.connection_id = d.connection_id
+					AND prev.conversation_id = d.conversation_id
+					AND prev.conversation_id != ''
+					AND prev.status IN ('pending', 'sending')
+					AND (
+						prev.created_at < d.created_at
+						OR (prev.created_at = d.created_at AND prev.decision_id < d.decision_id)
+						OR (prev.created_at = d.created_at AND prev.decision_id = d.decision_id AND prev.id < d.id)
+					)
+			))
+		ORDER BY d.next_attempt_at, d.created_at, d.decision_id, d.id`, nowMs)
 		if err != nil {
 			return err
 		}
@@ -601,14 +816,15 @@ func (d *DB) ClaimDueDeliveries(ctx context.Context, limit int) ([]ClaimedDelive
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT
 			d.id, d.user_id, d.decision_id, d.immutable_msg_id, d.workflow_version_id, d.node_id,
-			d.connection_id, d.payload_ciphertext, d.status, d.attempts, d.next_attempt_at, d.ever_claimed,
+			d.connection_id, d.conversation_id, d.delivery_kind, d.target_issue_key, d.payload_ciphertext,
+			d.status, d.attempts, d.next_attempt_at, d.ever_claimed,
 			d.last_error, d.external_url, d.created_at, d.updated_at,
 			c.id, c.user_id, c.provider, c.name, c.config_json, c.secrets_ciphertext, c.status,
 			c.consecutive_errors, c.last_error, c.created_at, c.updated_at
 		FROM integration_deliveries d
 		JOIN integration_connections c ON c.user_id = d.user_id AND c.id = d.connection_id
 		WHERE d.id IN (`+strings.Join(placeholders, ",")+`)
-		ORDER BY d.next_attempt_at, d.created_at, d.id`, args...)
+		ORDER BY d.next_attempt_at, d.created_at, d.decision_id, d.id`, args...)
 		if err != nil {
 			return err
 		}
@@ -621,7 +837,8 @@ func (d *DB) ClaimDueDeliveries(ctx context.Context, limit int) ([]ClaimedDelive
 			var dlNext, dlCreated, dlUpdated, cCreated, cUpdated sql.NullInt64
 			if err := rows.Scan(
 				&cd.Delivery.ID, &cd.Delivery.UserID, &cd.Delivery.DecisionID, &cd.Delivery.ImmutableMsgID,
-				&cd.Delivery.WorkflowVersionID, &cd.Delivery.NodeID, &cd.Delivery.ConnectionID, &dlPayload,
+				&cd.Delivery.WorkflowVersionID, &cd.Delivery.NodeID, &cd.Delivery.ConnectionID,
+				&cd.Delivery.ConversationID, &cd.Delivery.DeliveryKind, &cd.Delivery.TargetIssueKey, &dlPayload,
 				&dlStatus, &cd.Delivery.Attempts, &dlNext, &cd.Delivery.EverClaimed, &cd.Delivery.LastError,
 				&cd.Delivery.ExternalURL, &dlCreated, &dlUpdated,
 				&cd.Connection.ID, &cd.Connection.UserID, &cd.Connection.Provider, &cd.Connection.Name,
@@ -673,24 +890,68 @@ func (d *DB) ClaimDueDeliveries(ctx context.Context, limit int) ([]ClaimedDelive
 
 // MarkDeliveryDelivered marks a delivery delivered, wipes its payload, and resets connection error state.
 func (d *DB) MarkDeliveryDelivered(ctx context.Context, id, externalURL string) error {
+	return d.MarkDeliveryDeliveredWithLink(ctx, id, externalURL, "", "", nil)
+}
+
+// MarkDeliveryDeliveredWithLink marks a delivery delivered, wipes its payload, resets connection
+// error state, and optionally upserts an integration_thread_links row in the same transaction when
+// the connection is still non-deleted and its current $.origin matches link.Origin.
+func (d *DB) MarkDeliveryDeliveredWithLink(ctx context.Context, id, externalURL, deliveryKind, targetIssueKey string, link *IntegrationThreadLinkUpsert) error {
 	err := d.withTx(ctx, func(tx *sql.Tx) error {
 		now := d.now().UnixMilli()
-		var connID string
+		var userID, connID string
 		err := tx.QueryRowContext(ctx, `UPDATE integration_deliveries
 			SET status = 'delivered', attempts = attempts + 1, payload_ciphertext = x'',
-				external_url = ?, last_error = '', last_attempted_at = ?, updated_at = ?
+				external_url = ?, delivery_kind = ?, target_issue_key = ?,
+				last_error = '', last_attempted_at = ?, updated_at = ?
 			WHERE id = ? AND status IN ('pending', 'sending')
-			RETURNING connection_id`, externalURL, now, now, id).Scan(&connID)
+			RETURNING user_id, connection_id`,
+			externalURL, deliveryKind, targetIssueKey, now, now, id).Scan(&userID, &connID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE integration_connections
+		if _, err := tx.ExecContext(ctx, `UPDATE integration_connections
 			SET consecutive_errors = 0, last_error = '', updated_at = ?
-			WHERE id = ? AND (consecutive_errors > 0 OR last_error != '')`, now, connID)
-		return err
+			WHERE user_id = ? AND id = ? AND status != 'deleted' AND (consecutive_errors > 0 OR last_error != '')`,
+			now, userID, connID); err != nil {
+			return err
+		}
+		if link != nil && (link.ConnectionID == "" || link.ConnectionID == connID) {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO integration_thread_links (
+				user_id, conversation_id, connection_id, project_key, origin_node_id,
+				origin, issue_key, is_jsm, root_internet_msg_id, last_internet_msg_id, updated_at
+			)
+			SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+			WHERE EXISTS (
+				SELECT 1 FROM integration_connections
+				WHERE user_id = ? AND id = ? AND status != 'deleted'
+					AND json_extract(config_json, '$.origin') = ?
+			)
+			ON CONFLICT (user_id, conversation_id, connection_id, project_key, origin_node_id) DO UPDATE SET
+				origin = excluded.origin,
+				issue_key = excluded.issue_key,
+				is_jsm = excluded.is_jsm,
+				root_internet_msg_id = CASE
+					WHEN integration_thread_links.origin != excluded.origin
+						OR integration_thread_links.root_internet_msg_id = '' THEN excluded.root_internet_msg_id
+					ELSE integration_thread_links.root_internet_msg_id
+				END,
+				last_internet_msg_id = CASE
+					WHEN integration_thread_links.origin != excluded.origin
+						OR excluded.last_internet_msg_id != '' THEN excluded.last_internet_msg_id
+					ELSE integration_thread_links.last_internet_msg_id
+				END,
+				updated_at = excluded.updated_at`,
+				userID, link.ConversationID, connID, link.ProjectKey, link.OriginNodeID,
+				link.Origin, link.IssueKey, boolInt(link.IsJSM), link.InternetMsgID, link.InternetMsgID, now,
+				userID, connID, link.Origin); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	return wrap("mark delivery delivered", err)
 }

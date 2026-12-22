@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -129,7 +130,7 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 			Steps:               lastRes.Steps,
 			Folder:              lastRes.Effects.Folder,
 			Summary:             lastRes.Summary,
-			IntegrationPreviews: s.buildIntegrationPreviews(r.Context(), user.ID, lastEmail, lastRes),
+			IntegrationPreviews: s.buildIntegrationPreviews(r.Context(), user.ID, lastEmail, lastRes, false),
 		}
 		if err := s.saveDeckState(r.Context(), user.ID, st); err != nil {
 			logWarn(s.logger, "web: save test trace failed", err)
@@ -142,6 +143,7 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 		}, "/?drop=1&email="+url.QueryEscape(lastEmail.ID))
 
 	case "custom":
+		simulateThreadReply := !s.disableThreadComments && strings.TrimSpace(r.FormValue("simulate_thread_reply")) == "1"
 		em := coach.SampleEmail{
 			ID:        "custom_" + randHex(4),
 			FromName:  strings.TrimSpace(r.FormValue("from_name")),
@@ -156,7 +158,7 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 		if em.Subject == "" {
 			em.Subject = "Custom test email"
 		}
-		res, tErr := s.traceSampleEmail(r.Context(), user.ID, wf, em)
+		res, tErr := s.traceSampleEmailWithOptions(r.Context(), user.ID, wf, em, simulateThreadReply)
 		if tErr != nil {
 			s.renderDropError(w, r, user, sess, http.StatusUnprocessableEntity, "Test drop failed: "+tErr.Error())
 			return
@@ -174,7 +176,7 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 			Steps:               res.Steps,
 			Folder:              res.Effects.Folder,
 			Summary:             res.Summary,
-			IntegrationPreviews: s.buildIntegrationPreviews(r.Context(), user.ID, em, res),
+			IntegrationPreviews: s.buildIntegrationPreviews(r.Context(), user.ID, em, res, simulateThreadReply),
 		}
 		if err := s.saveDeckState(r.Context(), user.ID, st); err != nil {
 			logWarn(s.logger, "web: save test trace failed", err)
@@ -228,7 +230,7 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 				Steps:               res.Steps,
 				Folder:              res.Effects.Folder,
 				Summary:             res.Summary,
-				IntegrationPreviews: s.buildIntegrationPreviews(r.Context(), user.ID, *picked, res),
+				IntegrationPreviews: s.buildIntegrationPreviews(r.Context(), user.ID, *picked, res, false),
 			}
 			if err := s.saveDeckState(r.Context(), user.ID, st); err != nil {
 				http.Error(w, "save test trace failed", http.StatusInternalServerError)
@@ -271,6 +273,10 @@ func (s *Server) handleTestDrop(w http.ResponseWriter, r *http.Request, user db.
 }
 
 func (s *Server) traceSampleEmail(ctx context.Context, userID string, wf *ir.Workflow, em coach.SampleEmail) (engine.Result, error) {
+	return s.traceSampleEmailWithOptions(ctx, userID, wf, em, false)
+}
+
+func (s *Server) traceSampleEmailWithOptions(ctx context.Context, userID string, wf *ir.Workflow, em coach.SampleEmail, simulateThreadReply bool) (engine.Result, error) {
 	var decFn engine.DeciderFunc
 	if s.decider != nil {
 		decFn = decider.ToEngineFunc(s.decider, userID, s.stormLimiter)
@@ -284,14 +290,35 @@ func (s *Server) traceSampleEmail(ctx context.Context, userID string, wf *ir.Wor
 		HasListUnsubscribe: strings.Contains(strings.ToLower(em.Body), "unsubscribe"),
 		ReceivedAt:         s.now(),
 	}
-	return engine.Trace(ctx, wf, engEmail, engine.Deps{
+	deps := engine.Deps{
 		Now:             s.now(),
 		GALMemberLookup: s.db.IsGALMember,
 		Decide:          decFn,
-	})
+	}
+	if simulateThreadReply {
+		engEmail.ConversationID = "testbench-simulated-thread"
+		engEmail.ReplyTargetIDs = []string{"<testbench-root@mailchute.local>"}
+		deps.JiraThreadFollowUp = simulatedJiraThreadFollowUp(wf)
+	}
+	return engine.Trace(ctx, wf, engEmail, deps)
 }
 
-func (s *Server) buildIntegrationPreviews(ctx context.Context, userID string, em coach.SampleEmail, res engine.Result) []integrationPreviewVM {
+func simulatedJiraThreadFollowUp(wf *ir.Workflow) engine.JiraThreadFollowUpLookup {
+	var nodeIDs []string
+	if wf != nil {
+		for id, n := range wf.Nodes {
+			if n != nil && n.Type == ir.TypeIntegration && n.Integration != nil && n.Integration.Params["thread_comments"] == "1" {
+				nodeIDs = append(nodeIDs, string(id))
+			}
+		}
+		slices.Sort(nodeIDs)
+	}
+	return func(context.Context, string, []string) ([]string, error) {
+		return slices.Clone(nodeIDs), nil
+	}
+}
+
+func (s *Server) buildIntegrationPreviews(ctx context.Context, userID string, em coach.SampleEmail, res engine.Result, simulateThreadReply bool) []integrationPreviewVM {
 	if len(res.Effects.Integrations) == 0 {
 		return nil
 	}
@@ -315,7 +342,15 @@ func (s *Server) buildIntegrationPreviews(ctx context.Context, userID string, em
 
 	out := make([]integrationPreviewVM, 0, len(res.Effects.Integrations))
 	for _, pi := range res.Effects.Integrations {
-		allowBody := pi.IncludeBody && s.integrationAllowBody
+		connName := pi.ConnectionID
+		provider := ""
+		connActive := false
+		if c, ok := connByID[pi.ConnectionID]; ok {
+			connName = c.Name
+			provider = c.Provider
+			connActive = c.Status != db.ConnDeleted
+		}
+		allowBody := pi.IncludeBody && connActive && s.allowsBody(provider)
 		body := ""
 		if allowBody {
 			body = em.Body
@@ -333,21 +368,58 @@ func (s *Server) buildIntegrationPreviews(ctx context.Context, userID string, em
 			NodeTitle:    pi.Title,
 			IncludeBody:  allowBody,
 		}
-		connName := pi.ConnectionID
-		provider := ""
-		if c, ok := connByID[pi.ConnectionID]; ok {
-			connName = c.Name
-			provider = c.Provider
+		title := integration.ExpandTemplate(pi.TitleTemplate, emCtx)
+		msg := ""
+		if simulateThreadReply && provider == "jira" && pi.Params["thread_comments"] == "1" {
+			if strings.TrimSpace(pi.Params["request_type_id"]) != "" {
+				title = "Internal note on existing Jira issue"
+			} else {
+				title = "Comment on existing Jira issue"
+			}
+			msg = integration.BuildJiraCommentPreview(emCtx)
+		} else if provider == "jira" {
+			if !jsmOmitsDescription(pi.Params) {
+				msg = integration.BuildJiraDescription(emCtx, integration.NodeConfig{
+					NodeID:          string(pi.NodeID),
+					Title:           pi.Title,
+					TitleTemplate:   pi.TitleTemplate,
+					MessageTemplate: pi.MessageTemplate,
+					IncludeBody:     allowBody,
+					Params:          pi.Params,
+				})
+			}
+		} else {
+			msg = integration.ExpandTemplate(pi.MessageTemplate, emCtx)
 		}
 		out = append(out, integrationPreviewVM{
 			NodeTitle: pi.Title,
 			ConnName:  connName,
 			Provider:  provider,
-			Title:     integration.ExpandTemplate(pi.TitleTemplate, emCtx),
-			Message:   integration.ExpandTemplate(pi.MessageTemplate, emCtx),
+			Title:     title,
+			Message:   msg,
 		})
 	}
 	return out
+}
+
+func jsmOmitsDescription(params map[string]string) bool {
+	if len(params) == 0 {
+		return false
+	}
+	raw := strings.TrimSpace(params["jsm_fields"])
+	if raw == "" {
+		return false
+	}
+	payload, err := integration.ParseJSMFieldPayload(raw)
+	if err != nil {
+		return false
+	}
+	for _, field := range payload.Omit {
+		if field == "description" {
+			return true
+		}
+	}
+	return false
 }
 
 func pruneDeckLandings(st *storedDeckState) {

@@ -67,26 +67,28 @@ func wireApp(ctx context.Context, cfg *config.Config, database *db.DB, logger *s
 		Logger:              logger,
 	})
 	dispatcher, err := integration.NewDispatcher(integration.DispatcherConfig{
-		DB:           database,
-		Keystore:     keystore,
-		Client:       intClient,
-		Registry:     intRegistry,
-		DisallowBody: !cfg.IntegrationAllowBody,
-		Logger:       logger,
+		DB:                    database,
+		Keystore:              keystore,
+		Client:                intClient,
+		Registry:              intRegistry,
+		AllowsBody:            cfg.AllowsBodyForProvider,
+		DisableThreadComments: !cfg.IntegrationThreadComments,
+		Logger:                logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init integration dispatcher: %w", err)
 	}
 
 	executor, err := mailrun.NewExecutor(mailrun.ExecutorConfig{
-		DB:                   database,
-		Graph:                mockGraph,
-		Decider:              dec,
-		StormLimiter:         stormLimiter,
-		Keystore:             keystore,
-		IntegrationAllowBody: cfg.IntegrationAllowBody,
-		OnDeliveriesEnqueued: dispatcher.Notify,
-		Logger:               logger,
+		DB:                    database,
+		Graph:                 mockGraph,
+		Decider:               dec,
+		StormLimiter:          stormLimiter,
+		Keystore:              keystore,
+		AllowsBody:            cfg.AllowsBodyForProvider,
+		DisableThreadComments: !cfg.IntegrationThreadComments,
+		OnDeliveriesEnqueued:  dispatcher.Notify,
+		Logger:                logger,
 	})
 	if err != nil {
 		return nil, err
@@ -106,22 +108,23 @@ func wireApp(ctx context.Context, cfg *config.Config, database *db.DB, logger *s
 
 	appVersion, appReleaseDate := resolveBuildInfo(version, releaseDate)
 	srv, err := web.NewServer(web.Config{
-		DB:                   database,
-		Sessions:             sessions,
-		Coach:                devCoach,
-		Decider:              dec,
-		StormLimiter:         stormLimiter,
-		Executor:             executor,
-		Keystore:             keystore,
-		IntegrationClient:    intClient,
-		IntegrationRegistry:  intRegistry,
-		IntegrationAllowBody: cfg.IntegrationAllowBody,
-		OktaOrigin:           cfg.OktaOrigin(),
-		OrgName:              cfg.OrgName,
-		Version:              appVersion,
-		ReleaseDate:          appReleaseDate,
-		DevMode:              cfg.DevMode,
-		Logger:               logger,
+		DB:                    database,
+		Sessions:              sessions,
+		Coach:                 devCoach,
+		Decider:               dec,
+		StormLimiter:          stormLimiter,
+		Executor:              executor,
+		Keystore:              keystore,
+		IntegrationClient:     intClient,
+		IntegrationRegistry:   intRegistry,
+		AllowsBody:            cfg.AllowsBodyForProvider,
+		DisableThreadComments: !cfg.IntegrationThreadComments,
+		OktaOrigin:            cfg.OktaOrigin(),
+		OrgName:               cfg.OrgName,
+		Version:               appVersion,
+		ReleaseDate:           appReleaseDate,
+		DevMode:               cfg.DevMode,
+		Logger:                logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init web server: %w", err)
@@ -177,6 +180,8 @@ func (d *devRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 		case strings.HasSuffix(path, "/rest/servicedeskapi/servicedesk"):
 			body = `{"size":1,"start":0,"limit":50,"isLastPage":true,"values":[{"id":"77","projectKey":"ITTEST"}]}`
+		case req.Method == http.MethodPost && strings.Contains(path, "/rest/servicedeskapi/servicedesk/") && strings.HasSuffix(path, "/attachTemporaryFile"):
+			status, body = http.StatusCreated, `{"temporaryAttachments":[{"temporaryAttachmentId":"temp-att-1","fileName":"email-body.txt"}]}`
 		case strings.Contains(path, "/rest/servicedeskapi/servicedesk/") && strings.HasSuffix(path, "/requesttype"):
 			body = `{"size":2,"start":0,"limit":50,"isLastPage":true,"values":[{"id":"382","serviceDeskId":"77","name":"Component Request","description":"Select affected components"},{"id":"383","serviceDeskId":"77","name":"Get IT help","description":"General IT assistance"}]}`
 		case strings.Contains(path, "/rest/servicedeskapi/servicedesk/") && strings.HasSuffix(path, "/field"):
@@ -185,6 +190,12 @@ func (d *devRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 			} else {
 				body = `{"requestTypeFields":[{"fieldId":"summary","name":"Summary","required":true,"visible":true,"jiraSchema":{"type":"string","system":"summary"}},{"fieldId":"description","name":"Description","required":false,"visible":true,"jiraSchema":{"type":"string","system":"description"}},{"fieldId":"customfield_10217","name":"IT Category","required":true,"visible":true,"validValues":[{"value":"10185","label":"Hardware"},{"value":"10186","label":"Software"}],"defaultValues":[{"value":"10185","label":"Hardware"}],"jiraSchema":{"type":"option","custom":"com.atlassian.jira.plugin.system.customfieldtypes:select"}}]}`
 			}
+		case req.Method == http.MethodPost && strings.Contains(path, "/rest/servicedeskapi/request/") && strings.HasSuffix(path, "/comment"):
+			status, body = http.StatusCreated, `{"id":"20101","body":"ok","public":false}`
+		case req.Method == http.MethodGet && strings.Contains(path, "/rest/servicedeskapi/request/") && strings.HasSuffix(path, "/comment"):
+			body = `{"size":0,"start":0,"limit":50,"isLastPage":true,"values":[]}`
+		case req.Method == http.MethodPost && strings.Contains(path, "/rest/servicedeskapi/request/") && strings.HasSuffix(path, "/attachment"):
+			status, body = http.StatusCreated, `{"comment":{"id":"20102","public":false},"attachments":[{"filename":"email-body.txt"}]}`
 		case strings.Contains(path, "/issue/createmeta/") && strings.Contains(path, "/issuetypes/"):
 			body = `{"isLast":true,"total":5,"values":[{"fieldId":"project","key":"project","name":"Project","required":true},{"fieldId":"issuetype","key":"issuetype","name":"Issue Type","required":true},{"fieldId":"summary","key":"summary","name":"Summary","required":true},{"fieldId":"description","key":"description","name":"Description","required":false},{"fieldId":"labels","key":"labels","name":"Labels","required":false}]}`
 		case strings.Contains(path, "/issue/createmeta/") && strings.HasSuffix(path, "/issuetypes"):
@@ -193,6 +204,18 @@ func (d *devRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 			body = `{"issues":[]}`
 		case req.Method == http.MethodPost && strings.HasSuffix(path, "/rest/servicedeskapi/request"):
 			status, body = http.StatusCreated, `{"issueId":"10201","issueKey":"ITTEST-101"}`
+		case req.Method == http.MethodPost && strings.Contains(path, "/issue/") && strings.HasSuffix(path, "/comment"):
+			status, body = http.StatusCreated, `{"id":"30101"}`
+		case req.Method == http.MethodGet && strings.Contains(path, "/issue/") && strings.HasSuffix(path, "/comment"):
+			body = `{"comments":[]}`
+		case req.Method == http.MethodPost && strings.Contains(path, "/issue/") && strings.HasSuffix(path, "/attachments"):
+			status, body = http.StatusOK, `[{"id":"40101","filename":"email-body.txt"}]`
+		case req.Method == http.MethodGet && strings.Contains(path, "/issue/"):
+			if strings.Contains(path, "/issue/ITTEST-") {
+				body = `{"key":"ITTEST-101","fields":{"project":{"key":"ITTEST","projectTypeKey":"service_desk"}}}`
+			} else {
+				body = `{"key":"DEV-101","fields":{"project":{"key":"DEV","projectTypeKey":"software"}}}`
+			}
 		case req.Method == http.MethodPut && strings.Contains(path, "/issue/"):
 			status, body = http.StatusNoContent, ""
 		case req.Method == http.MethodPost && strings.HasSuffix(path, "/issue"):

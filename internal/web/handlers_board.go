@@ -316,6 +316,16 @@ func (s *Server) buildBoardViewModel(
 			jiraRefresh := q.Get("jira_refresh") == "1" || strings.TrimSpace(q.Get("param_mode")) != ""
 			origConnID := n.Integration.ConnectionID
 			connID := origConnID
+			if jiraRefresh && q.Has("connection_id") {
+				connID = strings.TrimSpace(q.Get("connection_id"))
+			}
+			var selConn db.IntegrationConnection
+			for _, c := range userConns {
+				if c.ID == connID && c.Status != db.ConnDeleted {
+					selConn = c
+					break
+				}
+			}
 			if jiraRefresh {
 				if q.Has("draft_revision") {
 					if v, pErr := strconv.ParseInt(strings.TrimSpace(q.Get("draft_revision")), 10, 64); pErr == nil {
@@ -335,25 +345,16 @@ func (s *Server) buildBoardViewModel(
 				if q.Has("message_template") {
 					nCopy.Integration.MessageTemplate = strings.TrimSpace(q.Get("message_template"))
 				}
+				if q.Has("connection_id") {
+					nCopy.Integration.ConnectionID = connID
+				}
 				if q.Has("include_body") {
-					nCopy.Integration.IncludeBody = q.Get("include_body") == "1" && s.integrationAllowBody
+					nCopy.Integration.IncludeBody = q.Get("include_body") == "1" && selConn.ID != "" && s.allowsBody(selConn.Provider)
+				} else if selConn.ID == "" || !s.allowsBody(selConn.Provider) {
+					nCopy.Integration.IncludeBody = false
 				}
 				if q.Has("continue_next") {
 					nCopy.Integration.ContinueNext = q.Get("continue_next") == "1"
-				}
-				if q.Has("connection_id") {
-					qConn := strings.TrimSpace(q.Get("connection_id"))
-					if qConn != connID {
-						connID = qConn
-						nCopy.Integration.ConnectionID = qConn
-					}
-				}
-			}
-			var selConn db.IntegrationConnection
-			for _, c := range userConns {
-				if c.ID == connID && c.Status != db.ConnDeleted {
-					selConn = c
-					break
 				}
 			}
 			if selConn.ID != "" && selConn.Provider == "jira" {
@@ -362,41 +363,11 @@ func (s *Server) buildBoardViewModel(
 					savedParams = n.Integration.Params
 				}
 				if jiraRefresh {
-					loadedConnID := strings.TrimSpace(q.Get("jira_loaded_connection_id"))
-					paramMode := q.Get("param_mode")
-					pk := q.Get("param_project_key")
-					sdID := q.Get("param_service_desk_id")
-					it := q.Get("param_issue_type")
-					rtID := q.Get("param_request_type_id")
-					renderedIDs := splitCSVTokens(q.Get("jsm_rendered_field_ids"))
-					fieldVals := extractJSMFieldFormValues(q)
-					if loadedConnID != "" && loadedConnID != selConn.ID {
-						paramMode = ""
-						pk = ""
-						sdID = ""
-						it = ""
-						rtID = ""
-						renderedIDs = nil
-						fieldVals = nil
-					}
+					jiraForm := parseJiraEditorForm(q, selConn.ID)
 					if !s.allowJiraPickerRequest(user.ID) {
-						jiraEditor = preserveSubmittedJiraVM(string(editID), selConn.ID, paramMode, pk, sdID, it, rtID, renderedIDs, q.Get("jsm_has_unsupported_required") == "1", fieldVals, jiraRateLimitNoticeText)
+						jiraEditor = jiraForm.preserveVM(string(editID), selConn.ID, jiraRateLimitNoticeText, s.disableThreadComments)
 					} else {
-						jiraEditor = s.loadJiraEditorVM(ctx, jiraEditorInput{
-							NodeID:               string(editID),
-							Conn:                 selConn,
-							UserID:               user.ID,
-							SavedParams:          savedParams,
-							UseOverrides:         true,
-							ParamMode:            paramMode,
-							ProjectKey:           pk,
-							ServiceDeskID:        sdID,
-							IssueType:            it,
-							RequestTypeID:        rtID,
-							FieldValues:          fieldVals,
-							SubmittedRenderedIDs: tokenSet(renderedIDs),
-							FieldError:           opts.FieldErrors["params"],
-						})
+						jiraEditor = s.loadJiraEditorVM(ctx, jiraForm.editorInput(string(editID), selConn, user.ID, savedParams, opts.FieldErrors["params"]))
 					}
 				} else {
 					jiraEditor = s.loadJiraEditorVM(ctx, jiraEditorInput{
@@ -412,7 +383,7 @@ func (s *Server) buildBoardViewModel(
 			}
 		}
 	}
-	rootVM := buildTreeVM(wf, editID, opts.FieldErrors, pending, galSummary, draftRev, csrfTok, s.integrationAllowBody, jiraEditor, userConns...)
+	rootVM := buildTreeVM(wf, editID, opts.FieldErrors, pending, galSummary, draftRev, csrfTok, s.allowsBody, jiraEditor, userConns...)
 	return boardVM{
 		pageChrome: pageChrome{
 			ShowTopbar:     true,
@@ -422,34 +393,35 @@ func (s *Server) buildBoardViewModel(
 			User:           user,
 			CSRFToken:      csrfTok,
 		},
-		BoardError:            opts.ErrMsg,
-		BoardWarn:             opts.Warn,
-		BoardOK:               opts.OKMsg,
-		ChuteError:            opts.ChuteErrMsg,
-		ChuteOpen:             chuteOpen,
-		Templates:             ir.Templates(),
-		SelectedTemplate:      opts.Tpl,
-		DraftRevision:         draftRev,
-		HasUnpublishedChanges: hasUnpublished,
-		ActiveVersion:         activeVer,
-		PreviousVersion:       prevVer,
-		CanUndo:               len(hist) > 0,
-		PublishWarnings:       buildPublishWarningVMs(wf, warnings, userConns),
-		DraftIssues:           draftIssues,
-		ConnectionWarnings:    connWarnings,
-		Toast:                 opts.Toast,
-		Assistant:             buildAssistantVM(dr, wf, csrfTok, assistantOpen, opts.AssistantError),
-		Root:                  rootVM,
-		Bins:                  binsVM,
-		Deck:                  deckItems,
-		DeckSummary:           deckSummary,
-		SelectedEmailID:       selectedID,
-		LastDrop:              lastDropVM,
-		ShownSteps:            shownSteps,
-		NextStep:              nextStep,
-		AutoAnimate:           opts.Drop,
-		Inspector:             inspector,
-		ShowTutorial:          user.TutorialSeenAt == "" && inspector == nil,
+		BoardError:             opts.ErrMsg,
+		BoardWarn:              opts.Warn,
+		BoardOK:                opts.OKMsg,
+		ChuteError:             opts.ChuteErrMsg,
+		ChuteOpen:              chuteOpen,
+		Templates:              ir.Templates(),
+		SelectedTemplate:       opts.Tpl,
+		DraftRevision:          draftRev,
+		HasUnpublishedChanges:  hasUnpublished,
+		ActiveVersion:          activeVer,
+		PreviousVersion:        prevVer,
+		CanUndo:                len(hist) > 0,
+		PublishWarnings:        buildPublishWarningVMs(wf, warnings, userConns),
+		DraftIssues:            draftIssues,
+		ConnectionWarnings:     connWarnings,
+		Toast:                  opts.Toast,
+		Assistant:              buildAssistantVM(dr, wf, csrfTok, assistantOpen, opts.AssistantError),
+		Root:                   rootVM,
+		Bins:                   binsVM,
+		Deck:                   deckItems,
+		DeckSummary:            deckSummary,
+		SelectedEmailID:        selectedID,
+		LastDrop:               lastDropVM,
+		ShownSteps:             shownSteps,
+		NextStep:               nextStep,
+		AutoAnimate:            opts.Drop,
+		Inspector:              inspector,
+		ShowTutorial:           user.TutorialSeenAt == "" && inspector == nil,
+		ThreadCommentsDisabled: s.disableThreadComments,
 	}, nil
 }
 
@@ -616,6 +588,25 @@ func (s *Server) handleTemplateLoad(w http.ResponseWriter, r *http.Request, user
 	})
 }
 
+func (s *Server) applyInitialIntegrationDefaults(ctx context.Context, userID string, node *ir.Node) {
+	if node == nil || node.Type != ir.TypeIntegration || node.Integration == nil {
+		return
+	}
+	conns, err := s.db.ForUser(userID).ListConnections(ctx)
+	if err != nil {
+		return
+	}
+	for _, c := range conns {
+		if c.Status == db.ConnActive {
+			node.Integration.ConnectionID = c.ID
+			if c.Provider == "jira" && s.allowsBody(c.Provider) {
+				node.Integration.IncludeBody = true
+			}
+			return
+		}
+	}
+}
+
 func (s *Server) handleNodeAdd(w http.ResponseWriter, r *http.Request, user db.User, sess db.Session) {
 	dr, wf, err := s.ensureDraft(r.Context(), user)
 	if err != nil {
@@ -637,16 +628,7 @@ func (s *Server) handleNodeAdd(w http.ResponseWriter, r *http.Request, user db.U
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusBadRequest, "", err.Error(), "")
 		return
 	}
-	if node.Type == ir.TypeIntegration && node.Integration != nil {
-		if conns, cErr := s.db.ForUser(user.ID).ListConnections(r.Context()); cErr == nil {
-			for _, c := range conns {
-				if c.Status == db.ConnActive {
-					node.Integration.ConnectionID = c.ID
-					break
-				}
-			}
-		}
-	}
+	s.applyInitialIntegrationDefaults(r.Context(), user.ID, node)
 	nextWF, err := ir.AddChild(wf, parentID, branchID, node)
 	if err != nil {
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", err.Error(), "")
@@ -676,16 +658,7 @@ func (s *Server) handleNodeInsertBefore(w http.ResponseWriter, r *http.Request, 
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusBadRequest, "", err.Error(), "")
 		return
 	}
-	if node.Type == ir.TypeIntegration && node.Integration != nil {
-		if conns, cErr := s.db.ForUser(user.ID).ListConnections(r.Context()); cErr == nil {
-			for _, c := range conns {
-				if c.Status == db.ConnActive {
-					node.Integration.ConnectionID = c.ID
-					break
-				}
-			}
-		}
-	}
+	s.applyInitialIntegrationDefaults(r.Context(), user.ID, node)
 	nextWF, err := ir.InsertBefore(wf, targetID, node)
 	if err != nil {
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", err.Error(), "")
@@ -822,44 +795,29 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 
 	case ir.TypeIntegration:
 		connID := strings.TrimSpace(r.FormValue("connection_id"))
-		loadedConnID := strings.TrimSpace(r.FormValue("jira_loaded_connection_id"))
 		titleTmpl := strings.TrimSpace(r.FormValue("title_template"))
 		msgTmpl := strings.TrimSpace(r.FormValue("message_template"))
-		incBody := r.FormValue("include_body") == "1" && s.integrationAllowBody
+		rawIncBody := r.FormValue("include_body") == "1"
+		incBody := false
 		contNext := r.FormValue("continue_next") == "1"
-		pk := strings.TrimSpace(r.FormValue("param_project_key"))
-		it := strings.TrimSpace(r.FormValue("param_issue_type"))
-		sdID := strings.TrimSpace(r.FormValue("param_service_desk_id"))
-		rtID := strings.TrimSpace(r.FormValue("param_request_type_id"))
-		paramMode := strings.ToLower(strings.TrimSpace(r.FormValue("param_mode")))
-		unsupportedFlag := r.FormValue("jsm_has_unsupported_required") == "1"
-		renderedIDs := splitCSVTokens(r.FormValue("jsm_rendered_field_ids"))
-		submittedFieldVals := extractJSMFieldFormValues(r.Form)
-
-		if loadedConnID != "" && loadedConnID != connID {
-			pk = ""
-			it = ""
-			sdID = ""
-			rtID = ""
-			paramMode = ""
-			unsupportedFlag = false
-			renderedIDs = nil
-			submittedFieldVals = nil
-		}
+		jiraForm := parseJiraEditorForm(r.Form, connID)
 
 		submittedParams := make(map[string]string)
-		if pk != "" {
-			submittedParams["project_key"] = pk
+		if jiraForm.projectKey != "" {
+			submittedParams["project_key"] = jiraForm.projectKey
 		}
-		if rtID != "" || paramMode == "jsm" || sdID != "" {
-			if sdID != "" {
-				submittedParams["service_desk_id"] = sdID
+		if jiraForm.requestTypeID != "" || jiraForm.paramMode == "jsm" || jiraForm.serviceDeskID != "" {
+			if jiraForm.serviceDeskID != "" {
+				submittedParams["service_desk_id"] = jiraForm.serviceDeskID
 			}
-			if rtID != "" {
-				submittedParams["request_type_id"] = rtID
+			if jiraForm.requestTypeID != "" {
+				submittedParams["request_type_id"] = jiraForm.requestTypeID
 			}
-		} else if it != "" {
-			submittedParams["issue_type"] = it
+		} else if jiraForm.issueType != "" {
+			submittedParams["issue_type"] = jiraForm.issueType
+		}
+		if jiraForm.threadComments {
+			submittedParams["thread_comments"] = "1"
 		}
 
 		makeOverride := func() *ir.Workflow {
@@ -899,33 +857,37 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 						ErrorNotice: "Selected connection was not found or has been deleted.",
 					}
 					errMsg = ovJira.ErrorNotice
-				} else if conn.Provider == "jira" {
-					if !s.allowJiraPickerRequest(user.ID) {
-						status = http.StatusTooManyRequests
-						errMsg = jiraRateLimitNoticeText
-						ovJira = preserveSubmittedJiraVM(string(nodeID), conn.ID, paramMode, pk, sdID, it, rtID, renderedIDs, unsupportedFlag, submittedFieldVals, jiraRateLimitNoticeText)
-					} else {
-						var savedParams map[string]string
-						if node.Integration != nil && node.Integration.ConnectionID == conn.ID {
-							savedParams = node.Integration.Params
-						}
-						ovJira = s.loadJiraEditorVM(r.Context(), jiraEditorInput{
-							NodeID:               string(nodeID),
-							Conn:                 conn,
-							UserID:               user.ID,
-							SavedParams:          savedParams,
-							UseOverrides:         true,
-							ParamMode:            paramMode,
-							ProjectKey:           pk,
-							ServiceDeskID:        sdID,
-							IssueType:            it,
-							RequestTypeID:        rtID,
-							FieldValues:          submittedFieldVals,
-							SubmittedRenderedIDs: tokenSet(renderedIDs),
-						})
-					}
 				} else {
-					ovJira = &jiraEditorVM{NodeID: string(nodeID)}
+					incBody = rawIncBody && s.allowsBody(conn.Provider)
+					if !rawIncBody && !r.Form.Has("include_body") &&
+						conn.Provider == "jira" && s.allowsBody(conn.Provider) &&
+						jiraForm.loadedConnID != conn.ID &&
+						(node.Integration == nil || conn.ID != node.Integration.ConnectionID) {
+						prevAllowsBody := false
+						if node.Integration != nil && node.Integration.ConnectionID != "" {
+							if prevConn, pErr := s.db.ForUser(user.ID).GetConnection(r.Context(), node.Integration.ConnectionID); pErr == nil && prevConn.Status != db.ConnDeleted {
+								prevAllowsBody = s.allowsBody(prevConn.Provider)
+							}
+						}
+						if !prevAllowsBody {
+							incBody = true
+						}
+					}
+					if conn.Provider == "jira" {
+						if !s.allowJiraPickerRequest(user.ID) {
+							status = http.StatusTooManyRequests
+							errMsg = jiraRateLimitNoticeText
+							ovJira = jiraForm.preserveVM(string(nodeID), conn.ID, jiraRateLimitNoticeText, s.disableThreadComments)
+						} else {
+							var savedParams map[string]string
+							if node.Integration != nil && node.Integration.ConnectionID == conn.ID {
+								savedParams = node.Integration.Params
+							}
+							ovJira = s.loadJiraEditorVM(r.Context(), jiraForm.editorInput(string(nodeID), conn, user.ID, savedParams, ""))
+						}
+					} else {
+						ovJira = &jiraEditorVM{NodeID: string(nodeID)}
+					}
 				}
 			} else {
 				ovJira = &jiraEditorVM{NodeID: string(nodeID)}
@@ -975,9 +937,10 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 			})
 			return
 		}
+		incBody = rawIncBody && s.allowsBody(conn.Provider)
 
 		params := make(map[string]string)
-		isJSMMode := rtID != "" || paramMode == "jsm" || sdID != "" || len(renderedIDs) > 0 || len(submittedFieldVals) > 0
+		isJSMMode := jiraForm.requestTypeID != "" || jiraForm.paramMode == "jsm" || jiraForm.serviceDeskID != "" || len(jiraForm.renderedIDs) > 0 || len(jiraForm.fieldValues) > 0
 		var savedParams map[string]string
 		if conn.Provider == "jira" && node.Integration != nil && node.Integration.ConnectionID == conn.ID {
 			savedParams = node.Integration.Params
@@ -986,27 +949,14 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 			var ovJira *jiraEditorVM
 			if conn.Provider == "jira" {
 				if skipUpstreamReload {
-					ovJira = preserveSubmittedJiraVM(string(nodeID), conn.ID, paramMode, pk, sdID, it, rtID, renderedIDs, unsupportedFlag, submittedFieldVals, msg)
+					ovJira = jiraForm.preserveVM(string(nodeID), conn.ID, msg, s.disableThreadComments)
 					ovJira.FieldError = msg
 					applyInvalidFields(ovJira, invalidFields)
 				} else {
-					ovJira = s.loadJiraEditorVM(r.Context(), jiraEditorInput{
-						NodeID:               string(nodeID),
-						Conn:                 conn,
-						UserID:               user.ID,
-						SavedParams:          savedParams,
-						UseOverrides:         true,
-						PreserveUnknownRT:    true,
-						ParamMode:            paramMode,
-						ProjectKey:           pk,
-						ServiceDeskID:        sdID,
-						IssueType:            it,
-						RequestTypeID:        rtID,
-						FieldValues:          submittedFieldVals,
-						SubmittedRenderedIDs: tokenSet(renderedIDs),
-						FieldError:           msg,
-						InvalidFields:        invalidFields,
-					})
+					in := jiraForm.editorInput(string(nodeID), conn, user.ID, savedParams, msg)
+					in.PreserveUnknownRT = true
+					in.InvalidFields = invalidFields
+					ovJira = s.loadJiraEditorVM(r.Context(), in)
 				}
 			}
 			s.renderBoardView(w, r, user, sess, boardRenderOpts{
@@ -1025,21 +975,22 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 				renderJiraErr(http.StatusTooManyRequests, jiraRateLimitNoticeText, nil, true)
 				return
 			}
-			if unsupportedFlag {
+			if jiraForm.unsupportedRequired {
 				renderJiraErr(http.StatusUnprocessableEntity, "This JSM Request Type has required fields that Mailchute does not support yet.", map[string]bool{"request_type_id": true}, false)
 				return
 			}
 
+			wantThreadComments := resolveThreadComments(jiraForm.threadComments, jiraForm.threadCommentsPresent, savedParams)
 			if isJSMMode {
-				jsmParams, vErrMsg, invalidFields, rawErr := s.verifyAndBuildJSMParams(r.Context(), user.ID, conn, pk, sdID, rtID, unsupportedFlag, renderedIDs, submittedFieldVals)
+				jsmParams, vErrMsg, invalidFields, rawErr := s.verifyAndBuildJSMParams(r.Context(), user.ID, conn, jiraForm.projectKey, jiraForm.serviceDeskID, jiraForm.requestTypeID, jiraForm.unsupportedRequired, jiraForm.renderedIDs, jiraForm.fieldValues)
 				if vErrMsg != "" {
 					if isTransientUpstreamErr(rawErr) &&
 						savedParams != nil &&
 						savedParams["request_type_id"] != "" &&
-						pk == savedParams["project_key"] &&
-						sdID == savedParams["service_desk_id"] &&
-						rtID == savedParams["request_type_id"] &&
-						jsmFieldValuesUnchanged(savedParams, renderedIDs, submittedFieldVals) {
+						jiraForm.projectKey == savedParams["project_key"] &&
+						jiraForm.serviceDeskID == savedParams["service_desk_id"] &&
+						jiraForm.requestTypeID == savedParams["request_type_id"] &&
+						jsmFieldValuesUnchanged(savedParams, jiraForm.renderedIDs, jiraForm.fieldValues) {
 						for k, v := range savedParams {
 							params[k] = v
 						}
@@ -1055,13 +1006,13 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 					params = jsmParams
 				}
 			} else {
-				if pk != "" {
-					params["project_key"] = pk
+				if jiraForm.projectKey != "" {
+					params["project_key"] = jiraForm.projectKey
 				}
-				if it != "" {
-					params["issue_type"] = it
+				if jiraForm.issueType != "" {
+					params["issue_type"] = jiraForm.issueType
 				}
-				if vErrMsg, invalidFields, rawErr := s.verifyJiraCreateFields(r.Context(), user.ID, conn, pk, it); vErrMsg != "" {
+				if vErrMsg, invalidFields, rawErr := s.verifyJiraCreateFields(r.Context(), user.ID, conn, jiraForm.projectKey, jiraForm.issueType); vErrMsg != "" {
 					status := http.StatusUnprocessableEntity
 					if errors.Is(rawErr, errJiraMetaRateLimited) {
 						status = http.StatusTooManyRequests
@@ -1069,6 +1020,29 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 					renderJiraErr(status, vErrMsg, invalidFields, shouldSkipUpstreamReload(rawErr))
 					return
 				}
+				if wantThreadComments {
+					if vErrMsg, invalidFields, confirmedUnsafe, rawErr := s.verifyStandardJiraThreadCommentsAllowed(r.Context(), user.ID, conn, jiraForm.projectKey); vErrMsg != "" {
+						unchangedThreaded := !confirmedUnsafe &&
+							savedParams != nil &&
+							savedParams["project_key"] == jiraForm.projectKey &&
+							savedParams["request_type_id"] == "" &&
+							savedParams["thread_comments"] == "1"
+						if !unchangedThreaded {
+							status := http.StatusUnprocessableEntity
+							if errors.Is(rawErr, errJiraMetaRateLimited) {
+								status = http.StatusTooManyRequests
+							}
+							renderJiraErr(status, vErrMsg, invalidFields, shouldSkipUpstreamReload(rawErr))
+							return
+						}
+					}
+				}
+			}
+			// Apply thread_comments after every branch, including transient-outage fallback.
+			if wantThreadComments {
+				params["thread_comments"] = "1"
+			} else {
+				delete(params, "thread_comments")
 			}
 		}
 		submittedParams = params
@@ -1081,7 +1055,7 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request, user d
 					if errors.Is(pErr, integration.ErrInvalidNodeParams) {
 						if conn.Provider == "jira" {
 							msg = "Select a valid Jira space and issue type or JSM Request Type."
-							invalidFields = jiraInvalidFieldsFromParams(isJSMMode, pk, rtID, it)
+							invalidFields = jiraInvalidFieldsFromParams(isJSMMode, jiraForm.projectKey, jiraForm.requestTypeID, jiraForm.issueType)
 						} else {
 							msg = "Please check the integration parameters."
 						}
@@ -1517,7 +1491,7 @@ func (s *Server) handleWorkflowPublish(w http.ResponseWriter, r *http.Request, u
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", vErr.Error(), "")
 		return
 	}
-	if connErr := s.verifyWorkflowConnections(r.Context(), user.ID, s.db.ForUser(user.ID), wf); connErr != nil {
+	if connErr := s.verifyWorkflowConnections(r.Context(), user.ID, s.db.ForUser(user.ID), wf, false); connErr != nil {
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", connErr.Error(), "")
 		return
 	}
@@ -1570,7 +1544,27 @@ func (s *Server) handleWorkflowRevert(w http.ResponseWriter, r *http.Request, us
 		s.renderBoardWithStatus(w, r, user, sess, http.StatusBadRequest, "", "Invalid version selected.", "")
 		return
 	}
-	if err := s.db.ForUser(user.ID).ActivateVersion(r.Context(), verID); err != nil {
+	repo := s.db.ForUser(user.ID)
+	ver, err := repo.Version(r.Context(), verID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			s.renderBoardWithStatus(w, r, user, sess, http.StatusNotFound, "", "Workflow version not found.", "")
+			return
+		}
+		logWarn(s.logger, "web: load workflow version for revert failed", err)
+		s.renderBoardWithStatus(w, r, user, sess, http.StatusInternalServerError, "", "Could not load workflow version.", "")
+		return
+	}
+	wf, err := ir.Parse(ver.IRJSON)
+	if err != nil {
+		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", "Workflow version is invalid.", "")
+		return
+	}
+	if connErr := s.verifyWorkflowConnections(r.Context(), user.ID, repo, wf, true); connErr != nil {
+		s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", connErr.Error(), "")
+		return
+	}
+	if err := repo.ActivateVersion(r.Context(), verID); err != nil {
 		if errors.Is(err, db.ErrInvalidConnectionRef) {
 			s.renderBoardWithStatus(w, r, user, sess, http.StatusUnprocessableEntity, "", "That version references a deleted or unavailable integration connection.", "")
 			return
@@ -1753,10 +1747,7 @@ func collectWorkflowConnectionIDs(wf *ir.Workflow) []string {
 	return ids
 }
 
-func (s *Server) verifyWorkflowConnections(ctx context.Context, userID string, repo *db.UserRepo, wf *ir.Workflow) error {
-	if s.integrationRegistry == nil {
-		return nil
-	}
+func (s *Server) verifyWorkflowConnections(ctx context.Context, userID string, repo *db.UserRepo, wf *ir.Workflow, isRevert bool) error {
 	ids := collectWorkflowConnectionIDs(wf)
 	if len(ids) == 0 {
 		return nil
@@ -1775,18 +1766,41 @@ func (s *Server) verifyWorkflowConnections(ctx context.Context, userID string, r
 		if !ok || c.Status == db.ConnDeleted {
 			continue
 		}
-		if prov, ok := s.integrationRegistry.Get(c.Provider); ok {
-			for _, n := range wf.Nodes {
-				if n != nil && n.Type == ir.TypeIntegration && n.Integration != nil && n.Integration.ConnectionID == id {
-					if pErr := prov.ValidateNodeParams(n.Integration.Params); pErr != nil {
-						return fmt.Errorf("step %q: %w", n.Title, pErr)
+		var (
+			prov    integration.Provider
+			hasProv bool
+		)
+		if s.integrationRegistry != nil {
+			prov, hasProv = s.integrationRegistry.Get(c.Provider)
+		}
+		for _, n := range wf.Nodes {
+			if n == nil || n.Type != ir.TypeIntegration || n.Integration == nil || n.Integration.ConnectionID != id {
+				continue
+			}
+			if !isRevert && n.Integration.IncludeBody && !s.allowsBody(c.Provider) {
+				return fmt.Errorf("step %q: full email bodies are not allowed for %s connections — disable \"Include full email body\" on this step", n.Title, c.Provider)
+			}
+			if !hasProv {
+				continue
+			}
+			if pErr := prov.ValidateNodeParams(n.Integration.Params); pErr != nil {
+				return fmt.Errorf("step %q: %w", n.Title, pErr)
+			}
+			if c.Provider == "jira" {
+				if n.Integration.Params["request_type_id"] != "" {
+					if !isRevert && s.keystore != nil && s.integrationClient != nil {
+						if jErr := s.verifyPublishedJSMNode(ctx, userID, c, n); jErr != nil {
+							return jErr
+						}
 					}
-					if c.Provider == "jira" && s.keystore != nil && s.integrationClient != nil {
-						if n.Integration.Params["request_type_id"] != "" {
-							if jErr := s.verifyPublishedJSMNode(ctx, userID, c, n); jErr != nil {
-								return jErr
-							}
-						} else if vErrMsg, _, _ := s.verifyJiraCreateFields(ctx, userID, c, n.Integration.Params["project_key"], n.Integration.Params["issue_type"]); vErrMsg != "" {
+				} else {
+					if !isRevert && s.keystore != nil && s.integrationClient != nil {
+						if vErrMsg, _, _ := s.verifyJiraCreateFields(ctx, userID, c, n.Integration.Params["project_key"], n.Integration.Params["issue_type"]); vErrMsg != "" {
+							return fmt.Errorf("step %q: %s", n.Title, vErrMsg)
+						}
+					}
+					if n.Integration.Params["thread_comments"] == "1" {
+						if vErrMsg, _, confirmedUnsafe, _ := s.verifyStandardJiraThreadCommentsAllowed(ctx, userID, c, n.Integration.Params["project_key"]); vErrMsg != "" && confirmedUnsafe {
 							return fmt.Errorf("step %q: %s", n.Title, vErrMsg)
 						}
 					}
@@ -2295,4 +2309,61 @@ func (s *Server) verifyJiraCreateFields(
 		return "", nil, nil
 	}
 	return "Issue type requires unsupported fields on the Create screen: " + strings.Join(check.UnsupportedRequiredFields, ", ") + ".", map[string]bool{"issue_type": true}, nil
+}
+
+func (s *Server) verifyStandardJiraThreadCommentsAllowed(
+	ctx context.Context,
+	userID string,
+	conn db.IntegrationConnection,
+	projectKey string,
+) (string, map[string]bool, bool, error) {
+	pk := strings.TrimSpace(projectKey)
+	if !integration.IsValidJiraProjectKey(pk) {
+		return "Select a valid Jira space before enabling thread comments.", map[string]bool{"project_key": true}, true, nil
+	}
+	if s.keystore == nil || s.integrationClient == nil {
+		return "Could not verify Jira space type to enable thread comments safely. Please try again.", map[string]bool{"project_key": true}, false, integration.ErrUpstreamUnavailable
+	}
+	secrets, err := s.decryptConnectionSecrets(userID, conn)
+	if err != nil {
+		return "Could not read Jira connection credentials to verify thread comments.", map[string]bool{"project_key": true}, false, err
+	}
+	verifyCtx, cancel := context.WithTimeout(ctx, jiraMetaRequestTimeout)
+	defer cancel()
+
+	spacesRes, err := s.jiraMetaCache.getSpaces(verifyCtx, s.integrationClient, userID, conn, conn.ConfigJSON, secrets)
+	if err != nil {
+		return "Could not verify Jira space type to enable thread comments safely. Please try again.", map[string]bool{"project_key": true}, false, err
+	}
+	var matched integration.JiraSpace
+	found := false
+	for _, sp := range spacesRes.Spaces {
+		if sp.Key == pk {
+			matched = sp
+			found = true
+			break
+		}
+	}
+	if !found {
+		if !spacesRes.Truncated && len(spacesRes.Spaces) > 0 {
+			return "Selected Jira space was not found; cannot enable thread comments without verifying project type.", map[string]bool{"project_key": true}, false, nil
+		}
+		sp, ok, lErr := s.jiraMetaCache.getLookupJiraSpace(verifyCtx, s.integrationClient, userID, conn, conn.ConfigJSON, secrets, pk)
+		if lErr != nil {
+			return "Could not verify Jira space type to enable thread comments safely. Please try again.", map[string]bool{"project_key": true}, false, lErr
+		}
+		if !ok {
+			return "Selected Jira space was not found; cannot enable thread comments without verifying project type.", map[string]bool{"project_key": true}, false, nil
+		}
+		matched = sp
+	}
+
+	pt := strings.TrimSpace(matched.ProjectTypeKey)
+	if matched.IsJSM || strings.EqualFold(pt, "service_desk") {
+		return "Thread comments cannot be enabled in legacy Jira Issue mode on a Jira Service Management service desk. Switch to JSM Request Type mode so replies are posted as internal notes.", map[string]bool{"project_key": true}, true, nil
+	}
+	if pt == "" {
+		return "Could not verify Jira space type to enable thread comments safely. Please try again.", map[string]bool{"project_key": true}, false, integration.ErrUpstreamUnavailable
+	}
+	return "", nil, false, nil
 }

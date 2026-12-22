@@ -79,6 +79,15 @@
               <label for="custom-body">Message</label>
               <textarea id="custom-body" name="body" rows="3" maxlength="2000">Your flight to Denver and hotel booking are confirmed. Check in online for your boarding pass.</textarea>
             </div>
+            <div class="field field-wide">
+              <label class="check-row" for="custom-simulate-thread-reply">
+                <input id="custom-simulate-thread-reply" type="checkbox" name="simulate_thread_reply" value="1"{{if .ThreadCommentsDisabled}} disabled{{end}}>
+                <span>Simulate reply on linked Jira thread</span>
+              </label>
+              {{if .ThreadCommentsDisabled}}
+              <span class="field-hint">Thread comments are disabled globally (<code>INTEGRATION_THREAD_COMMENTS=false</code>).</span>
+              {{end}}
+            </div>
             <div class="field-wide form-actions">
               <button class="button-primary button-sm" type="submit" id="custom-drop" title="Test this custom email through your draft tree without touching Outlook.">Drop this email</button>
             </div>

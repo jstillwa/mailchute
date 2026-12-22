@@ -460,12 +460,9 @@
           <label for="mtmpl-{{.Node.ID}}">Message template</label>
           <textarea id="mtmpl-{{.Node.ID}}" name="message_template" rows="3" placeholder="{{`{{body_preview}}`}}"{{if index .FieldErrors "message_template"}} aria-invalid="true" aria-errormessage="err-mtmpl-{{.Node.ID}}"{{end}}>{{.Node.Integration.MessageTemplate}}</textarea>
           {{if index .FieldErrors "message_template"}}<p class="field-error" id="err-mtmpl-{{.Node.ID}}">{{index .FieldErrors "message_template"}}</p>{{end}}
-          <span class="field-hint">Available tokens: from, from_name, subject, body_preview, folder, matched_path, web_link, received_at.</span>
         </div>
+        {{template "integration_body_opt" .BodyOpt}}
         {{template "jira_fields" .JiraEditor}}
-        {{if .IntegrationAllowBody}}
-        <label class="check-row"><input type="checkbox" name="include_body" value="1"{{if .Node.Integration.IncludeBody}} checked{{end}}> Include full email body</label>
-        {{end}}
         <label class="check-row">
           <input type="checkbox" name="continue_next" value="1"{{if .Node.Integration.ContinueNext}} checked{{end}}{{if index .FieldErrors "continue_next"}} aria-invalid="true" aria-errormessage="err-cont-{{.Node.ID}}"{{end}}>
           Continue to next step (leave unchecked to stop here)

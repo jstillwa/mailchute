@@ -22,54 +22,56 @@ import (
 
 // Config configures the host-split web server.
 type Config struct {
-	DB                   *db.DB
-	Sessions             *auth.SessionManager
-	OIDC                 *auth.OIDCHandler
-	Coach                coach.Coach
-	Decider              decider.Decider
-	StormLimiter         *decider.StormLimiter
-	Executor             *mailrun.Executor
-	WebhookHandler       *mailrun.WebhookHandler
-	Keystore             *integration.Keystore
-	IntegrationClient    *integration.SafeHTTPClient
-	IntegrationRegistry  *integration.Registry
-	IntegrationAllowBody bool
-	OnSortingChanged     func(userID string, enabled bool)
-	CanaryHalted         func() bool
-	OktaOrigin           string
-	HooksHost            string
-	OrgName              string
-	Version              string
-	ReleaseDate          string
-	DevMode              bool
-	Logger               *slog.Logger
-	Now                  func() time.Time
+	DB                    *db.DB
+	Sessions              *auth.SessionManager
+	OIDC                  *auth.OIDCHandler
+	Coach                 coach.Coach
+	Decider               decider.Decider
+	StormLimiter          *decider.StormLimiter
+	Executor              *mailrun.Executor
+	WebhookHandler        *mailrun.WebhookHandler
+	Keystore              *integration.Keystore
+	IntegrationClient     *integration.SafeHTTPClient
+	IntegrationRegistry   *integration.Registry
+	AllowsBody            func(providerID string) bool
+	DisableThreadComments bool
+	OnSortingChanged      func(userID string, enabled bool)
+	CanaryHalted          func() bool
+	OktaOrigin            string
+	HooksHost             string
+	OrgName               string
+	Version               string
+	ReleaseDate           string
+	DevMode               bool
+	Logger                *slog.Logger
+	Now                   func() time.Time
 }
 
 // Server serves the HTML-first UI host and (when configured) the isolated
 // Graph webhook host.
 type Server struct {
-	db                   *db.DB
-	sessions             *auth.SessionManager
-	oidc                 *auth.OIDCHandler
-	coach                coach.Coach
-	decider              decider.Decider
-	stormLimiter         *decider.StormLimiter
-	executor             *mailrun.Executor
-	webhooks             *mailrun.WebhookHandler
-	keystore             *integration.Keystore
-	integrationClient    *integration.SafeHTTPClient
-	integrationRegistry  *integration.Registry
-	integrationAllowBody bool
-	onSortingChanged     func(userID string, enabled bool)
-	canaryHalted         func() bool
-	templates            *templateSet
-	cspHeader            string
-	hooksHost            string
-	orgName              string
-	devMode              bool
-	logger               *slog.Logger
-	now                  func() time.Time
+	db                    *db.DB
+	sessions              *auth.SessionManager
+	oidc                  *auth.OIDCHandler
+	coach                 coach.Coach
+	decider               decider.Decider
+	stormLimiter          *decider.StormLimiter
+	executor              *mailrun.Executor
+	webhooks              *mailrun.WebhookHandler
+	keystore              *integration.Keystore
+	integrationClient     *integration.SafeHTTPClient
+	integrationRegistry   *integration.Registry
+	allowsBodyFn          func(providerID string) bool
+	disableThreadComments bool
+	onSortingChanged      func(userID string, enabled bool)
+	canaryHalted          func() bool
+	templates             *templateSet
+	cspHeader             string
+	hooksHost             string
+	orgName               string
+	devMode               bool
+	logger                *slog.Logger
+	now                   func() time.Time
 
 	intGuardMu     sync.Mutex
 	intRateHits    map[string][]time.Time
@@ -104,30 +106,31 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	s := &Server{
-		db:                   cfg.DB,
-		sessions:             cfg.Sessions,
-		oidc:                 cfg.OIDC,
-		coach:                cfg.Coach,
-		decider:              cfg.Decider,
-		stormLimiter:         cfg.StormLimiter,
-		executor:             cfg.Executor,
-		webhooks:             cfg.WebhookHandler,
-		keystore:             cfg.Keystore,
-		integrationClient:    cfg.IntegrationClient,
-		integrationRegistry:  cfg.IntegrationRegistry,
-		integrationAllowBody: cfg.IntegrationAllowBody,
-		onSortingChanged:     cfg.OnSortingChanged,
-		canaryHalted:         cfg.CanaryHalted,
-		templates:            ts,
-		cspHeader:            buildCSPHeader(cfg.OktaOrigin),
-		hooksHost:            normalizedHostOnly(cfg.HooksHost),
-		orgName:              strings.TrimSpace(cfg.OrgName),
-		devMode:              cfg.DevMode,
-		logger:               logger,
-		now:                  nowFn,
-		intRateHits:          make(map[string][]time.Time),
-		intInFlight:          make(map[string]bool),
-		jiraPickerHits:       make(map[string][]time.Time),
+		db:                    cfg.DB,
+		sessions:              cfg.Sessions,
+		oidc:                  cfg.OIDC,
+		coach:                 cfg.Coach,
+		decider:               cfg.Decider,
+		stormLimiter:          cfg.StormLimiter,
+		executor:              cfg.Executor,
+		webhooks:              cfg.WebhookHandler,
+		keystore:              cfg.Keystore,
+		integrationClient:     cfg.IntegrationClient,
+		integrationRegistry:   cfg.IntegrationRegistry,
+		allowsBodyFn:          cfg.AllowsBody,
+		disableThreadComments: cfg.DisableThreadComments,
+		onSortingChanged:      cfg.OnSortingChanged,
+		canaryHalted:          cfg.CanaryHalted,
+		templates:             ts,
+		cspHeader:             buildCSPHeader(cfg.OktaOrigin),
+		hooksHost:             normalizedHostOnly(cfg.HooksHost),
+		orgName:               strings.TrimSpace(cfg.OrgName),
+		devMode:               cfg.DevMode,
+		logger:                logger,
+		now:                   nowFn,
+		intRateHits:           make(map[string][]time.Time),
+		intInFlight:           make(map[string]bool),
+		jiraPickerHits:        make(map[string][]time.Time),
 	}
 	s.jiraMetaCache = newJiraMetaCache(func() time.Time { return s.now() })
 
@@ -139,6 +142,13 @@ func NewServer(cfg Config) (*Server, error) {
 // Handler returns the root split-ingress http.Handler.
 func (s *Server) Handler() http.Handler {
 	return s
+}
+
+func (s *Server) allowsBody(providerID string) bool {
+	if s == nil || s.allowsBodyFn == nil || providerID == "" {
+		return false
+	}
+	return s.allowsBodyFn(providerID)
 }
 
 // ServeHTTP enforces host-based split ingress: hooks host serves ONLY

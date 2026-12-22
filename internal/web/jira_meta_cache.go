@@ -37,6 +37,7 @@ const (
 
 var (
 	jiraNodeIDPattern      = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	jiraJSMFieldIDPattern  = regexp.MustCompile(`^[a-zA-Z0-9_:-]{1,64}$`)
 	errJiraMetaRateLimited = errors.New("web: jira metadata concurrency limit exceeded")
 )
 
@@ -576,24 +577,29 @@ type jiraEditorVM struct {
 	ErrorNotice            string
 	MalformedNotice        string
 	FieldError             string
+	ThreadComments         bool
+	ThreadCommentsPresent  bool
+	ThreadCommentsDisabled bool
 }
 
 type jiraEditorInput struct {
-	NodeID               string
-	Conn                 db.IntegrationConnection
-	UserID               string
-	SavedParams          map[string]string
-	UseOverrides         bool
-	PreserveUnknownRT    bool
-	ParamMode            string
-	ProjectKey           string
-	ServiceDeskID        string
-	IssueType            string
-	RequestTypeID        string
-	FieldValues          map[string][]string
-	SubmittedRenderedIDs map[string]bool
-	FieldError           string
-	InvalidFields        map[string]bool
+	NodeID                string
+	Conn                  db.IntegrationConnection
+	UserID                string
+	SavedParams           map[string]string
+	UseOverrides          bool
+	PreserveUnknownRT     bool
+	ParamMode             string
+	ProjectKey            string
+	ServiceDeskID         string
+	IssueType             string
+	RequestTypeID         string
+	FieldValues           map[string][]string
+	SubmittedRenderedIDs  map[string]bool
+	FieldError            string
+	InvalidFields         map[string]bool
+	ThreadComments        bool
+	ThreadCommentsPresent bool
 }
 
 func (s *Server) decryptConnectionSecrets(userID string, conn db.IntegrationConnection) ([]byte, error) {
@@ -604,16 +610,32 @@ func (s *Server) decryptConnectionSecrets(userID string, conn db.IntegrationConn
 	return s.keystore.Decrypt(conn.SecretsCiphertext, integration.ConnAAD(userID, conn.ID, conn.Provider, origin))
 }
 
-func parseDraftNodeParams(rawIR []byte, nodeID, connID string) (map[string]string, error) {
+func parseDraftIntegrationNode(rawIR []byte, nodeID string) (*ir.Integration, error) {
 	wf, err := ir.Parse(rawIR)
 	if err != nil {
 		return nil, err
 	}
 	n := wf.Nodes[ir.NodeID(nodeID)]
-	if n == nil || n.Type != ir.TypeIntegration || n.Integration == nil || n.Integration.ConnectionID != connID {
+	if n == nil || n.Type != ir.TypeIntegration || n.Integration == nil {
 		return nil, nil
 	}
-	return n.Integration.Params, nil
+	return n.Integration, nil
+}
+
+func parseThreadCommentsFlag(vals url.Values) (enabled, present bool) {
+	present = strings.TrimSpace(vals.Get("param_thread_comments_present")) == "1"
+	enabled = strings.TrimSpace(vals.Get("param_thread_comments")) == "1"
+	return enabled, present
+}
+
+func resolveThreadComments(enabled, present bool, saved map[string]string) bool {
+	if present {
+		return enabled
+	}
+	if enabled {
+		return true
+	}
+	return saved != nil && saved["thread_comments"] == "1"
 }
 
 func tokenSet(tokens []string) map[string]bool {
@@ -664,20 +686,117 @@ func sanitizeRequestTypeName(raw string) string {
 	return s
 }
 
+type jiraEditorFormState struct {
+	paramMode             string
+	projectKey            string
+	serviceDeskID         string
+	issueType             string
+	requestTypeID         string
+	unsupportedRequired   bool
+	renderedIDs           []string
+	fieldValues           map[string][]string
+	threadComments        bool
+	threadCommentsPresent bool
+	loadedConnID          string
+	switchedConn          bool
+}
+
+func parseJiraEditorForm(vals url.Values, connID string) jiraEditorFormState {
+	loadedConnID := strings.TrimSpace(vals.Get("jira_loaded_connection_id"))
+	if loadedConnID != "" && loadedConnID != connID {
+		return jiraEditorFormState{
+			loadedConnID: loadedConnID,
+			switchedConn: true,
+		}
+	}
+	tcEnabled, tcPresent := parseThreadCommentsFlag(vals)
+	return jiraEditorFormState{
+		paramMode:             strings.ToLower(strings.TrimSpace(vals.Get("param_mode"))),
+		projectKey:            strings.TrimSpace(vals.Get("param_project_key")),
+		serviceDeskID:         strings.TrimSpace(vals.Get("param_service_desk_id")),
+		issueType:             strings.TrimSpace(vals.Get("param_issue_type")),
+		requestTypeID:         strings.TrimSpace(vals.Get("param_request_type_id")),
+		unsupportedRequired:   vals.Get("jsm_has_unsupported_required") == "1",
+		renderedIDs:           splitCSVTokens(vals.Get("jsm_rendered_field_ids")),
+		fieldValues:           extractJSMFieldFormValues(vals),
+		threadComments:        tcEnabled,
+		threadCommentsPresent: tcPresent,
+		loadedConnID:          loadedConnID,
+	}
+}
+
+func (f jiraEditorFormState) editorInput(
+	nodeID string,
+	conn db.IntegrationConnection,
+	userID string,
+	savedParams map[string]string,
+	fieldError string,
+) jiraEditorInput {
+	return jiraEditorInput{
+		NodeID:                nodeID,
+		Conn:                  conn,
+		UserID:                userID,
+		SavedParams:           savedParams,
+		UseOverrides:          true,
+		ParamMode:             f.paramMode,
+		ProjectKey:            f.projectKey,
+		ServiceDeskID:         f.serviceDeskID,
+		IssueType:             f.issueType,
+		RequestTypeID:         f.requestTypeID,
+		FieldValues:           f.fieldValues,
+		SubmittedRenderedIDs:  tokenSet(f.renderedIDs),
+		FieldError:            fieldError,
+		ThreadComments:        f.threadComments,
+		ThreadCommentsPresent: f.threadCommentsPresent,
+	}
+}
+
+func (f jiraEditorFormState) preserveVM(nodeID, connID, errMsg string, threadCommentsDisabled bool) *jiraEditorVM {
+	mode := f.paramMode
+	if mode != "jira" && mode != "jsm" {
+		mode = ""
+	}
+	return &jiraEditorVM{
+		NodeID:                 nodeID,
+		PreserveSubmitted:      true,
+		ShowRetry:              true,
+		ConnectionID:           connID,
+		EffectiveMode:          mode,
+		ProjectKey:             f.projectKey,
+		ServiceDeskID:          f.serviceDeskID,
+		IssueType:              f.issueType,
+		RequestTypeID:          f.requestTypeID,
+		RenderedFieldIDsCSV:    strings.Join(f.renderedIDs, ","),
+		HasUnsupportedRequired: f.unsupportedRequired,
+		PreservedFieldValues:   flattenSubmittedFieldValues(f.fieldValues),
+		ErrorNotice:            errMsg,
+		ThreadComments:         f.threadComments,
+		ThreadCommentsPresent:  f.threadCommentsPresent,
+		ThreadCommentsDisabled: threadCommentsDisabled,
+	}
+}
+
 func extractJSMFieldFormValues(vals url.Values) map[string][]string {
 	const prefix = "jsm_field_val_"
-	var out map[string][]string
-	for k, vs := range vals {
+	var keys []string
+	for k := range vals {
 		if !strings.HasPrefix(k, prefix) {
 			continue
 		}
 		fid := strings.TrimPrefix(k, prefix)
-		if fid == "" {
+		if !jiraJSMFieldIDPattern.MatchString(fid) {
 			continue
 		}
-		if out == nil {
-			out = make(map[string][]string)
-		}
+		keys = append(keys, k)
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	sort.Strings(keys)
+	out := make(map[string][]string, len(keys))
+	for _, k := range keys {
+		fid := strings.TrimPrefix(k, prefix)
+		vs := vals[k]
 		copied := make([]string, len(vs))
 		copy(copied, vs)
 		out[fid] = copied
@@ -775,34 +894,6 @@ func populateJiraErrIDs(vm *jiraEditorVM) {
 		case vm.MalformedNotice != "":
 			vm.IssueTypeErrID = "err-malformed-" + vm.NodeID
 		}
-	}
-}
-
-func preserveSubmittedJiraVM(
-	nodeID, connID, mode, pk, sdID, it, rtID string,
-	renderedIDs []string,
-	unsupported bool,
-	fieldVals map[string][]string,
-	errMsg string,
-) *jiraEditorVM {
-	mode = strings.ToLower(strings.TrimSpace(mode))
-	if mode != "jira" && mode != "jsm" {
-		mode = ""
-	}
-	return &jiraEditorVM{
-		NodeID:                 nodeID,
-		PreserveSubmitted:      true,
-		ShowRetry:              true,
-		ConnectionID:           connID,
-		EffectiveMode:          mode,
-		ProjectKey:             strings.TrimSpace(pk),
-		ServiceDeskID:          strings.TrimSpace(sdID),
-		IssueType:              strings.TrimSpace(it),
-		RequestTypeID:          strings.TrimSpace(rtID),
-		RenderedFieldIDsCSV:    strings.Join(renderedIDs, ","),
-		HasUnsupportedRequired: unsupported,
-		PreservedFieldValues:   flattenSubmittedFieldValues(fieldVals),
-		ErrorNotice:            errMsg,
 	}
 }
 
@@ -917,16 +1008,20 @@ func (s *Server) loadJiraEditorVM(ctx context.Context, in jiraEditorInput) *jira
 		issueType = strings.TrimSpace(saved["issue_type"])
 	}
 
+	threadComments := resolveThreadComments(in.ThreadComments, in.ThreadCommentsPresent, saved)
+
 	vm := &jiraEditorVM{
-		NodeID:        nodeID,
-		Active:        true,
-		ConnectionID:  in.Conn.ID,
-		ProjectKey:    projectKey,
-		ServiceDeskID: serviceDeskID,
-		IssueType:     issueType,
-		RequestTypeID: requestTypeID,
-		FieldError:    in.FieldError,
-		EffectiveMode: "jira",
+		NodeID:                 nodeID,
+		Active:                 true,
+		ConnectionID:           in.Conn.ID,
+		ProjectKey:             projectKey,
+		ServiceDeskID:          serviceDeskID,
+		IssueType:              issueType,
+		RequestTypeID:          requestTypeID,
+		FieldError:             in.FieldError,
+		EffectiveMode:          "jira",
+		ThreadComments:         threadComments,
+		ThreadCommentsDisabled: s.disableThreadComments,
 	}
 	defer populateJiraErrIDs(vm)
 	applyInvalidFields(vm, in.InvalidFields)
@@ -1256,44 +1351,31 @@ func formatJiraSpaceLabel(sp integration.JiraSpace) string {
 	return sp.Key + kindTag
 }
 
-func (s *Server) renderJiraEditorFragment(w http.ResponseWriter, status int, vm *jiraEditorVM) {
+func (s *Server) renderJiraEditorFragment(w http.ResponseWriter, status int, vm *jiraEditorVM, bodyOpt *integrationBodyOptVM) {
 	w.Header().Set("Cache-Control", "private, no-store")
-	s.templates.renderBlock(w, status, "board.html", "jira_fields", vm)
+	s.templates.renderBlock(w, status, "board.html", "jira_editor_response", jiraEditorResponseVM{
+		JiraEditor: vm,
+		BodyOpt:    bodyOpt,
+	})
 }
 
 func (s *Server) handleJiraEditorFragment(w http.ResponseWriter, r *http.Request, user db.User, _ db.Session) {
 	q := r.URL.Query()
 	nodeID := cleanJiraNodeID(q.Get("node_id"))
 	connID := strings.TrimSpace(q.Get("connection_id"))
-	loadedConnID := strings.TrimSpace(q.Get("jira_loaded_connection_id"))
+	isSubPickerRefresh := q.Has("param_project_key") ||
+		q.Has("param_issue_type") ||
+		q.Has("param_request_type_id") ||
+		q.Has("param_mode") ||
+		q.Has("param_service_desk_id") ||
+		q.Has("param_thread_comments_present")
 
 	if connID == "" {
-		s.renderJiraEditorFragment(w, http.StatusOK, &jiraEditorVM{NodeID: nodeID})
-		return
-	}
-
-	paramMode := q.Get("param_mode")
-	projectKey := q.Get("param_project_key")
-	serviceDeskID := q.Get("param_service_desk_id")
-	issueType := q.Get("param_issue_type")
-	requestTypeID := q.Get("param_request_type_id")
-	renderedIDs := splitCSVTokens(q.Get("jsm_rendered_field_ids"))
-	fieldVals := extractJSMFieldFormValues(q)
-	if loadedConnID != "" && loadedConnID != connID {
-		paramMode = ""
-		projectKey = ""
-		serviceDeskID = ""
-		issueType = ""
-		requestTypeID = ""
-		renderedIDs = nil
-		fieldVals = nil
-	}
-
-	if !s.allowJiraPickerRequest(user.ID) {
 		s.renderJiraEditorFragment(
 			w,
-			http.StatusTooManyRequests,
-			preserveSubmittedJiraVM(nodeID, connID, paramMode, projectKey, serviceDeskID, issueType, requestTypeID, renderedIDs, q.Get("jsm_has_unsupported_required") == "1", fieldVals, jiraRateLimitNoticeText),
+			http.StatusOK,
+			&jiraEditorVM{NodeID: nodeID},
+			&integrationBodyOptVM{NodeID: nodeID, AllowBody: false, IncludeBody: false, OOB: true},
 		)
 		return
 	}
@@ -1301,37 +1383,77 @@ func (s *Server) handleJiraEditorFragment(w http.ResponseWriter, r *http.Request
 	repo := s.db.ForUser(user.ID)
 	conn, err := repo.GetConnection(r.Context(), connID)
 	if err != nil || conn.Status == db.ConnDeleted {
-		s.renderJiraEditorFragment(w, http.StatusNotFound, &jiraEditorVM{
-			NodeID:      nodeID,
-			ErrorNotice: "Selected connection was not found or has been deleted.",
-		})
+		s.renderJiraEditorFragment(
+			w,
+			http.StatusNotFound,
+			&jiraEditorVM{
+				NodeID:      nodeID,
+				ErrorNotice: "Selected connection was not found or has been deleted.",
+			},
+			&integrationBodyOptVM{NodeID: nodeID, AllowBody: false, IncludeBody: false, OOB: true},
+		)
 		return
 	}
+
+	var savedNode *ir.Integration
+	if dr, dErr := repo.Draft(r.Context()); dErr == nil {
+		if parsed, pErr := parseDraftIntegrationNode(dr.IRJSON, nodeID); pErr == nil {
+			savedNode = parsed
+		}
+	}
+
+	allowBody := s.allowsBody(conn.Provider)
+	includeBody := false
+	if allowBody {
+		switch {
+		case savedNode != nil && savedNode.ConnectionID == conn.ID:
+			includeBody = savedNode.IncludeBody
+		default:
+			prevAllowsBody := false
+			if savedNode != nil && savedNode.ConnectionID != "" {
+				if prevConn, pErr := repo.GetConnection(r.Context(), savedNode.ConnectionID); pErr == nil && prevConn.Status != db.ConnDeleted {
+					prevAllowsBody = s.allowsBody(prevConn.Provider)
+				}
+			}
+			if prevAllowsBody {
+				includeBody = savedNode.IncludeBody
+			} else if conn.Provider == "jira" {
+				includeBody = true
+			}
+		}
+	}
+
+	form := parseJiraEditorForm(q, conn.ID)
+	var bodyOpt *integrationBodyOptVM
+	if conn.Provider != "jira" || !isSubPickerRefresh || form.switchedConn {
+		bodyOpt = &integrationBodyOptVM{
+			NodeID:      nodeID,
+			AllowBody:   allowBody,
+			IncludeBody: includeBody,
+			OOB:         true,
+		}
+	}
+
 	if conn.Provider != "jira" {
-		s.renderJiraEditorFragment(w, http.StatusOK, &jiraEditorVM{NodeID: nodeID})
+		s.renderJiraEditorFragment(w, http.StatusOK, &jiraEditorVM{NodeID: nodeID}, bodyOpt)
+		return
+	}
+
+	if !s.allowJiraPickerRequest(user.ID) {
+		s.renderJiraEditorFragment(
+			w,
+			http.StatusTooManyRequests,
+			form.preserveVM(nodeID, conn.ID, jiraRateLimitNoticeText, s.disableThreadComments),
+			bodyOpt,
+		)
 		return
 	}
 
 	var savedParams map[string]string
-	if dr, dErr := repo.Draft(r.Context()); dErr == nil {
-		if wf, pErr := parseDraftNodeParams(dr.IRJSON, nodeID, conn.ID); pErr == nil {
-			savedParams = wf
-		}
+	if savedNode != nil && savedNode.ConnectionID == conn.ID {
+		savedParams = savedNode.Params
 	}
 
-	vm := s.loadJiraEditorVM(r.Context(), jiraEditorInput{
-		NodeID:               nodeID,
-		Conn:                 conn,
-		UserID:               user.ID,
-		SavedParams:          savedParams,
-		UseOverrides:         true,
-		ParamMode:            paramMode,
-		ProjectKey:           projectKey,
-		ServiceDeskID:        serviceDeskID,
-		IssueType:            issueType,
-		RequestTypeID:        requestTypeID,
-		FieldValues:          fieldVals,
-		SubmittedRenderedIDs: tokenSet(renderedIDs),
-	})
-	s.renderJiraEditorFragment(w, http.StatusOK, vm)
+	vm := s.loadJiraEditorVM(r.Context(), form.editorInput(nodeID, conn, user.ID, savedParams, ""))
+	s.renderJiraEditorFragment(w, http.StatusOK, vm, bodyOpt)
 }

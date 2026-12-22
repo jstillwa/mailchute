@@ -1047,3 +1047,548 @@ func TestIntegrationContinueNextAndStop(t *testing.T) {
 		}
 	})
 }
+
+func TestKnownThreadOpenYesAppliesFolderRouteAndJiraThreadFollowUp(t *testing.T) {
+	w := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "r_known",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"r_known": {
+				ID: "r_known", Type: ir.TypeRule, Title: "Known thread",
+				Rule: &ir.Rule{Field: ir.FieldKnownThread, YesNextID: "", NoNextID: "a_fallback"},
+			},
+			"a_fallback": {
+				ID: "a_fallback", Type: ir.TypeAction, Title: "Fallback Archive",
+				Action: &ir.Action{Placement: ir.PlacementArchive},
+			},
+			"n_jira": {
+				ID: "n_jira", Type: ir.TypeIntegration, Title: "Escalate to Jira",
+				Integration: &ir.Integration{
+					ConnectionID:    "conn_jira",
+					TitleTemplate:   "{{subject}}",
+					MessageTemplate: "{{body_preview}}",
+					IncludeBody:     true,
+					Params:          map[string]string{"project_key": "OPS", "issue_type": "Task", "thread_comments": "1"},
+				},
+			},
+		},
+	}
+
+	route := ThreadRoute{OriginNodeID: "a_prev", DestinationFolder: "Projects/Alpha", WorkflowVersionID: 5}
+	var gotConv string
+	var gotReplyIDs []string
+	res := mustTrace(t, w, Email{
+		ConversationID: "conv-both-1",
+		ReplyTargetIDs: []string{"<root-msg@example.com>", "<prev-msg@example.com>"},
+		Subject:        "Re: Production rollout",
+	}, Deps{
+		KnownThread: func(_ context.Context, convID string) (ThreadRoute, bool, error) {
+			return route, convID == "conv-both-1", nil
+		},
+		JiraThreadFollowUp: func(_ context.Context, convID string, replyTargetIDs []string) ([]string, error) {
+			gotConv = convID
+			gotReplyIDs = append([]string(nil), replyTargetIDs...)
+			return []string{"n_jira"}, nil
+		},
+	})
+
+	if gotConv != "conv-both-1" || !slices.Equal(gotReplyIDs, []string{"<root-msg@example.com>", "<prev-msg@example.com>"}) {
+		t.Fatalf("JiraThreadFollowUp args = (%q, %v), want conv-both-1 + ReplyTargetIDs", gotConv, gotReplyIDs)
+	}
+	if res.Effects.Placement != ir.PlacementMoveFolder || res.Effects.Folder != "Projects/Alpha" || res.Effects.FollowedThread == nil || *res.Effects.FollowedThread != route {
+		t.Fatalf("expected folder route applied, got effects=%+v", res.Effects)
+	}
+	if len(res.Effects.Integrations) != 1 {
+		t.Fatalf("expected 1 PlannedIntegration, got %+v", res.Effects.Integrations)
+	}
+	pi := res.Effects.Integrations[0]
+	if pi.NodeID != "n_jira" || pi.ConnectionID != "conn_jira" || !pi.IncludeBody || pi.Params["thread_comments"] != "1" {
+		t.Fatalf("unexpected PlannedIntegration: %+v", pi)
+	}
+	// Mutating PlannedIntegration.Params must not mutate workflow IR.
+	pi.Params["thread_comments"] = "mutated"
+	if w.Nodes["n_jira"].Integration.Params["thread_comments"] != "1" {
+		t.Fatal("JiraThreadFollowUp aliased Integration.Params into workflow")
+	}
+
+	var sawFollowStep, sawIntStep bool
+	for _, s := range res.Steps {
+		if s.BranchID == BranchFollowThread {
+			sawFollowStep = true
+		}
+		if s.NodeID == "n_jira" && s.NodeType == ir.TypeIntegration {
+			sawIntStep = true
+		}
+	}
+	if !sawFollowStep || !sawIntStep {
+		t.Fatalf("expected both follow_thread and integration TraceSteps, got %+v", res.Steps)
+	}
+}
+
+func TestKnownThreadOpenYesMatchesJiraThreadFollowUpWithoutFolderRoute(t *testing.T) {
+	// "Jira, then stop" workflow: no folder route was tracked, only a threaded Jira node.
+	w := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "r_known",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"r_known": {
+				ID: "r_known", Type: ir.TypeRule, Title: "Known thread",
+				Rule: &ir.Rule{Field: ir.FieldKnownThread, YesNextID: "", NoNextID: "a_archive"},
+			},
+			"a_archive": {
+				ID: "a_archive", Type: ir.TypeAction, Title: "Archive unmatched",
+				Action: &ir.Action{Placement: ir.PlacementArchive},
+			},
+			"n_jira": {
+				ID: "n_jira", Type: ir.TypeIntegration, Title: "IT Helpdesk Ticket",
+				Integration: &ir.Integration{
+					ConnectionID:    "conn_jsm",
+					TitleTemplate:   "{{subject}}",
+					MessageTemplate: "{{body_preview}}",
+					IncludeBody:     true,
+					Params:          map[string]string{"project_key": "ITHELP", "service_desk_id": "2", "request_type_id": "1", "thread_comments": "1"},
+				},
+			},
+		},
+	}
+
+	res := mustTrace(t, w, Email{
+		ConversationID: "conv-jira-only",
+		ReplyTargetIDs: []string{"<root-jsm@example.com>"},
+		Subject:        "Re: VPN access",
+	}, Deps{
+		KnownThread: func(context.Context, string) (ThreadRoute, bool, error) {
+			return ThreadRoute{}, false, nil
+		},
+		JiraThreadFollowUp: func(_ context.Context, convID string, replyTargetIDs []string) ([]string, error) {
+			if convID == "conv-jira-only" && len(replyTargetIDs) == 1 {
+				return []string{"n_jira"}, nil
+			}
+			return nil, nil
+		},
+	})
+
+	if res.Effects.Placement != ir.PlacementKeepInbox || res.Effects.Folder != ir.BinInbox {
+		t.Fatalf("expected Inbox placement when KnownThread=false + JiraThreadFollowUp hit, got %+v", res.Effects)
+	}
+	if len(res.Effects.Integrations) != 1 || res.Effects.Integrations[0].NodeID != "n_jira" || res.Effects.Integrations[0].ConnectionID != "conn_jsm" {
+		t.Fatalf("expected PlannedIntegration for n_jira, got %+v", res.Effects.Integrations)
+	}
+	if len(res.Steps) < 2 || res.Steps[0].NodeID != "r_known" || res.Steps[0].BranchID != ir.BranchYes {
+		t.Fatalf("expected known_thread step BranchYes, got %+v", res.Steps)
+	}
+	var sawIntStep bool
+	for _, s := range res.Steps {
+		if s.NodeID == "n_jira" && s.NodeType == ir.TypeIntegration {
+			sawIntStep = true
+		}
+	}
+	if !sawIntStep {
+		t.Fatalf("expected TraceStep for n_jira, got %+v", res.Steps)
+	}
+}
+
+func TestKnownThreadIgnoresInactiveOrMissingJiraThreadFollowUpNodes(t *testing.T) {
+	w := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "r_known",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"r_known": {
+				ID: "r_known", Type: ir.TypeRule, Title: "Known thread",
+				Rule: &ir.Rule{Field: ir.FieldKnownThread, YesNextID: "", NoNextID: "a_no"},
+			},
+			"a_no": {
+				ID: "a_no", Type: ir.TypeAction, Title: "No lane archive",
+				Action: &ir.Action{Placement: ir.PlacementArchive},
+			},
+			"n_jira_omitted": {
+				ID: "n_jira_omitted", Type: ir.TypeIntegration, Title: "Jira no param",
+				Integration: &ir.Integration{
+					ConnectionID: "conn_jira",
+					Params:       map[string]string{"project_key": "OPS", "issue_type": "Task"},
+				},
+			},
+			"n_jira_disabled": {
+				ID: "n_jira_disabled", Type: ir.TypeIntegration, Title: "Jira param empty",
+				Integration: &ir.Integration{
+					ConnectionID: "conn_jira",
+					Params:       map[string]string{"project_key": "OPS", "issue_type": "Task", "thread_comments": ""},
+				},
+			},
+		},
+	}
+
+	staleLookup := func(context.Context, string, []string) ([]string, error) {
+		return []string{"n_jira_omitted", "n_jira_disabled", "n_does_not_exist", "a_no"}, nil
+	}
+
+	t.Run("no_folder_route_falls_through_to_No_lane", func(t *testing.T) {
+		res := mustTrace(t, w, Email{
+			ConversationID: "conv-stale-1",
+			ReplyTargetIDs: []string{"<r1@example.com>"},
+		}, Deps{
+			KnownThread:        func(context.Context, string) (ThreadRoute, bool, error) { return ThreadRoute{}, false, nil },
+			JiraThreadFollowUp: staleLookup,
+		})
+		if res.Effects.Placement != ir.PlacementArchive {
+			t.Fatalf("expected fallthrough to NoNextID (Archive), got %+v", res.Effects)
+		}
+		if len(res.Effects.Integrations) != 0 {
+			t.Fatalf("expected 0 integrations for inactive/missing nodes, got %+v", res.Effects.Integrations)
+		}
+	})
+
+	t.Run("with_folder_route_applies_folder_only_and_emits_zero_integrations", func(t *testing.T) {
+		route := ThreadRoute{OriginNodeID: "a_old", DestinationFolder: "Support", WorkflowVersionID: 2}
+		res := mustTrace(t, w, Email{
+			ConversationID: "conv-stale-2",
+			ReplyTargetIDs: []string{"<r2@example.com>"},
+		}, Deps{
+			KnownThread:        func(context.Context, string) (ThreadRoute, bool, error) { return route, true, nil },
+			JiraThreadFollowUp: staleLookup,
+		})
+		if res.Effects.Placement != ir.PlacementMoveFolder || res.Effects.Folder != "Support" {
+			t.Fatalf("expected folder route Support, got %+v", res.Effects)
+		}
+		if len(res.Effects.Integrations) != 0 {
+			t.Fatalf("expected 0 integrations for inactive/missing nodes, got %+v", res.Effects.Integrations)
+		}
+	})
+}
+
+func TestHigherPriorityRuleAboveKnownThreadNotBypassedByJiraThreadFollowUp(t *testing.T) {
+	w := &ir.Workflow{
+		IRVersion: ir.Version,
+		RootID:    "r_ooo",
+		Nodes: map[ir.NodeID]*ir.Node{
+			"r_ooo": {
+				ID: "r_ooo", Type: ir.TypeRule, Title: "Out of Office",
+				Rule: &ir.Rule{Field: ir.FieldSubjectContains, Value: "Out of Office", YesNextID: "a_archive", NoNextID: "r_known"},
+			},
+			"a_archive": {
+				ID: "a_archive", Type: ir.TypeAction, Title: "Archive OOO",
+				Action: &ir.Action{Placement: ir.PlacementArchive},
+			},
+			"r_known": {
+				ID: "r_known", Type: ir.TypeRule, Title: "Known thread",
+				Rule: &ir.Rule{Field: ir.FieldKnownThread, YesNextID: "", NoNextID: "a_keep"},
+			},
+			"a_keep": {
+				ID: "a_keep", Type: ir.TypeAction, Title: "Keep",
+				Action: &ir.Action{Placement: ir.PlacementKeepInbox},
+			},
+			"n_jira": {
+				ID: "n_jira", Type: ir.TypeIntegration, Title: "Jira",
+				Integration: &ir.Integration{
+					ConnectionID: "conn_jira",
+					Params:       map[string]string{"project_key": "OPS", "issue_type": "Task", "thread_comments": "1"},
+				},
+			},
+		},
+	}
+
+	followUpCalls := 0
+	res := mustTrace(t, w, Email{
+		Subject:        "Automatic reply: Out of Office: Re: Server down",
+		ConversationID: "conv-ooo-1",
+		ReplyTargetIDs: []string{"<root-ooo@example.com>"},
+	}, Deps{
+		JiraThreadFollowUp: func(context.Context, string, []string) ([]string, error) {
+			followUpCalls++
+			return []string{"n_jira"}, nil
+		},
+	})
+
+	if res.Effects.Placement != ir.PlacementArchive {
+		t.Fatalf("higher-priority OOO rule bypassed: Placement=%s, want archive", res.Effects.Placement)
+	}
+	if len(res.Effects.Integrations) != 0 {
+		t.Fatalf("expected 0 integrations when higher-priority rule matched, got %+v", res.Effects.Integrations)
+	}
+	if followUpCalls != 0 {
+		t.Fatalf("JiraThreadFollowUp called %d times despite higher-priority rule matching first, want 0", followUpCalls)
+	}
+}
+
+func TestKnownThreadJiraFollowUpPreventsDuplicatesAndRespectsMaxIntegrationsPerPath(t *testing.T) {
+	t.Run("does_not_duplicate_already_planned_or_repeated_node_ids", func(t *testing.T) {
+		w := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "a_and",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"a_and": {
+					ID: "a_and", Type: ir.TypeAnd, Title: "Direct + KnownThread",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b1", Label: "Direct Jira", NextID: "n_jira_1"},
+						{ID: "b2", Label: "Known Thread", NextID: "r_known"},
+					}},
+				},
+				"n_jira_1": {
+					ID: "n_jira_1", Type: ir.TypeIntegration, Title: "Jira 1",
+					Integration: &ir.Integration{
+						ConnectionID: "conn_jira",
+						Params:       map[string]string{"project_key": "OPS", "issue_type": "Task", "thread_comments": "1"},
+					},
+				},
+				"n_jira_2": {
+					ID: "n_jira_2", Type: ir.TypeIntegration, Title: "Jira 2",
+					Integration: &ir.Integration{
+						ConnectionID: "conn_jira",
+						Params:       map[string]string{"project_key": "OPS", "issue_type": "Bug", "thread_comments": "1"},
+					},
+				},
+				"r_known": {
+					ID: "r_known", Type: ir.TypeRule, Title: "Known thread",
+					Rule: &ir.Rule{Field: ir.FieldKnownThread, YesNextID: ""},
+				},
+			},
+		}
+
+		res := mustTrace(t, w, Email{
+			ConversationID: "conv-dedup",
+			ReplyTargetIDs: []string{"<dup@example.com>"},
+		}, Deps{
+			JiraThreadFollowUp: func(context.Context, string, []string) ([]string, error) {
+				return []string{"n_jira_1", "n_jira_2", "n_jira_2", "n_jira_1"}, nil
+			},
+		})
+		if len(res.Effects.Integrations) != 2 {
+			t.Fatalf("expected 2 unique integrations [n_jira_1, n_jira_2], got %+v", res.Effects.Integrations)
+		}
+		if res.Effects.Integrations[0].NodeID != "n_jira_1" || res.Effects.Integrations[1].NodeID != "n_jira_2" {
+			t.Fatalf("unexpected integration IDs: %+v", res.Effects.Integrations)
+		}
+	})
+
+	t.Run("caps_total_planned_integrations_at_MaxIntegrationsPerPath", func(t *testing.T) {
+		nodes := map[ir.NodeID]*ir.Node{
+			"r_known": {
+				ID: "r_known", Type: ir.TypeRule, Title: "Known thread",
+				Rule: &ir.Rule{Field: ir.FieldKnownThread, YesNextID: ""},
+			},
+		}
+		returnedIDs := make([]string, 0, ir.MaxIntegrationsPerPath+3)
+		for i := 1; i <= ir.MaxIntegrationsPerPath+3; i++ {
+			id := ir.NodeID("n_j" + string(rune('0'+i)))
+			nodes[id] = &ir.Node{
+				ID: id, Type: ir.TypeIntegration, Title: "Jira " + string(id),
+				Integration: &ir.Integration{
+					ConnectionID: "conn_jira",
+					Params:       map[string]string{"project_key": "OPS", "issue_type": "Task", "thread_comments": "1"},
+				},
+			}
+			returnedIDs = append(returnedIDs, string(id))
+		}
+		w := &ir.Workflow{IRVersion: ir.Version, RootID: "r_known", Nodes: nodes}
+
+		res := mustTrace(t, w, Email{
+			ConversationID: "conv-cap",
+			ReplyTargetIDs: []string{"<cap@example.com>"},
+		}, Deps{
+			JiraThreadFollowUp: func(context.Context, string, []string) ([]string, error) {
+				return returnedIDs, nil
+			},
+		})
+		if len(res.Effects.Integrations) != ir.MaxIntegrationsPerPath {
+			t.Fatalf("len(Integrations) = %d, want capped at ir.MaxIntegrationsPerPath (%d)", len(res.Effects.Integrations), ir.MaxIntegrationsPerPath)
+		}
+	})
+
+	t.Run("propagates_JiraThreadFollowUp_error", func(t *testing.T) {
+		w := singleRule(ir.FieldKnownThread, "")
+		w.Nodes["r"].Rule.YesNextID = ""
+		delete(w.Nodes, "yes")
+		boom := errors.New("thread link db error")
+		_, err := Trace(context.Background(), w, Email{
+			ConversationID: "conv-err",
+			ReplyTargetIDs: []string{"<err@example.com>"},
+		}, Deps{
+			JiraThreadFollowUp: func(context.Context, string, []string) ([]string, error) {
+				return nil, boom
+			},
+		})
+		if !errors.Is(err, boom) {
+			t.Fatalf("Trace err = %v, want %v", err, boom)
+		}
+	})
+
+	t.Run("closed_YesNextID_routes_to_YesNextID_without_auto_injecting_followThread_integrations", func(t *testing.T) {
+		w := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "r_known",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"r_known": {
+					ID: "r_known", Type: ir.TypeRule, Title: "Known thread wired",
+					Rule: &ir.Rule{Field: ir.FieldKnownThread, YesNextID: "a_custom", NoNextID: "a_keep"},
+				},
+				"a_custom": {
+					ID: "a_custom", Type: ir.TypeAction, Title: "Custom Archive",
+					Action: &ir.Action{Placement: ir.PlacementArchive},
+				},
+				"a_keep": {
+					ID: "a_keep", Type: ir.TypeAction, Title: "Keep Inbox",
+					Action: &ir.Action{Placement: ir.PlacementKeepInbox},
+				},
+				"n_jira": {
+					ID: "n_jira", Type: ir.TypeIntegration, Title: "Threaded Jira",
+					Integration: &ir.Integration{
+						ConnectionID: "conn_jira",
+						Params:       map[string]string{"project_key": "OPS", "issue_type": "Task", "thread_comments": "1"},
+					},
+				},
+			},
+		}
+
+		route := ThreadRoute{OriginNodeID: "a_prev", DestinationFolder: "Projects/Alpha", WorkflowVersionID: 5}
+		for _, hasRoute := range []bool{true, false} {
+			name := "without_folder_route"
+			if hasRoute {
+				name = "with_folder_route"
+			}
+			t.Run(name, func(t *testing.T) {
+				res := mustTrace(t, w, Email{
+					ConversationID: "conv-closed-yes",
+					ReplyTargetIDs: []string{"<closed-yes@example.com>"},
+				}, Deps{
+					KnownThread: func(context.Context, string) (ThreadRoute, bool, error) {
+						return route, hasRoute, nil
+					},
+					JiraThreadFollowUp: func(context.Context, string, []string) ([]string, error) {
+						return []string{"n_jira"}, nil
+					},
+				})
+				if hasRoute {
+					if res.Steps[0].BranchID != ir.BranchYes || len(res.Steps) < 2 || res.Steps[1].NodeID != "a_custom" {
+						t.Fatalf("with_folder_route: expected Yes -> a_custom, got steps=%+v", res.Steps)
+					}
+					if res.Effects.Placement != ir.PlacementArchive || res.Effects.FollowedThread != nil {
+						t.Fatalf("with_folder_route: closed YesNextID must route to a_custom (Archive) without followThread, got %+v", res.Effects)
+					}
+					if len(res.Effects.Integrations) != 0 {
+						t.Fatalf("with_folder_route: closed YesNextID must not auto-inject open-lane Jira follow-up integrations, got %+v", res.Effects.Integrations)
+					}
+					return
+				}
+				if res.Steps[0].BranchID != ir.BranchNo || len(res.Steps) < 2 || res.Steps[1].NodeID != "a_keep" {
+					t.Fatalf("without_folder_route: closed YesNextID must not match JiraThreadFollowUp and must route to NoNextID (a_keep), got steps=%+v", res.Steps)
+				}
+				if res.Effects.Placement != ir.PlacementKeepInbox || res.Effects.FollowedThread != nil {
+					t.Fatalf("without_folder_route: closed YesNextID must route to NoNextID (KeepInbox) without followThread, got %+v", res.Effects)
+				}
+				if len(res.Effects.Integrations) != 0 {
+					t.Fatalf("without_folder_route: closed YesNextID must not inject Jira follow-up integrations, got %+v", res.Effects.Integrations)
+				}
+			})
+		}
+	})
+}
+
+func TestKnownThreadFollowThreadMarksPlannedIntegrationFollowThread(t *testing.T) {
+	t.Run("distinguishes_follow_thread_from_direct_integration", func(t *testing.T) {
+		w := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "a_and",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"a_and": {
+					ID: "a_and", Type: ir.TypeAnd, Title: "Direct + KnownThread",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b1", Label: "Direct Jira", NextID: "n_jira_direct"},
+						{ID: "b2", Label: "Known Thread", NextID: "r_known"},
+					}},
+				},
+				"n_jira_direct": {
+					ID: "n_jira_direct", Type: ir.TypeIntegration, Title: "Direct Jira",
+					Integration: &ir.Integration{
+						ConnectionID: "conn_jira",
+						Params:       map[string]string{"project_key": "OPS", "issue_type": "Task", "thread_comments": "1"},
+					},
+				},
+				"n_jira_follow": {
+					ID: "n_jira_follow", Type: ir.TypeIntegration, Title: "Follow-up Jira",
+					Integration: &ir.Integration{
+						ConnectionID: "conn_jira",
+						Params:       map[string]string{"project_key": "OPS", "issue_type": "Bug", "thread_comments": "1"},
+					},
+				},
+				"r_known": {
+					ID: "r_known", Type: ir.TypeRule, Title: "Known thread",
+					Rule: &ir.Rule{Field: ir.FieldKnownThread, YesNextID: ""},
+				},
+			},
+		}
+
+		res := mustTrace(t, w, Email{
+			ConversationID: "conv-ft-mark",
+			ReplyTargetIDs: []string{"<root-ft@example.com>"},
+		}, Deps{
+			JiraThreadFollowUp: func(context.Context, string, []string) ([]string, error) {
+				return []string{"n_jira_follow"}, nil
+			},
+		})
+
+		if len(res.Effects.Integrations) != 2 {
+			t.Fatalf("expected 2 PlannedIntegrations, got %+v", res.Effects.Integrations)
+		}
+		byID := make(map[ir.NodeID]PlannedIntegration, 2)
+		for _, pi := range res.Effects.Integrations {
+			byID[pi.NodeID] = pi
+		}
+		direct, ok := byID["n_jira_direct"]
+		if !ok {
+			t.Fatalf("missing n_jira_direct in %+v", res.Effects.Integrations)
+		}
+		if direct.FollowThread {
+			t.Fatalf("directly-reached integration n_jira_direct has FollowThread=true, want false: %+v", direct)
+		}
+		follow, ok := byID["n_jira_follow"]
+		if !ok {
+			t.Fatalf("missing n_jira_follow in %+v", res.Effects.Integrations)
+		}
+		if !follow.FollowThread {
+			t.Fatalf("followThread-produced integration n_jira_follow has FollowThread=false, want true: %+v", follow)
+		}
+	})
+
+	t.Run("standalone_open_known_thread_sets_true_and_no_lane_direct_sets_false", func(t *testing.T) {
+		w := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "r_known",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"r_known": {
+					ID: "r_known", Type: ir.TypeRule, Title: "Known thread",
+					Rule: &ir.Rule{Field: ir.FieldKnownThread, YesNextID: "", NoNextID: "n_jira"},
+				},
+				"n_jira": {
+					ID: "n_jira", Type: ir.TypeIntegration, Title: "Threaded Jira",
+					Integration: &ir.Integration{
+						ConnectionID: "conn_jira",
+						Params:       map[string]string{"project_key": "OPS", "issue_type": "Task", "thread_comments": "1"},
+					},
+				},
+			},
+		}
+
+		resFollow := mustTrace(t, w, Email{
+			ConversationID: "conv-ft-standalone",
+			ReplyTargetIDs: []string{"<root-standalone@example.com>"},
+		}, Deps{
+			JiraThreadFollowUp: func(context.Context, string, []string) ([]string, error) {
+				return []string{"n_jira"}, nil
+			},
+		})
+		if len(resFollow.Effects.Integrations) != 1 || !resFollow.Effects.Integrations[0].FollowThread {
+			t.Fatalf("followThread PlannedIntegration = %+v, want 1 item with FollowThread=true", resFollow.Effects.Integrations)
+		}
+
+		resDirect := mustTrace(t, w, Email{
+			ConversationID: "conv-ft-direct",
+		}, Deps{
+			JiraThreadFollowUp: func(context.Context, string, []string) ([]string, error) {
+				return nil, nil
+			},
+		})
+		if len(resDirect.Effects.Integrations) != 1 || resDirect.Effects.Integrations[0].FollowThread {
+			t.Fatalf("direct No-lane PlannedIntegration = %+v, want 1 item with FollowThread=false", resDirect.Effects.Integrations)
+		}
+	})
+}

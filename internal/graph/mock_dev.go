@@ -19,6 +19,7 @@ type mockMessage struct {
 	summary     MessageSummary
 	contentType string
 	body        string
+	uniqueBody  string
 	updatedSeq  uint64
 }
 
@@ -162,6 +163,10 @@ func (m *MockMailClient) SeedFolder(mailboxID string, f Folder) Folder {
 }
 
 func (m *MockMailClient) SeedMessage(mailboxID string, msg MessageSummary, contentType, body string) MessageSummary {
+	return m.SeedMessageWithUniqueBody(mailboxID, msg, contentType, body, "")
+}
+
+func (m *MockMailClient) SeedMessageWithUniqueBody(mailboxID string, msg MessageSummary, contentType, body, uniqueBody string) MessageSummary {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -193,6 +198,7 @@ func (m *MockMailClient) SeedMessage(mailboxID string, msg MessageSummary, conte
 		summary:     cloned,
 		contentType: contentType,
 		body:        body,
+		uniqueBody:  uniqueBody,
 		updatedSeq:  mb.seq,
 	}
 	delete(mb.removedAtSeq, cloned.ID)
@@ -544,6 +550,50 @@ func (m *MockMailClient) GetBodyPlainText(ctx context.Context, mailboxID, messag
 		return extractPlainTextFromText(limited, MaxBodyRunes), nil
 	}
 	return ExtractPlainTextFromHTML(limited, MaxBodyRunes), nil
+}
+
+func (m *MockMailClient) GetMessageBody(ctx context.Context, mailboxID, messageID string, maxRunes int, uniqueOnly bool) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if maxRunes <= 0 {
+		maxRunes = MaxBodyRunes
+	}
+	m.mu.RLock()
+	_, mb, err := m.checkMailboxAccessLocked(mailboxID)
+	if err != nil {
+		m.mu.RUnlock()
+		return "", err
+	}
+	msg, ok := mb.messages[strings.TrimSpace(messageID)]
+	if !ok {
+		m.mu.RUnlock()
+		return "", &GraphError{
+			Method: http.MethodGet,
+			Path:   "/v1.0/users/" + sanitizeIdentifier(mailboxID) + "/messages/" + sanitizeIdentifier(messageID),
+			Status: http.StatusNotFound,
+			Code:   "ErrorItemNotFound",
+		}
+	}
+	ct := msg.contentType
+	body := msg.body
+	uniqueBody := msg.uniqueBody
+	m.mu.RUnlock()
+
+	extract := func(raw string) string {
+		limited := io.LimitReader(strings.NewReader(raw), MaxRawBodyBytes)
+		if strings.EqualFold(strings.TrimSpace(ct), "text") {
+			return extractPlainTextFromText(limited, maxRunes)
+		}
+		return ExtractPlainTextPreserveParagraphs(limited, maxRunes)
+	}
+
+	if uniqueOnly && uniqueBody != "" {
+		if text := extract(uniqueBody); strings.TrimSpace(text) != "" {
+			return text, nil
+		}
+	}
+	return extract(body), nil
 }
 
 func (m *MockMailClient) GetWebLink(ctx context.Context, mailboxID, messageID string) (string, error) {

@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2515,4 +2516,617 @@ func TestCertAuthenticatorValidityGapDetection(t *testing.T) {
 			t.Fatalf("expected negative days and CertAlertExpired when cert is not yet valid, got (%d, %s)", days, lvl)
 		}
 	})
+}
+
+func TestGetMessageBodyFullAndAboveMaxBodyRunes(t *testing.T) {
+	t.Parallel()
+
+	// 11,000 multi-byte runes (> 10,000 and >> MaxBodyRunes=4000).
+	longChunk := strings.Repeat("אb", 5500)
+	longHTML := "<p>Header paragraph</p><p>" + longChunk + "</p>"
+	longText := "Reply from <alice@example.com>\n\n" + longChunk
+
+	var observedSelects []string
+	var mu sync.Mutex
+	var httpHits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits.Add(1)
+		if r.Header.Get("Prefer") != ImmutableIDPreferHeader {
+			t.Errorf("GetMessageBody missing Prefer=%q, got %q", ImmutableIDPreferHeader, r.Header.Get("Prefer"))
+		}
+		mu.Lock()
+		observedSelects = append(observedSelects, r.URL.Query().Get("$select"))
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1.0/users/u1/messages/msg-html-long":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "msg-html-long",
+				"body": map[string]string{
+					"contentType": "html",
+					"content":     longHTML,
+				},
+			})
+		case "/v1.0/users/u1/messages/msg-text-long":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "msg-text-long",
+				"body": map[string]string{
+					"contentType": "text",
+					"content":     longText,
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var mc MailClient = newTestClient(t, srv, nil)
+	ctx := context.Background()
+
+	gotHTML, err := mc.GetMessageBody(ctx, "u1", "msg-html-long", 10000, false)
+	if err != nil {
+		t.Fatalf("GetMessageBody(html, 10000, false): %v", err)
+	}
+	if !utf8.ValidString(gotHTML) {
+		t.Fatal("GetMessageBody returned invalid UTF-8")
+	}
+	if rc := utf8.RuneCountInString(gotHTML); rc != 10000 {
+		t.Fatalf("GetMessageBody(html, 10000, false) rune count = %d, want 10000 (must not truncate at MaxBodyRunes=%d)", rc, MaxBodyRunes)
+	}
+	if !strings.HasPrefix(gotHTML, "Header paragraph\n\nאb") {
+		t.Fatalf("unexpected prefix: %q", gotHTML[:min(len(gotHTML), 60)])
+	}
+
+	gotText, err := mc.GetMessageBody(ctx, "u1", "msg-text-long", 10000, false)
+	if err != nil {
+		t.Fatalf("GetMessageBody(text, 10000, false): %v", err)
+	}
+	if rc := utf8.RuneCountInString(gotText); rc != 10000 {
+		t.Fatalf("GetMessageBody(text, 10000, false) rune count = %d, want 10000", rc)
+	}
+	if !strings.Contains(gotText, "<alice@example.com>") {
+		t.Fatalf("plain-text mode stripped email brackets: %q", gotText[:min(len(gotText), 60)])
+	}
+
+	// GetBodyPlainText remains capped at MaxBodyRunes (4000) on the exact same long message.
+	gotCapped, err := mc.GetBodyPlainText(ctx, "u1", "msg-html-long")
+	if err != nil {
+		t.Fatalf("GetBodyPlainText: %v", err)
+	}
+	if rc := utf8.RuneCountInString(gotCapped); rc != MaxBodyRunes {
+		t.Fatalf("GetBodyPlainText rune count = %d, want %d", rc, MaxBodyRunes)
+	}
+
+	mu.Lock()
+	for _, sel := range observedSelects {
+		if sel != "id,body" {
+			t.Errorf("observed $select = %q, want id,body", sel)
+		}
+	}
+	mu.Unlock()
+
+	if fp := DeltaSelectFingerprint(); fp != "928b88fb6f3e6eef" {
+		t.Fatalf("DeltaSelectFingerprint() = %q, want 928b88fb6f3e6eef", fp)
+	}
+
+	// Invalid identifiers must be rejected before issuing HTTP calls.
+	before := httpHits.Load()
+	if _, err := mc.GetMessageBody(ctx, "", "msg-html-long", 1000, false); err == nil {
+		t.Fatal("expected error for empty mailboxID")
+	}
+	if _, err := mc.GetMessageBody(ctx, "u1", "", 1000, false); err == nil {
+		t.Fatal("expected error for empty messageID")
+	}
+	if _, err := mc.GetMessageBody(ctx, "u1/evil", "msg-html-long", 1000, false); err == nil {
+		t.Fatal("expected error for path-traversal mailboxID")
+	}
+	if httpHits.Load() != before {
+		t.Fatalf("expected 0 HTTP hits for invalid identifiers, got %d", httpHits.Load()-before)
+	}
+}
+
+func TestGetMessageBodyUniqueOnlyAndFallback(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unique_only_uses_separate_uniqueBody_select_without_body", func(t *testing.T) {
+		var selects []string
+		var mu sync.Mutex
+		longReply := strings.Repeat("R", 6000)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Prefer") != ImmutableIDPreferHeader {
+				t.Errorf("missing Prefer=%q, got %q", ImmutableIDPreferHeader, r.Header.Get("Prefer"))
+			}
+			sel := r.URL.Query().Get("$select")
+			mu.Lock()
+			selects = append(selects, sel)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "msg-uniq",
+				"uniqueBody": map[string]string{
+					"contentType": "html",
+					"content":     "<p>Latest reply</p><p>" + longReply + "</p>",
+				},
+			})
+		}))
+		defer srv.Close()
+
+		c := newTestClient(t, srv, nil)
+		got, err := c.GetMessageBody(context.Background(), "u1", "msg-uniq", 5500, true)
+		if err != nil {
+			t.Fatalf("GetMessageBody(uniqueOnly=true): %v", err)
+		}
+		if rc := utf8.RuneCountInString(got); rc != 5500 {
+			t.Fatalf("rune count = %d, want 5500", rc)
+		}
+		if !strings.HasPrefix(got, "Latest reply\n\nRRR") {
+			t.Fatalf("unexpected prefix: %q", got[:min(len(got), 40)])
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !slices.Equal(selects, []string{"id,uniqueBody"}) {
+			t.Fatalf("uniqueOnly=true requests $select = %v, want [id,uniqueBody] (must not combine body or issue fallback)", selects)
+		}
+	})
+
+	emptyUniqueCases := []struct {
+		name        string
+		contentType string
+		content     string
+	}{
+		{"empty_string", "html", ""},
+		{"whitespace_text", "text", "   \r\n\t  "},
+		{"empty_html_blocks", "html", "<html><body><p>   </p><div>\t\n</div></body></html>"},
+	}
+
+	for _, tc := range emptyUniqueCases {
+		t.Run("fallback_to_body_when_uniqueBody_"+tc.name, func(t *testing.T) {
+			var selects []string
+			var mu sync.Mutex
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Prefer") != ImmutableIDPreferHeader {
+					t.Errorf("missing Prefer=%q, got %q", ImmutableIDPreferHeader, r.Header.Get("Prefer"))
+				}
+				sel := r.URL.Query().Get("$select")
+				mu.Lock()
+				selects = append(selects, sel)
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				switch sel {
+				case "id,uniqueBody":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id": "msg-fb",
+						"uniqueBody": map[string]string{
+							"contentType": tc.contentType,
+							"content":     tc.content,
+						},
+					})
+				case "id,body":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id": "msg-fb",
+						"body": map[string]string{
+							"contentType": "html",
+							"content":     "<p>Fallback body content</p><p>Second paragraph</p>",
+						},
+					})
+				default:
+					t.Errorf("unexpected $select=%q", sel)
+					http.Error(w, "bad select", http.StatusBadRequest)
+				}
+			}))
+			defer srv.Close()
+
+			c := newTestClient(t, srv, nil)
+			got, err := c.GetMessageBody(context.Background(), "u1", "msg-fb", 8000, true)
+			if err != nil {
+				t.Fatalf("GetMessageBody fallback(%s): %v", tc.name, err)
+			}
+			if got != "Fallback body content\n\nSecond paragraph" {
+				t.Fatalf("fallback body = %q, want %q", got, "Fallback body content\n\nSecond paragraph")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(selects, []string{"id,uniqueBody", "id,body"}) {
+				t.Fatalf("requests $select = %v, want [id,uniqueBody id,body]", selects)
+			}
+		})
+	}
+}
+
+func TestGetMessageBodyTruncationSalvageForBodyAndUniqueBody(t *testing.T) {
+	t.Parallel()
+
+	// Exceeds MaxRawBodyBytes (2 MiB) so io.LimitReader cuts JSON mid-string.
+	hugePadding := strings.Repeat("<span>A</span>", 200_000) // ~2.8 MiB
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("$select") {
+		case "id,body":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "msg-huge",
+				"body": map[string]string{
+					"contentType": "html",
+					"content":     "<p>BodyStart</p><p>" + hugePadding + "</p>",
+				},
+			})
+		case "id,uniqueBody":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "msg-huge",
+				"uniqueBody": map[string]string{
+					"contentType": "html",
+					"content":     "<p>UniqueStart</p><p>" + hugePadding + "</p>",
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, nil)
+	ctx := context.Background()
+
+	gotBody, err := c.GetMessageBody(ctx, "u1", "msg-huge", 6000, false)
+	if err != nil {
+		t.Fatalf("GetMessageBody(uniqueOnly=false, >2MiB): %v", err)
+	}
+	if !strings.HasPrefix(gotBody, "BodyStart\n\nAAA") || utf8.RuneCountInString(gotBody) != 6000 {
+		t.Fatalf("truncated body salvage: runes=%d prefix=%q", utf8.RuneCountInString(gotBody), gotBody[:min(len(gotBody), 40)])
+	}
+
+	gotUnique, err := c.GetMessageBody(ctx, "u1", "msg-huge", 6000, true)
+	if err != nil {
+		t.Fatalf("GetMessageBody(uniqueOnly=true, >2MiB): %v", err)
+	}
+	if !strings.HasPrefix(gotUnique, "UniqueStart\n\nAAA") || utf8.RuneCountInString(gotUnique) != 6000 {
+		t.Fatalf("truncated uniqueBody salvage: runes=%d prefix=%q", utf8.RuneCountInString(gotUnique), gotUnique[:min(len(gotUnique), 40)])
+	}
+}
+
+func TestExtractPlainTextPreserveParagraphsAndLinks(t *testing.T) {
+	t.Parallel()
+
+	t.Run("emits_double_newline_between_block_elements", func(t *testing.T) {
+		input := `<html><head><title>Hidden</title><style>.x{display:none}</style><script>evil()</script></head>
+			<body>
+				<p>First paragraph</p>
+				<p>Second paragraph</p>
+				<div>Third block</div>
+				<blockquote>Quoted note</blockquote>
+			</body></html>`
+		got := ExtractPlainTextPreserveParagraphs(strings.NewReader(input), 1000)
+		want := "First paragraph\n\nSecond paragraph\n\nThird block\n\nQuoted note"
+		if got != want {
+			t.Fatalf("ExtractPlainTextPreserveParagraphs =\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("retains_https_href_and_strips_unsafe_schemes", func(t *testing.T) {
+		input := `<p>See <a href="https://example.com/doc?id=42">click</a> for details.</p>
+			<p>Ignore <a href="javascript:alert(1)">jslink</a> and <a href="data:text/html,<b>bad</b>">datalink</a>.</p>`
+		got := ExtractPlainTextPreserveParagraphs(strings.NewReader(input), 1000)
+		if !strings.Contains(got, "https://example.com/doc?id=42") {
+			t.Fatalf("expected https href preserved in output, got %q", got)
+		}
+		if !strings.Contains(got, "click") {
+			t.Fatalf("expected anchor text preserved, got %q", got)
+		}
+		for _, forbidden := range []string{"javascript:", "alert(1)", "data:text/html", "<b>bad</b>"} {
+			if strings.Contains(strings.ToLower(got), strings.ToLower(forbidden)) {
+				t.Fatalf("unsafe href token %q leaked into output: %q", forbidden, got)
+			}
+		}
+	})
+
+	t.Run("collapses_source_crlf_wraps_in_p_while_preserving_pre_br_and_paragraphs", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			input string
+			want  string
+		}{
+			{
+				name:  "crlf_wrap_in_p_collapses_to_space",
+				input: "<p>line one\r\nline two</p>",
+				want:  "line one line two",
+			},
+			{
+				name:  "pre_preserves_line_breaks",
+				input: "<pre>a\nb</pre>",
+				want:  "a\nb",
+			},
+			{
+				name:  "br_preserves_line_breaks",
+				input: "<p>first<br>second</p>",
+				want:  "first\nsecond",
+			},
+			{
+				name:  "paragraphs_preserve_double_newline",
+				input: "<p>first</p><p>second</p>",
+				want:  "first\n\nsecond",
+			},
+			{
+				name:  "combined_wrap_br_paragraphs_and_pre",
+				input: "<p>line one\r\nline two<br>after br</p><p>second para</p><pre>a\nb</pre>",
+				want:  "line one line two\nafter br\n\nsecond para\n\na\nb",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := ExtractPlainTextPreserveParagraphs(strings.NewReader(tc.input), 1000)
+				if got != tc.want {
+					t.Fatalf("ExtractPlainTextPreserveParagraphs(%q) =\n%q\nwant:\n%q", tc.input, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects_userinfo_https_href_and_avoids_double_unescaping_amp", func(t *testing.T) {
+		userinfoHTML := `<p>Sign in <a href="https://okta.nucleix.com@attacker.example/login">here</a>.</p>`
+		gotUserinfo := ExtractPlainTextPreserveParagraphs(strings.NewReader(userinfoHTML), 1000)
+		if !strings.Contains(gotUserinfo, "here") {
+			t.Fatalf("expected anchor text preserved, got %q", gotUserinfo)
+		}
+		if strings.Contains(gotUserinfo, "attacker.example") || strings.Contains(gotUserinfo, "okta.nucleix.com@") {
+			t.Fatalf("userinfo HTTPS href must not be retained in output: %q", gotUserinfo)
+		}
+
+		entityHTML := `<p>Valid <a href="https://example.com/?a=1&amp;b=2">one</a>, literal <a href="https://example.com/?a=1&amp;amp;b=2">two</a>, copy <a href="https://example.com/?a=1&amp;copy=2">three</a>.</p>`
+		gotEntity := ExtractPlainTextPreserveParagraphs(strings.NewReader(entityHTML), 1000)
+		if !strings.Contains(gotEntity, "https://example.com/?a=1&b=2") {
+			t.Fatalf("valid single-escaped &amp; query href missing from output: %q", gotEntity)
+		}
+		if !strings.Contains(gotEntity, "https://example.com/?a=1&amp;b=2") {
+			t.Fatalf("href with literal &amp;amp; was double-unescaped: %q", gotEntity)
+		}
+		if !strings.Contains(gotEntity, "https://example.com/?a=1&copy=2") {
+			t.Fatalf("href with &amp;copy=2 was double-unescaped: %q", gotEntity)
+		}
+	})
+
+	t.Run("respects_maxRunes_and_utf8_boundaries", func(t *testing.T) {
+		if got := ExtractPlainTextPreserveParagraphs(strings.NewReader("<p>Hello</p>"), 0); got != "" {
+			t.Fatalf("maxRunes=0 got %q, want empty", got)
+		}
+		input := "<p>" + strings.Repeat("שלום🚀", 30) + "</p>"
+		got := ExtractPlainTextPreserveParagraphs(strings.NewReader(input), 25)
+		if !utf8.ValidString(got) {
+			t.Fatal("output contains invalid UTF-8")
+		}
+		if rc := utf8.RuneCountInString(got); rc > 25 || rc == 0 {
+			t.Fatalf("rune count = %d, want in (0, 25]", rc)
+		}
+	})
+}
+
+func TestReplyTargetIDs(t *testing.T) {
+	t.Parallel()
+
+	t.Run("returns_empty_when_absent", func(t *testing.T) {
+		msg := MessageSummary{
+			InternetMessageHeaders: []InternetMessageHeader{
+				{Name: "Message-ID", Value: "<self@example.com>"},
+				{Name: "Subject", Value: "Hello"},
+			},
+		}
+		if got := ReplyTargetIDs(msg); len(got) != 0 {
+			t.Fatalf("ReplyTargetIDs(absent) = %v, want empty", got)
+		}
+	})
+
+	t.Run("parses_single_in_reply_to_case_insensitively", func(t *testing.T) {
+		msg := MessageSummary{
+			InternetMessageHeaders: []InternetMessageHeader{
+				{Name: "in-reply-to", Value: "  <parent-1@example.com>  "},
+			},
+		}
+		want := []string{"<parent-1@example.com>"}
+		if got := ReplyTargetIDs(msg); !slices.Equal(got, want) {
+			t.Fatalf("ReplyTargetIDs = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("parses_folded_references_in_order_and_deduplicates", func(t *testing.T) {
+		msg := MessageSummary{
+			InternetMessageHeaders: []InternetMessageHeader{
+				{Name: "References", Value: "<root@example.com>\r\n\t<mid@example.com> <root@example.com> <leaf@example.com>"},
+			},
+		}
+		want := []string{"<root@example.com>", "<mid@example.com>", "<leaf@example.com>"}
+		if got := ReplyTargetIDs(msg); !slices.Equal(got, want) {
+			t.Fatalf("ReplyTargetIDs = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("combines_in_reply_to_and_references_deduplicated_ignoring_malformed", func(t *testing.T) {
+		msg := MessageSummary{
+			InternetMessageHeaders: []InternetMessageHeader{
+				{Name: "In-Reply-To", Value: "noise <a@example.com> <unclosed"},
+				{Name: "References", Value: "<a@example.com> garbage <b@example.com> <c@example.com>"},
+			},
+		}
+		want := []string{"<a@example.com>", "<b@example.com>", "<c@example.com>"}
+		if got := ReplyTargetIDs(msg); !slices.Equal(got, want) {
+			t.Fatalf("ReplyTargetIDs = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("caps_at_64_ids_and_skips_over_512_byte_ids", func(t *testing.T) {
+		var many []string
+		for i := 0; i < 80; i++ {
+			many = append(many, fmt.Sprintf("<id-%02d@example.com>", i))
+		}
+		msgCap := MessageSummary{
+			InternetMessageHeaders: []InternetMessageHeader{
+				{Name: "References", Value: strings.Join(many, " ")},
+			},
+		}
+		gotCap := ReplyTargetIDs(msgCap)
+		if len(gotCap) != 64 {
+			t.Fatalf("len(ReplyTargetIDs(80 ids)) = %d, want 64", len(gotCap))
+		}
+		if gotCap[0] != "<id-00@example.com>" || gotCap[63] != "<id-63@example.com>" {
+			t.Fatalf("ReplyTargetIDs cap endpoints = (%q, %q), want (<id-00@example.com>, <id-63@example.com>)", gotCap[0], gotCap[63])
+		}
+
+		oversized := "<" + strings.Repeat("a", 505) + "@example.com>" // > 512 bytes
+		msgLong := MessageSummary{
+			InternetMessageHeaders: []InternetMessageHeader{
+				{Name: "References", Value: "<before@example.com> " + oversized + " <after@example.com>"},
+			},
+		}
+		wantLong := []string{"<before@example.com>", "<after@example.com>"}
+		if gotLong := ReplyTargetIDs(msgLong); !slices.Equal(gotLong, wantLong) {
+			t.Fatalf("ReplyTargetIDs(with >512-byte ID) = %v, want %v", gotLong, wantLong)
+		}
+	})
+}
+
+func TestIsAtlassianNotificationMessageIDPatterns(t *testing.T) {
+	t.Parallel()
+
+	positiveCases := []struct {
+		name string
+		msg  MessageSummary
+	}{
+		{
+			name: "internet_message_id_atlassian_jira_custom_from",
+			msg: MessageSummary{
+				From:              &Recipient{EmailAddress: EmailAddress{Address: "helpdesk@custom-corp.com"}},
+				InternetMessageID: "<JIRA.12345.1700000000000.1.1700000000001@Atlassian.JIRA>",
+			},
+		},
+		{
+			name: "internet_message_id_atlassian_jira_lowercase",
+			msg: MessageSummary{
+				From:              &Recipient{EmailAddress: EmailAddress{Address: "support@custom-corp.com"}},
+				InternetMessageID: "<jira.99@atlassian.jira>",
+			},
+		},
+		{
+			name: "internet_message_id_subdomain_atlassian_net",
+			msg: MessageSummary{
+				From:              &Recipient{EmailAddress: EmailAddress{Address: "tickets@custom-corp.com"}},
+				InternetMessageID: "<notif-42@acme.atlassian.net>",
+			},
+		},
+		{
+			name: "internet_message_id_nested_subdomain_atlassian_net_upper",
+			msg: MessageSummary{
+				From:              &Recipient{EmailAddress: EmailAddress{Address: "tickets@custom-corp.com"}},
+				InternetMessageID: "<notif-43@MAIL.ACME.ATLASSIAN.NET>",
+			},
+		},
+		{
+			name: "internet_message_id_subdomain_atlassian_com",
+			msg: MessageSummary{
+				From:              &Recipient{EmailAddress: EmailAddress{Address: "tickets@custom-corp.com"}},
+				InternetMessageID: "<notif-44@mailer.atlassian.com>",
+			},
+		},
+		{
+			name: "message_id_header_atlassian_jira",
+			msg: MessageSummary{
+				From: &Recipient{EmailAddress: EmailAddress{Address: "tickets@custom-corp.com"}},
+				InternetMessageHeaders: []InternetMessageHeader{
+					{Name: "Message-ID", Value: "<JIRA.555@Atlassian.JIRA>"},
+				},
+			},
+		},
+		{
+			name: "message_id_header_lowercase_atlassian_net",
+			msg: MessageSummary{
+				From: &Recipient{EmailAddress: EmailAddress{Address: "tickets@custom-corp.com"}},
+				InternetMessageHeaders: []InternetMessageHeader{
+					{Name: "message-id", Value: "<abc@company.atlassian.net>"},
+				},
+			},
+		},
+	}
+
+	for _, tc := range positiveCases {
+		t.Run("match_"+tc.name, func(t *testing.T) {
+			reason, ok := IsAtlassianNotification(tc.msg)
+			if !ok || reason != "atlassian-message-id" {
+				t.Fatalf("IsAtlassianNotification(%s) = (%q, %v), want (%q, true)", tc.name, reason, ok, "atlassian-message-id")
+			}
+		})
+	}
+
+	negativeCases := []struct {
+		name string
+		msg  MessageSummary
+	}{
+		{
+			name: "lookalike_evil_atlassian_net",
+			msg: MessageSummary{
+				From:              &Recipient{EmailAddress: EmailAddress{Address: "user@example.com"}},
+				InternetMessageID: "<abc@evil-atlassian.net>",
+			},
+		},
+		{
+			name: "lookalike_atlassian_net_suffix_spoof",
+			msg: MessageSummary{
+				From:              &Recipient{EmailAddress: EmailAddress{Address: "user@example.com"}},
+				InternetMessageID: "<abc@atlassian.net.evil.com>",
+			},
+		},
+		{
+			name: "lookalike_fake_atlassian_com",
+			msg: MessageSummary{
+				From:              &Recipient{EmailAddress: EmailAddress{Address: "user@example.com"}},
+				InternetMessageID: "<abc@fake-atlassian.com>",
+			},
+		},
+		{
+			name: "lookalike_not_atlassian_jira",
+			msg: MessageSummary{
+				From:              &Recipient{EmailAddress: EmailAddress{Address: "user@example.com"}},
+				InternetMessageID: "<abc@notAtlassian.JIRA>",
+			},
+		},
+		{
+			name: "normal_mail",
+			msg: MessageSummary{
+				From:              &Recipient{EmailAddress: EmailAddress{Address: "alice@example.com"}},
+				InternetMessageID: "<msg-123@mail.gmail.com>",
+				Subject:           "Lunch?",
+			},
+		},
+		{
+			name: "normal_mail_with_mailchute_ref_in_body_preview",
+			msg: MessageSummary{
+				From:              &Recipient{EmailAddress: EmailAddress{Address: "alice@example.com"}},
+				InternetMessageID: "<msg-456@example.com>",
+				Subject:           "Re: VPN issue",
+				BodyPreview:       "Thanks for looking into this! mailchute-ref:del_0123456789abcdef0123456789abcdef",
+			},
+		},
+		{
+			name: "normal_user_reply_with_atlassian_id_only_in_in_reply_to_and_references",
+			msg: MessageSummary{
+				From:              &Recipient{EmailAddress: EmailAddress{Address: "alice@example.com"}},
+				InternetMessageID: "<user-reply-789@example.com>",
+				Subject:           "Re: [ITHELP-42] VPN issue",
+				InternetMessageHeaders: []InternetMessageHeader{
+					{Name: "In-Reply-To", Value: "<JIRA.123@Atlassian.JIRA>"},
+					{Name: "References", Value: "<JIRA.123@Atlassian.JIRA> <orig@example.com>"},
+				},
+			},
+		},
+	}
+
+	for _, tc := range negativeCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			reason, ok := IsAtlassianNotification(tc.msg)
+			if ok || reason != "" {
+				t.Fatalf("IsAtlassianNotification(%s) = (%q, %v), want (\"\", false)", tc.name, reason, ok)
+			}
+		})
+	}
 }

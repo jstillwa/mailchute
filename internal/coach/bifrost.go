@@ -540,8 +540,10 @@ func scrubWorkflowForCoach(wf *ir.Workflow) *ir.Workflow {
 		if n == nil || n.Type != ir.TypeIntegration || n.Integration == nil {
 			continue
 		}
+		n.Integration.ConnectionID = ""
 		n.Integration.TitleTemplate = ""
 		n.Integration.MessageTemplate = ""
+		n.Integration.IncludeBody = false
 		n.Integration.Params = nil
 	}
 	return cp

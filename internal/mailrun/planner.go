@@ -73,10 +73,16 @@ func (e *Executor) ProcessMessage(
 		}
 	}
 
+	var jiraThreadFollowUp engine.JiraThreadFollowUpLookup
+	if !e.disableThreadComments {
+		jiraThreadFollowUp = repo.ListThreadFollowUpNodes
+	}
+
 	em := graphMessageToEngineEmail(msg)
 	res, err := engine.Trace(ctx, wf, em, engine.Deps{
-		Now:             e.now(),
-		GALMemberLookup: e.db.IsGALMember,
+		Now:                e.now(),
+		GALMemberLookup:    e.db.IsGALMember,
+		JiraThreadFollowUp: jiraThreadFollowUp,
 		KnownThread: func(kCtx context.Context, conversationID string) (engine.ThreadRoute, bool, error) {
 			cr, kErr := repo.ConversationRoute(kCtx, conversationID)
 			if errors.Is(kErr, db.ErrNotFound) {
@@ -416,6 +422,7 @@ func graphMessageToEngineEmail(msg graph.MessageSummary) engine.Email {
 	return engine.Email{
 		ImmutableID:        msg.ID,
 		ConversationID:     msg.ConversationID,
+		ReplyTargetIDs:     graph.ReplyTargetIDs(msg),
 		FromAddress:        msg.FromAddress(),
 		FromName:           msg.FromName(),
 		To:                 to,
@@ -517,7 +524,10 @@ func isOutageError(err error) bool {
 		errors.Is(err, decider.ErrTransient) ||
 		errors.Is(err, decider.ErrAuth) ||
 		errors.Is(err, decider.ErrRedirectRefused) ||
-		errors.Is(err, graph.ErrAmbiguousOutcome) {
+		errors.Is(err, graph.ErrAmbiguousOutcome) ||
+		errors.Is(err, graph.ErrTransientTransport) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) {
 		return true
 	}
 	var ge *graph.GraphError

@@ -145,34 +145,35 @@ type loginVM struct {
 
 type boardVM struct {
 	pageChrome
-	BoardError            string
-	BoardWarn             string
-	BoardOK               string
-	ChuteError            string
-	ChuteOpen             bool
-	Templates             []ir.TemplateInfo
-	SelectedTemplate      string
-	DraftRevision         int64
-	HasUnpublishedChanges bool
-	ActiveVersion         *db.WorkflowVersion
-	PreviousVersion       *db.WorkflowVersion
-	CanUndo               bool
-	PublishWarnings       []publishWarningVM
-	DraftIssues           []string
-	ConnectionWarnings    []connectionWarningVM
-	Toast                 string
-	Assistant             assistantPanelVM
-	Root                  *treeNodeVM
-	Bins                  []binVM
-	Deck                  []deckItemVM
-	DeckSummary           string
-	SelectedEmailID       string
-	LastDrop              *dropTraceVM
-	ShownSteps            int
-	NextStep              int
-	AutoAnimate           bool
-	Inspector             *inspectorVM
-	ShowTutorial          bool
+	BoardError             string
+	BoardWarn              string
+	BoardOK                string
+	ChuteError             string
+	ChuteOpen              bool
+	Templates              []ir.TemplateInfo
+	SelectedTemplate       string
+	DraftRevision          int64
+	HasUnpublishedChanges  bool
+	ActiveVersion          *db.WorkflowVersion
+	PreviousVersion        *db.WorkflowVersion
+	CanUndo                bool
+	PublishWarnings        []publishWarningVM
+	DraftIssues            []string
+	ConnectionWarnings     []connectionWarningVM
+	Toast                  string
+	Assistant              assistantPanelVM
+	Root                   *treeNodeVM
+	Bins                   []binVM
+	Deck                   []deckItemVM
+	DeckSummary            string
+	SelectedEmailID        string
+	LastDrop               *dropTraceVM
+	ShownSteps             int
+	NextStep               int
+	AutoAnimate            bool
+	Inspector              *inspectorVM
+	ShowTutorial           bool
+	ThreadCommentsDisabled bool
 }
 
 type publishWarningVM struct {
@@ -252,6 +253,18 @@ type coachDiffVM struct {
 	Changes []coachDiffRow
 }
 
+type integrationBodyOptVM struct {
+	NodeID      string
+	AllowBody   bool
+	IncludeBody bool
+	OOB         bool
+}
+
+type jiraEditorResponseVM struct {
+	JiraEditor *jiraEditorVM
+	BodyOpt    *integrationBodyOptVM
+}
+
 type treeNodeVM struct {
 	Node                   *ir.Node
 	CSRFToken              string
@@ -270,7 +283,7 @@ type treeNodeVM struct {
 	IsAnd                  bool
 	IsIntegration          bool
 	IntegrationConnOptions []connOptionVM
-	IntegrationAllowBody   bool
+	BodyOpt                *integrationBodyOptVM
 	JiraEditor             *jiraEditorVM
 	StopBin                string
 	StopClass              string
@@ -608,7 +621,7 @@ func buildTreeVM(
 	gal db.GALSummary,
 	draftRev int64,
 	csrfToken string,
-	allowBody bool,
+	allowsBody func(providerID string) bool,
 	jiraEditor *jiraEditorVM,
 	conns ...db.IntegrationConnection,
 ) *treeNodeVM {
@@ -748,11 +761,24 @@ func buildTreeVM(
 			vm.KindLabel = "Integration"
 			vm.IsIntegration = true
 			vm.IntegrationConnOptions = connOpts
-			vm.IntegrationAllowBody = allowBody
+			var connProvider string
 			if n.Integration != nil {
-				vm.Summary = summarizeIntegrationNode(n, connByID[n.Integration.ConnectionID].Provider)
+				if c, ok := connByID[n.Integration.ConnectionID]; ok && c.Status != db.ConnDeleted {
+					connProvider = c.Provider
+				}
+				vm.Summary = summarizeIntegrationNode(n, connProvider)
 			}
+			providerAllowsBody := allowsBody != nil && connProvider != "" && allowsBody(connProvider)
 			if vm.IsOpen {
+				incBody := false
+				if n.Integration != nil && providerAllowsBody {
+					incBody = n.Integration.IncludeBody
+				}
+				vm.BodyOpt = &integrationBodyOptVM{
+					NodeID:      string(n.ID),
+					AllowBody:   providerAllowsBody,
+					IncludeBody: incBody,
+				}
 				if jiraEditor != nil && jiraEditor.NodeID == string(n.ID) {
 					vm.JiraEditor = jiraEditor
 				} else {

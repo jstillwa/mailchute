@@ -45,6 +45,7 @@ var (
 	ErrUnexpectedRedirect      = errors.New("graph: unexpected HTTP redirect refused")
 	ErrDeletedItemsDestination = errors.New("graph: destination folder is under Deleted Items")
 	ErrAmbiguousOutcome        = errors.New("graph: ambiguous outcome on non-idempotent request")
+	ErrTransientTransport      = errors.New("graph: transient transport failure")
 )
 
 type MailClient interface {
@@ -55,6 +56,7 @@ type MailClient interface {
 	DeltaInbox(ctx context.Context, mailboxID, deltaLink string) (DeltaResult, error)
 	GetMessage(ctx context.Context, mailboxID, messageID string) (MessageSummary, error)
 	GetBodyPlainText(ctx context.Context, mailboxID, messageID string) (string, error)
+	GetMessageBody(ctx context.Context, mailboxID, messageID string, maxRunes int, uniqueOnly bool) (string, error)
 	GetWebLink(ctx context.Context, mailboxID, messageID string) (string, error)
 	FindByInternetMessageID(ctx context.Context, mailboxID, internetMessageID string) ([]MessageSummary, error)
 	MoveMessage(ctx context.Context, mailboxID, messageID, destinationFolderID string) (MoveResult, error)
@@ -646,7 +648,7 @@ func (c *Client) doSingleAttempt(
 		if !retryAmbiguous {
 			return nil, 0, 0, false, fmt.Errorf("%w: %s %s transport failure", ErrAmbiguousOutcome, method, scrubbedPath)
 		}
-		return nil, 0, c.retryDelay(attempt, ""), true, fmt.Errorf("graph: %s %s transport failure", method, scrubbedPath)
+		return nil, 0, c.retryDelay(attempt, ""), true, fmt.Errorf("%w: %s %s transport failure", ErrTransientTransport, method, scrubbedPath)
 	}
 	defer resp.Body.Close()
 
@@ -689,7 +691,7 @@ func (c *Client) doSingleAttempt(
 			if !retryAmbiguous {
 				return nil, status, 0, false, fmt.Errorf("%w: %s %s read response failed", ErrAmbiguousOutcome, method, scrubbedPath)
 			}
-			return nil, status, c.retryDelay(attempt, ""), true, fmt.Errorf("graph: %s %s read response failed", method, scrubbedPath)
+			return nil, status, c.retryDelay(attempt, ""), true, fmt.Errorf("%w: %s %s read response failed", ErrTransientTransport, method, scrubbedPath)
 		}
 		return data, status, 0, false, nil
 	}
@@ -705,7 +707,7 @@ func (c *Client) doSingleAttempt(
 		if !retryAmbiguous {
 			return nil, status, 0, false, fmt.Errorf("%w: %s %s read response failed", ErrAmbiguousOutcome, method, scrubbedPath)
 		}
-		return nil, status, c.retryDelay(attempt, ""), true, fmt.Errorf("graph: %s %s read response failed", method, scrubbedPath)
+		return nil, status, c.retryDelay(attempt, ""), true, fmt.Errorf("%w: %s %s read response failed", ErrTransientTransport, method, scrubbedPath)
 	}
 	if int64(len(data)) > maxBytes {
 		return nil, status, 0, false, fmt.Errorf("graph: %s %s response exceeded %d-byte limit", method, scrubbedPath, maxBytes)

@@ -28,19 +28,22 @@ var _ LeaseWorker = (*integration.Dispatcher)(nil)
 type fakeGraph struct {
 	mu sync.Mutex
 
-	folders   []graph.Folder
-	messages  map[string]graph.MessageSummary
-	bodies    map[string]string
-	webLinks  map[string]string
-	deltaMsgs []graph.MessageSummary
-	deltaLink string
+	folders      []graph.Folder
+	messages     map[string]graph.MessageSummary
+	bodies       map[string]string
+	uniqueBodies map[string]string
+	webLinks     map[string]string
+	deltaMsgs    []graph.MessageSummary
+	deltaLink    string
 
-	moveCalls    []moveCall
-	patchCalls   []patchCall
-	createCalls  []string
-	bodyCalls    []string
-	webLinkCalls []string
-	deleteCalls  int // must always stay 0
+	moveCalls        []moveCall
+	patchCalls       []patchCall
+	createCalls      []string
+	bodyCalls        []string
+	plainBodyCalls   []string
+	messageBodyCalls []messageBodyCall
+	webLinkCalls     []string
+	deleteCalls      int // must always stay 0
 
 	rotateOnArchive        bool
 	ambiguousOnceAfterMove bool
@@ -73,6 +76,27 @@ type patchCall struct {
 	Patch     graph.MessagePatch
 }
 
+type messageBodyCall struct {
+	MailboxID  string
+	MessageID  string
+	MaxRunes   int
+	UniqueOnly bool
+}
+
+func truncateFakeRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
 func newFakeGraph() *fakeGraph {
 	return &fakeGraph{
 		folders: []graph.Folder{
@@ -81,10 +105,11 @@ func newFakeGraph() *fakeGraph {
 			{ID: "fld-archive", DisplayName: "Archive", Path: "Archive"},
 			{ID: "fld-deleted", DisplayName: "Deleted Items", Path: "Deleted Items", IsDeletedItemsRoot: true, IsUnderDeletedItems: true},
 		},
-		messages:  make(map[string]graph.MessageSummary),
-		bodies:    make(map[string]string),
-		webLinks:  make(map[string]string),
-		getMsgErr: make(map[string]error),
+		messages:     make(map[string]graph.MessageSummary),
+		bodies:       make(map[string]string),
+		uniqueBodies: make(map[string]string),
+		webLinks:     make(map[string]string),
+		getMsgErr:    make(map[string]error),
 	}
 }
 
@@ -153,10 +178,35 @@ func (f *fakeGraph) GetBodyPlainText(_ context.Context, _ string, msgID string) 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.bodyCalls = append(f.bodyCalls, msgID)
+	f.plainBodyCalls = append(f.plainBodyCalls, msgID)
 	if f.getBodyErr != nil {
 		return "", f.getBodyErr
 	}
-	return f.bodies[msgID], nil
+	return truncateFakeRunes(f.bodies[msgID], graph.MaxBodyRunes), nil
+}
+func (f *fakeGraph) GetMessageBody(_ context.Context, mailboxID, messageID string, maxRunes int, uniqueOnly bool) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.bodyCalls = append(f.bodyCalls, messageID)
+	f.messageBodyCalls = append(f.messageBodyCalls, messageBodyCall{
+		MailboxID:  mailboxID,
+		MessageID:  messageID,
+		MaxRunes:   maxRunes,
+		UniqueOnly: uniqueOnly,
+	})
+	if f.getBodyErr != nil {
+		return "", f.getBodyErr
+	}
+	text := f.bodies[messageID]
+	if uniqueOnly {
+		if u, ok := f.uniqueBodies[messageID]; ok {
+			text = u
+		}
+	}
+	if maxRunes > 0 {
+		return truncateFakeRunes(text, maxRunes), nil
+	}
+	return text, nil
 }
 func (f *fakeGraph) FindByInternetMessageID(_ context.Context, _ string, internetMsgID string) ([]graph.MessageSummary, error) {
 	f.mu.Lock()
@@ -1915,7 +1965,7 @@ func TestIntegrationMoveReusesWebLinkZeroBodyAndScrubsIntent(t *testing.T) {
 		DB:                   d,
 		Graph:                fg,
 		Keystore:             ks,
-		IntegrationAllowBody: true, // allowed globally, but node has IncludeBody=false
+		AllowsBody:           func(string) bool { return true }, // allowed globally, but node has IncludeBody=false
 		OnDeliveriesEnqueued: func() { enqueuedCallbacks.Add(1) },
 	})
 	if err != nil {
@@ -2072,7 +2122,7 @@ func TestIntegrationKeepInboxLazyGetWebLinkOnce(t *testing.T) {
 			DB:                   d,
 			Graph:                fg,
 			Keystore:             ks,
-			IntegrationAllowBody: true,
+			AllowsBody:           func(string) bool { return true },
 			OnDeliveriesEnqueued: func() { enqueued.Add(1) },
 		})
 		if err != nil {
@@ -2207,10 +2257,10 @@ func TestIntegrationBodyFetchGateAndSingleFetch(t *testing.T) {
 		}
 
 		exec, err := NewExecutor(ExecutorConfig{
-			DB:                   d,
-			Graph:                fg,
-			Keystore:             ks,
-			IntegrationAllowBody: true,
+			DB:         d,
+			Graph:      fg,
+			Keystore:   ks,
+			AllowsBody: func(string) bool { return true },
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -2301,10 +2351,10 @@ func TestIntegrationBodyFetchGateAndSingleFetch(t *testing.T) {
 		fg.bodies["msg-body-2"] = "CANARY_FORBIDDEN_BODY_8888"
 
 		exec, err := NewExecutor(ExecutorConfig{
-			DB:                   d,
-			Graph:                fg,
-			Keystore:             ks,
-			IntegrationAllowBody: false,
+			DB:         d,
+			Graph:      fg,
+			Keystore:   ks,
+			AllowsBody: nil,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -2366,7 +2416,7 @@ func TestIntegrationBodyFetchGateAndSingleFetch(t *testing.T) {
 		const canaryBody = "MIXED_NODE_CANARY_BODY"
 		fg := newFakeGraph()
 		fg.bodies["msg-mixed"] = canaryBody
-		exec, err := NewExecutor(ExecutorConfig{DB: d, Graph: fg, Keystore: ks, IntegrationAllowBody: true})
+		exec, err := NewExecutor(ExecutorConfig{DB: d, Graph: fg, Keystore: ks, AllowsBody: func(string) bool { return true }})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2441,7 +2491,7 @@ func TestIntegrationShadowModeZeroDeliveriesAndZeroGraphCalls(t *testing.T) {
 		DB:                   d,
 		Graph:                fg,
 		Keystore:             ks,
-		IntegrationAllowBody: true,
+		AllowsBody:           func(string) bool { return true },
 		OnDeliveriesEnqueued: func() { enqueued.Add(1) },
 	})
 	if err != nil {
@@ -4533,4 +4583,1221 @@ func TestRunnerResumableNextLinkChunkConvergenceAndHistoricalSkip(t *testing.T) 
 			t.Fatalf("expected non-advancing nextLink error, got %v", err)
 		}
 	})
+}
+
+func TestExecutorJiraIncludeBodyBypassesDeciderCachedBodyAndFetchesFull128K(t *testing.T) {
+	t.Parallel()
+
+	d := openTestDB(t)
+	ks := newTestKeystore(t)
+	ctx := context.Background()
+
+	user, ver, _ := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+		{
+			Provider:          "jira",
+			Name:              "Jira Full Body",
+			ConfigJSON:        []byte(`{"site_host":"nucleix.atlassian.net","origin":"https://nucleix.atlassian.net"}`),
+			SecretsCiphertext: []byte("enc-jira"),
+		},
+	}, func(connIDs []string) *ir.Workflow {
+		return &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "d_ai",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"d_ai": {
+					ID: "d_ai", Type: ir.TypeDecider, Title: "Is incident?",
+					Decider: &ir.Decider{
+						Mode:        ir.ModeYesNo,
+						Question:    "Is this an incident?",
+						YesCriteria: "Outage report",
+						NoCriteria:  "Normal email",
+						Threshold:   50,
+						YesNextID:   "n_jira",
+						NoNextID:    "n_keep",
+					},
+				},
+				"n_jira": {
+					ID: "n_jira", Type: ir.TypeIntegration, Title: "Create Jira Incident",
+					Integration: &ir.Integration{
+						ConnectionID:    connIDs[0],
+						TitleTemplate:   "{{subject}}",
+						MessageTemplate: "{{body_preview}}",
+						IncludeBody:     true,
+						Params:          map[string]string{"project_key": "OPS", "issue_type": "Task"},
+					},
+				},
+				"n_keep": {
+					ID: "n_keep", Type: ir.TypeAction, Title: "Keep Inbox",
+					Action: &ir.Action{Placement: ir.PlacementKeepInbox},
+				},
+			},
+		}
+	})
+
+	const tailMarker = "TAIL_MARKER_BEYOND_4000_RUNES_99182"
+	longBody := strings.Repeat("A", 5000) + tailMarker
+
+	fg := newFakeGraph()
+	fg.bodies["msg-long-ai-jira"] = longBody
+
+	var deciderSawBody string
+	fd := &fakeDecider{
+		fn: func(_ context.Context, req decider.Request) (decider.Response, error) {
+			deciderSawBody = req.Email.BodyPreview
+			return decider.Response{Probability: 0.95, Provider: "fake", Model: "fake-1"}, nil
+		},
+	}
+
+	exec, err := NewExecutor(ExecutorConfig{
+		DB:         d,
+		Graph:      fg,
+		Decider:    fd,
+		Keystore:   ks,
+		AllowsBody: func(providerID string) bool { return providerID == "jira" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	msg := graph.MessageSummary{
+		ID:                "msg-long-ai-jira",
+		ParentFolderID:    "fld-inbox",
+		InternetMessageID: "<long-ai-jira@example.com>",
+		ConversationID:    "conv-long-ai-jira",
+		Subject:           "Production outage details",
+		From:              &graph.Recipient{EmailAddress: graph.EmailAddress{Address: "ops@vendor.example"}},
+		BodyPreview:       "Short preview",
+		ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+	}
+	fg.messages[msg.ID] = msg
+
+	if err := exec.ProcessMessage(ctx, user, ver, msg, ProcessOptions{Source: "delta"}); err != nil {
+		t.Fatalf("ProcessMessage: %v", err)
+	}
+
+	if strings.Contains(deciderSawBody, tailMarker) {
+		t.Fatal("precondition failed: decider cachedBody should be capped at 4,000 runes")
+	}
+
+	var sawFull128K bool
+	for _, c := range fg.messageBodyCalls {
+		if c.MessageID == msg.ID && c.MaxRunes == 128000 && !c.UniqueOnly {
+			sawFull128K = true
+		}
+	}
+	if !sawFull128K {
+		t.Fatalf("expected GetMessageBody(msg, 128000, false) bypassing decider cachedBody, got calls: %+v", fg.messageBodyCalls)
+	}
+
+	dels := listAllUserDeliveries(t, d, user.ID)
+	if len(dels) != 1 {
+		t.Fatalf("expected 1 Jira delivery, got %d", len(dels))
+	}
+	pl := decryptDeliveryPayload(t, ks, dels[0])
+	if !pl.AllowBody || !strings.Contains(pl.Email.Body, tailMarker) {
+		t.Fatalf("Jira payload did not receive full >4,000-rune body (AllowBody=%v, body len=%d)", pl.AllowBody, len(pl.Email.Body))
+	}
+}
+
+func TestExecutorProviderScopedAllowsBodyFetchesForJiraAndStripsForSlack(t *testing.T) {
+	t.Parallel()
+
+	t.Run("jira_allowed_slack_denied", func(t *testing.T) {
+		d := openTestDB(t)
+		ks := newTestKeystore(t)
+		ctx := context.Background()
+
+		user, ver, _ := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+			{
+				Provider:          "jira",
+				Name:              "Ops Jira",
+				ConfigJSON:        []byte(`{"site_host":"nucleix.atlassian.net","origin":"https://nucleix.atlassian.net"}`),
+				SecretsCiphertext: []byte("enc-jira"),
+			},
+			{
+				Provider:          "slack",
+				Name:              "Ops Slack",
+				ConfigJSON:        []byte(`{"origin":"https://hooks.slack.com"}`),
+				SecretsCiphertext: []byte("enc-slack"),
+			},
+		}, func(connIDs []string) *ir.Workflow {
+			return &ir.Workflow{
+				IRVersion: ir.Version,
+				RootID:    "n_and",
+				Nodes: map[ir.NodeID]*ir.Node{
+					"n_and": {
+						ID: "n_and", Type: ir.TypeAnd, Title: "Jira + Slack",
+						And: &ir.And{Branches: []ir.AndBranch{
+							{ID: "b1", Label: "Jira", NextID: "n_jira"},
+							{ID: "b2", Label: "Slack", NextID: "n_slack"},
+						}},
+					},
+					"n_jira": {
+						ID: "n_jira", Type: ir.TypeIntegration, Title: "Jira",
+						Integration: &ir.Integration{
+							ConnectionID: connIDs[0],
+							IncludeBody:  true,
+							Params:       map[string]string{"project_key": "OPS", "issue_type": "Task"},
+						},
+					},
+					"n_slack": {
+						ID: "n_slack", Type: ir.TypeIntegration, Title: "Slack",
+						Integration: &ir.Integration{
+							ConnectionID:    connIDs[1],
+							MessageTemplate: "{{body}}",
+							IncludeBody:     true,
+						},
+					},
+				},
+			}
+		})
+
+		const fullBodyCanary = "FULL_BODY_ONLY_FOR_JIRA_CANARY_7766"
+		fg := newFakeGraph()
+		fg.bodies["msg-scoped-1"] = strings.Repeat("J", 4200) + fullBodyCanary
+
+		exec, err := NewExecutor(ExecutorConfig{
+			DB:         d,
+			Graph:      fg,
+			Keystore:   ks,
+			AllowsBody: func(providerID string) bool { return providerID == "jira" },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		msg := graph.MessageSummary{
+			ID:                "msg-scoped-1",
+			ParentFolderID:    "fld-inbox",
+			InternetMessageID: "<scoped-1@example.com>",
+			ConversationID:    "conv-scoped-1",
+			Subject:           "Scoped body policy",
+			From:              &graph.Recipient{EmailAddress: graph.EmailAddress{Address: "customer@example.com"}},
+			ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+		}
+		fg.messages[msg.ID] = msg
+
+		if err := exec.ProcessMessage(ctx, user, ver, msg, ProcessOptions{Source: "delta"}); err != nil {
+			t.Fatalf("ProcessMessage: %v", err)
+		}
+
+		dels := listAllUserDeliveries(t, d, user.ID)
+		if len(dels) != 2 {
+			t.Fatalf("expected 2 deliveries, got %d", len(dels))
+		}
+		for _, dl := range dels {
+			pl := decryptDeliveryPayload(t, ks, dl)
+			switch dl.NodeID {
+			case "n_jira":
+				if !pl.AllowBody || !strings.Contains(pl.Email.Body, fullBodyCanary) {
+					t.Fatalf("Jira delivery should receive full body: AllowBody=%v bodyLen=%d", pl.AllowBody, len(pl.Email.Body))
+				}
+			case "n_slack":
+				if pl.AllowBody || pl.Email.Body != "" {
+					t.Fatalf("Slack delivery must receive empty body when AllowsBody(\"slack\")=false: AllowBody=%v body=%q", pl.AllowBody, pl.Email.Body)
+				}
+			default:
+				t.Fatalf("unexpected delivery node %q", dl.NodeID)
+			}
+		}
+	})
+
+	t.Run("nil_AllowsBody_fails_closed_for_all_providers", func(t *testing.T) {
+		d := openTestDB(t)
+		ks := newTestKeystore(t)
+		ctx := context.Background()
+
+		user, ver, _ := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+			{
+				Provider:          "jira",
+				Name:              "Ops Jira",
+				ConfigJSON:        []byte(`{"site_host":"nucleix.atlassian.net","origin":"https://nucleix.atlassian.net"}`),
+				SecretsCiphertext: []byte("enc-jira"),
+			},
+		}, func(connIDs []string) *ir.Workflow {
+			return &ir.Workflow{
+				IRVersion: ir.Version,
+				RootID:    "n_jira",
+				Nodes: map[ir.NodeID]*ir.Node{
+					"n_jira": {
+						ID: "n_jira", Type: ir.TypeIntegration, Title: "Jira",
+						Integration: &ir.Integration{
+							ConnectionID: connIDs[0],
+							IncludeBody:  true,
+							Params:       map[string]string{"project_key": "OPS", "issue_type": "Task"},
+						},
+					},
+				},
+			}
+		})
+
+		fg := newFakeGraph()
+		fg.bodies["msg-nil-ab"] = "MUST_NOT_FETCH_WHEN_NIL"
+		exec, err := NewExecutor(ExecutorConfig{
+			DB:         d,
+			Graph:      fg,
+			Keystore:   ks,
+			AllowsBody: nil,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		msg := graph.MessageSummary{
+			ID:                "msg-nil-ab",
+			ParentFolderID:    "fld-inbox",
+			InternetMessageID: "<nil-ab@example.com>",
+			Subject:           "Nil AllowsBody",
+			ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+		}
+		fg.messages[msg.ID] = msg
+
+		if err := exec.ProcessMessage(ctx, user, ver, msg, ProcessOptions{Source: "delta"}); err != nil {
+			t.Fatalf("ProcessMessage: %v", err)
+		}
+		if len(fg.bodyCalls) != 0 || len(fg.messageBodyCalls) != 0 {
+			t.Fatalf("nil AllowsBody must fetch 0 bodies, got bodyCalls=%v msgBodyCalls=%+v", fg.bodyCalls, fg.messageBodyCalls)
+		}
+		dels := listAllUserDeliveries(t, d, user.ID)
+		if len(dels) != 1 {
+			t.Fatalf("expected 1 delivery, got %d", len(dels))
+		}
+		pl := decryptDeliveryPayload(t, ks, dels[0])
+		if pl.AllowBody || pl.Email.Body != "" {
+			t.Fatalf("nil AllowsBody must set AllowBody=false and empty Body: %+v", pl)
+		}
+	})
+}
+
+func TestExecutorSameSweepTwoEmailKnownThreadFollowUpPopulatesBodyAndUniqueBody(t *testing.T) {
+	t.Parallel()
+
+	d := openTestDB(t)
+	ks := newTestKeystore(t)
+	ctx := context.Background()
+
+	user, ver, _ := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+		{
+			Provider:          "jira",
+			Name:              "Threaded Jira",
+			ConfigJSON:        []byte(`{"site_host":"nucleix.atlassian.net","origin":"https://nucleix.atlassian.net"}`),
+			SecretsCiphertext: []byte("enc-jira"),
+		},
+	}, func(connIDs []string) *ir.Workflow {
+		return &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "r_known",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"r_known": {
+					ID: "r_known", Type: ir.TypeRule, Title: "Known thread",
+					Rule: &ir.Rule{Field: ir.FieldKnownThread, YesNextID: "", NoNextID: "r_outage"},
+				},
+				"r_outage": {
+					ID: "r_outage", Type: ir.TypeRule, Title: "Outage rule",
+					Rule: &ir.Rule{Field: ir.FieldSubjectContains, Value: "outage", YesNextID: "n_jira", NoNextID: "n_keep"},
+				},
+				"n_jira": {
+					ID: "n_jira", Type: ir.TypeIntegration, Title: "Create Threaded Ticket",
+					Integration: &ir.Integration{
+						ConnectionID:    connIDs[0],
+						TitleTemplate:   "{{subject}}",
+						MessageTemplate: "{{body_preview}}",
+						IncludeBody:     true,
+						Params:          map[string]string{"project_key": "OPS", "issue_type": "Task", "thread_comments": "1"},
+					},
+				},
+				"n_keep": {
+					ID: "n_keep", Type: ir.TypeAction, Title: "Keep Inbox",
+					Action: &ir.Action{Placement: ir.PlacementKeepInbox},
+				},
+			},
+		}
+	})
+
+	fg := newFakeGraph()
+	fg.bodies["msg-sweep-1"] = "Initial outage description."
+	fg.bodies["msg-sweep-2"] = "Here is the update.\n> Initial outage description."
+	fg.uniqueBodies["msg-sweep-2"] = "Here is the update."
+
+	exec, err := NewExecutor(ExecutorConfig{
+		DB:         d,
+		Graph:      fg,
+		Keystore:   ks,
+		AllowsBody: func(providerID string) bool { return providerID == "jira" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const convID = "conv-same-sweep-1"
+	after := time.Now().UTC().Add(time.Minute)
+
+	// Email #1 creates the initial threaded Jira delivery (no Dispatcher has run yet!).
+	msg1 := graph.MessageSummary{
+		ID:                "msg-sweep-1",
+		ParentFolderID:    "fld-inbox",
+		InternetMessageID: "<sweep-root-1@example.com>",
+		ConversationID:    convID,
+		Subject:           "Database outage in prod",
+		From:              &graph.Recipient{EmailAddress: graph.EmailAddress{Address: "alice@example.com"}},
+		BodyPreview:       "Initial outage description.",
+		ReceivedDateTime:  after,
+	}
+	fg.messages[msg1.ID] = msg1
+
+	// Email #2 arrives in the SAME sweep with In-Reply-To matching Email #1 and a subject that does NOT match "outage".
+	msg2 := graph.MessageSummary{
+		ID:                "msg-sweep-2",
+		ParentFolderID:    "fld-inbox",
+		InternetMessageID: "<sweep-reply-2@example.com>",
+		ConversationID:    convID,
+		Subject:           "Re: Follow-up details",
+		From:              &graph.Recipient{EmailAddress: graph.EmailAddress{Address: "bob@example.com"}},
+		BodyPreview:       "Here is the update.",
+		ReceivedDateTime:  after.Add(10 * time.Second),
+		InternetMessageHeaders: []graph.InternetMessageHeader{
+			{Name: "In-Reply-To", Value: "<sweep-root-1@example.com>"},
+		},
+	}
+	fg.messages[msg2.ID] = msg2
+
+	if err := exec.ProcessMessage(ctx, user, ver, msg1, ProcessOptions{Source: "delta"}); err != nil {
+		t.Fatalf("ProcessMessage(msg1): %v", err)
+	}
+	if err := exec.ProcessMessage(ctx, user, ver, msg2, ProcessOptions{Source: "delta"}); err != nil {
+		t.Fatalf("ProcessMessage(msg2): %v", err)
+	}
+
+	dels := listAllUserDeliveries(t, d, user.ID)
+	if len(dels) != 2 {
+		t.Fatalf("expected 2 deliveries across same-sweep root + reply, got %d (%+v)", len(dels), dels)
+	}
+
+	byMsg := make(map[string]db.IntegrationDelivery, 2)
+	for _, dl := range dels {
+		byMsg[dl.ImmutableMsgID] = dl
+	}
+
+	dl1 := byMsg["msg-sweep-1"]
+	if dl1.NodeID != "n_jira" || dl1.ConversationID != convID {
+		t.Fatalf("Email #1 delivery = node:%q conv:%q, want n_jira / %q", dl1.NodeID, dl1.ConversationID, convID)
+	}
+
+	dl2 := byMsg["msg-sweep-2"]
+	if dl2.NodeID != "n_jira" || dl2.ConversationID != convID {
+		t.Fatalf("Email #2 follow-up delivery = node:%q conv:%q, want n_jira / %q", dl2.NodeID, dl2.ConversationID, convID)
+	}
+
+	pl2 := decryptDeliveryPayload(t, ks, dl2)
+	if pl2.Email.ConversationID != convID || pl2.Email.InternetMessageID != "<sweep-reply-2@example.com>" {
+		t.Fatalf("Email #2 payload metadata = conv:%q imid:%q", pl2.Email.ConversationID, pl2.Email.InternetMessageID)
+	}
+	if pl2.Email.Body != "Here is the update.\n> Initial outage description." {
+		t.Fatalf("Email #2 payload.Email.Body = %q, want full body", pl2.Email.Body)
+	}
+	if pl2.Email.UniqueBody != "Here is the update." {
+		t.Fatalf("Email #2 payload.Email.UniqueBody = %q, want unique reply body", pl2.Email.UniqueBody)
+	}
+
+	var sawFull2, sawUnique2 bool
+	for _, c := range fg.messageBodyCalls {
+		if c.MessageID == "msg-sweep-2" && c.MaxRunes == 128000 && !c.UniqueOnly {
+			sawFull2 = true
+		}
+		if c.MessageID == "msg-sweep-2" && c.MaxRunes == 128000 && c.UniqueOnly {
+			sawUnique2 = true
+		}
+	}
+	if !sawFull2 || !sawUnique2 {
+		t.Fatalf("expected GetMessageBody(msg-sweep-2, 128000, false) AND (true), got %+v", fg.messageBodyCalls)
+	}
+}
+
+func TestExecutorNonThreadedJiraAndSlackStoreEmptyConversationIDOnDeliveries(t *testing.T) {
+	t.Parallel()
+
+	d, dbPath := openTestDBWithPath(t)
+	ro := openReadOnlySQL(t, dbPath)
+	ks := newTestKeystore(t)
+	ctx := context.Background()
+
+	user, ver, _ := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+		{
+			Provider:          "jira",
+			Name:              "Non-Threaded Jira",
+			ConfigJSON:        []byte(`{"site_host":"nucleix.atlassian.net","origin":"https://nucleix.atlassian.net"}`),
+			SecretsCiphertext: []byte("enc-jira"),
+		},
+		{
+			Provider:          "slack",
+			Name:              "Ops Slack",
+			ConfigJSON:        []byte(`{"origin":"https://hooks.slack.com"}`),
+			SecretsCiphertext: []byte("enc-slack"),
+		},
+	}, func(connIDs []string) *ir.Workflow {
+		return &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "n_and",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"n_and": {
+					ID: "n_and", Type: ir.TypeAnd, Title: "Jira (no thread) + Slack",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b1", Label: "Jira", NextID: "n_jira"},
+						{ID: "b2", Label: "Slack", NextID: "n_slack"},
+					}},
+				},
+				"n_jira": {
+					ID: "n_jira", Type: ir.TypeIntegration, Title: "Jira",
+					Integration: &ir.Integration{
+						ConnectionID: connIDs[0],
+						IncludeBody:  true,
+						Params:       map[string]string{"project_key": "OPS", "issue_type": "Task"}, // thread_comments omitted
+					},
+				},
+				"n_slack": {
+					ID: "n_slack", Type: ir.TypeIntegration, Title: "Slack",
+					Integration: &ir.Integration{
+						ConnectionID: connIDs[1],
+						IncludeBody:  true,
+					},
+				},
+			},
+		}
+	})
+
+	fg := newFakeGraph()
+	fg.bodies["msg-non-threaded-1"] = "Full non-threaded body"
+	fg.uniqueBodies["msg-non-threaded-1"] = "Should not fetch unique body"
+	exec, err := NewExecutor(ExecutorConfig{
+		DB:         d,
+		Graph:      fg,
+		Keystore:   ks,
+		AllowsBody: func(providerID string) bool { return providerID == "jira" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	msg := graph.MessageSummary{
+		ID:                "msg-non-threaded-1",
+		ParentFolderID:    "fld-inbox",
+		InternetMessageID: "<non-threaded-1@example.com>",
+		ConversationID:    "conv-must-not-be-stored-on-delivery",
+		Subject:           "Non-threaded event",
+		ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+	}
+	fg.messages[msg.ID] = msg
+
+	if err := exec.ProcessMessage(ctx, user, ver, msg, ProcessOptions{Source: "delta"}); err != nil {
+		t.Fatalf("ProcessMessage: %v", err)
+	}
+
+	for _, c := range fg.messageBodyCalls {
+		if c.UniqueOnly {
+			t.Fatalf("non-threaded Jira/Slack must not call GetMessageBody with uniqueOnly=true, got calls: %+v", fg.messageBodyCalls)
+		}
+	}
+
+	dels := listAllUserDeliveries(t, d, user.ID)
+	if len(dels) != 2 {
+		t.Fatalf("expected 2 deliveries, got %d", len(dels))
+	}
+	for _, dl := range dels {
+		if dl.ConversationID != "" {
+			t.Fatalf("delivery %s (%s) ConversationID = %q, want empty string", dl.ID, dl.NodeID, dl.ConversationID)
+		}
+		pl := decryptDeliveryPayload(t, ks, dl)
+		if pl.Email.UniqueBody != "" {
+			t.Fatalf("non-threaded delivery %s unexpectedly populated UniqueBody = %q", dl.NodeID, pl.Email.UniqueBody)
+		}
+		var rawConv string
+		if err := ro.QueryRowContext(ctx, `SELECT conversation_id FROM integration_deliveries WHERE id = ?`, dl.ID).Scan(&rawConv); err != nil {
+			t.Fatalf("query conversation_id(%s): %v", dl.ID, err)
+		}
+		if rawConv != "" {
+			t.Fatalf("SQLite integration_deliveries.conversation_id(%s) = %q, want empty string", dl.ID, rawConv)
+		}
+	}
+}
+
+func TestExecutorSubjectOnlyReplyWithoutMatchingHeadersDoesNotTriggerJiraFollowUp(t *testing.T) {
+	t.Parallel()
+
+	d := openTestDB(t)
+	ks := newTestKeystore(t)
+	ctx := context.Background()
+
+	user, ver, _ := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+		{
+			Provider:          "jira",
+			Name:              "Threaded Jira",
+			ConfigJSON:        []byte(`{"site_host":"nucleix.atlassian.net","origin":"https://nucleix.atlassian.net"}`),
+			SecretsCiphertext: []byte("enc-jira"),
+		},
+	}, func(connIDs []string) *ir.Workflow {
+		return &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "r_known",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"r_known": {
+					ID: "r_known", Type: ir.TypeRule, Title: "Known thread",
+					Rule: &ir.Rule{Field: ir.FieldKnownThread, YesNextID: "", NoNextID: "r_trigger"},
+				},
+				"r_trigger": {
+					ID: "r_trigger", Type: ir.TypeRule, Title: "Create trigger",
+					Rule: &ir.Rule{Field: ir.FieldSubjectContains, Value: "CREATE-TICKET", YesNextID: "n_jira", NoNextID: "n_keep"},
+				},
+				"n_jira": {
+					ID: "n_jira", Type: ir.TypeIntegration, Title: "Threaded Jira",
+					Integration: &ir.Integration{
+						ConnectionID: connIDs[0],
+						Params:       map[string]string{"project_key": "OPS", "issue_type": "Task", "thread_comments": "1"},
+					},
+				},
+				"n_keep": {
+					ID: "n_keep", Type: ir.TypeAction, Title: "Keep Inbox",
+					Action: &ir.Action{Placement: ir.PlacementKeepInbox},
+				},
+			},
+		}
+	})
+
+	fg := newFakeGraph()
+	exec, err := NewExecutor(ExecutorConfig{DB: d, Graph: fg, Keystore: ks})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const convID = "conv-subject-collision-1"
+	after := time.Now().UTC().Add(time.Minute)
+
+	rootMsg := graph.MessageSummary{
+		ID:                "msg-subj-root",
+		ParentFolderID:    "fld-inbox",
+		InternetMessageID: "<subj-root@example.com>",
+		ConversationID:    convID,
+		Subject:           "CREATE-TICKET: Weekly status",
+		ReceivedDateTime:  after,
+	}
+	fg.messages[rootMsg.ID] = rootMsg
+	if err := exec.ProcessMessage(ctx, user, ver, rootMsg, ProcessOptions{Source: "delta"}); err != nil {
+		t.Fatalf("ProcessMessage(root): %v", err)
+	}
+
+	// Same ConversationID (as Exchange groups by subject), NO In-Reply-To / References headers.
+	noHeaderReply := graph.MessageSummary{
+		ID:                "msg-subj-nohdr",
+		ParentFolderID:    "fld-inbox",
+		InternetMessageID: "<subj-nohdr@example.com>",
+		ConversationID:    convID,
+		Subject:           "Re: Weekly status",
+		ReceivedDateTime:  after.Add(time.Minute),
+	}
+	fg.messages[noHeaderReply.ID] = noHeaderReply
+	if err := exec.ProcessMessage(ctx, user, ver, noHeaderReply, ProcessOptions{Source: "delta"}); err != nil {
+		t.Fatalf("ProcessMessage(noHeaderReply): %v", err)
+	}
+
+	// Same ConversationID, non-matching In-Reply-To header.
+	wrongHeaderReply := graph.MessageSummary{
+		ID:                "msg-subj-wronghdr",
+		ParentFolderID:    "fld-inbox",
+		InternetMessageID: "<subj-wronghdr@example.com>",
+		ConversationID:    convID,
+		Subject:           "Re: Weekly status",
+		ReceivedDateTime:  after.Add(2 * time.Minute),
+		InternetMessageHeaders: []graph.InternetMessageHeader{
+			{Name: "In-Reply-To", Value: "<unrelated-message-id@example.com>"},
+		},
+	}
+	fg.messages[wrongHeaderReply.ID] = wrongHeaderReply
+	if err := exec.ProcessMessage(ctx, user, ver, wrongHeaderReply, ProcessOptions{Source: "delta"}); err != nil {
+		t.Fatalf("ProcessMessage(wrongHeaderReply): %v", err)
+	}
+
+	dels := listAllUserDeliveries(t, d, user.ID)
+	if len(dels) != 1 || dels[0].ImmutableMsgID != "msg-subj-root" {
+		t.Fatalf("subject-only reply without matching In-Reply-To/References must not trigger Jira follow-up, got deliveries: %+v", dels)
+	}
+}
+
+func TestExecutorDisableThreadCommentsSuppressesKnownThreadJiraFollowUp(t *testing.T) {
+	t.Parallel()
+
+	d := openTestDB(t)
+	ks := newTestKeystore(t)
+	ctx := context.Background()
+
+	user, ver, _ := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+		{
+			Provider:          "jira",
+			Name:              "Threaded Jira",
+			ConfigJSON:        []byte(`{"site_host":"nucleix.atlassian.net","origin":"https://nucleix.atlassian.net"}`),
+			SecretsCiphertext: []byte("enc-jira"),
+		},
+	}, func(connIDs []string) *ir.Workflow {
+		return &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "r_known",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"r_known": {
+					ID: "r_known", Type: ir.TypeRule, Title: "Known thread",
+					Rule: &ir.Rule{Field: ir.FieldKnownThread, YesNextID: "", NoNextID: "r_trigger"},
+				},
+				"r_trigger": {
+					ID: "r_trigger", Type: ir.TypeRule, Title: "Create trigger",
+					Rule: &ir.Rule{Field: ir.FieldSubjectContains, Value: "CREATE-TICKET", YesNextID: "n_jira", NoNextID: "n_keep"},
+				},
+				"n_jira": {
+					ID: "n_jira", Type: ir.TypeIntegration, Title: "Threaded Jira",
+					Integration: &ir.Integration{
+						ConnectionID: connIDs[0],
+						Params:       map[string]string{"project_key": "OPS", "issue_type": "Task", "thread_comments": "1"},
+					},
+				},
+				"n_keep": {
+					ID: "n_keep", Type: ir.TypeAction, Title: "Keep Inbox",
+					Action: &ir.Action{Placement: ir.PlacementKeepInbox},
+				},
+			},
+		}
+	})
+
+	fg := newFakeGraph()
+	exec, err := NewExecutor(ExecutorConfig{
+		DB:                    d,
+		Graph:                 fg,
+		Keystore:              ks,
+		DisableThreadComments: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const convID = "conv-disable-tc-1"
+	after := time.Now().UTC().Add(time.Minute)
+
+	rootMsg := graph.MessageSummary{
+		ID:                "msg-dtc-root",
+		ParentFolderID:    "fld-inbox",
+		InternetMessageID: "<dtc-root@example.com>",
+		ConversationID:    convID,
+		Subject:           "CREATE-TICKET: Kill switch",
+		ReceivedDateTime:  after,
+	}
+	fg.messages[rootMsg.ID] = rootMsg
+	if err := exec.ProcessMessage(ctx, user, ver, rootMsg, ProcessOptions{Source: "delta"}); err != nil {
+		t.Fatalf("ProcessMessage(root): %v", err)
+	}
+
+	replyMsg := graph.MessageSummary{
+		ID:                "msg-dtc-reply",
+		ParentFolderID:    "fld-inbox",
+		InternetMessageID: "<dtc-reply@example.com>",
+		ConversationID:    convID,
+		Subject:           "Re: Kill switch",
+		ReceivedDateTime:  after.Add(time.Minute),
+		InternetMessageHeaders: []graph.InternetMessageHeader{
+			{Name: "In-Reply-To", Value: "<dtc-root@example.com>"},
+		},
+	}
+	fg.messages[replyMsg.ID] = replyMsg
+	if err := exec.ProcessMessage(ctx, user, ver, replyMsg, ProcessOptions{Source: "delta"}); err != nil {
+		t.Fatalf("ProcessMessage(reply): %v", err)
+	}
+
+	dels := listAllUserDeliveries(t, d, user.ID)
+	if len(dels) != 1 || dels[0].ImmutableMsgID != "msg-dtc-root" {
+		t.Fatalf("DisableThreadComments=true must suppress known_thread Jira follow-up, got deliveries: %+v", dels)
+	}
+}
+
+func TestExecutorPostMoveRotatedFinalIDUsedForJiraFullBodyFetch(t *testing.T) {
+	t.Parallel()
+
+	d := openTestDB(t)
+	ks := newTestKeystore(t)
+	ctx := context.Background()
+
+	user, ver, _ := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+		{
+			Provider:          "jira",
+			Name:              "Jira Archive Rotate",
+			ConfigJSON:        []byte(`{"site_host":"nucleix.atlassian.net","origin":"https://nucleix.atlassian.net"}`),
+			SecretsCiphertext: []byte("enc-jira"),
+		},
+	}, func(connIDs []string) *ir.Workflow {
+		return &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "n_and",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"n_and": {
+					ID: "n_and", Type: ir.TypeAnd, Title: "Archive + Jira",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b1", Label: "Archive", NextID: "n_arch"},
+						{ID: "b2", Label: "Jira", NextID: "n_jira"},
+					}},
+				},
+				"n_arch": {
+					ID: "n_arch", Type: ir.TypeAction, Title: "Archive",
+					Action: &ir.Action{Placement: ir.PlacementArchive},
+				},
+				"n_jira": {
+					ID: "n_jira", Type: ir.TypeIntegration, Title: "Jira Full Body",
+					Integration: &ir.Integration{
+						ConnectionID:    connIDs[0],
+						TitleTemplate:   "{{subject}}",
+						MessageTemplate: "{{body_preview}}",
+						IncludeBody:     true,
+						Params:          map[string]string{"project_key": "OPS", "issue_type": "Task"},
+					},
+				},
+			},
+		}
+	})
+
+	const (
+		origID      = "msg-rot-body"
+		rotatedID   = "msg-rot-body-arch-1"
+		bodyCanary  = "ROTATED_FINAL_ID_FULL_BODY_CANARY_5544"
+		wrongCanary = "WRONG_PRE_MOVE_ID_BODY_MUST_NOT_USE"
+	)
+
+	fg := newFakeGraph()
+	fg.rotateOnArchive = true
+	fg.bodies[origID] = wrongCanary
+	fg.bodies[rotatedID] = strings.Repeat("R", 4500) + bodyCanary
+
+	exec, err := NewExecutor(ExecutorConfig{
+		DB:         d,
+		Graph:      fg,
+		Keystore:   ks,
+		AllowsBody: func(providerID string) bool { return providerID == "jira" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	msg := graph.MessageSummary{
+		ID:                origID,
+		ParentFolderID:    "fld-inbox",
+		InternetMessageID: "<rot-body@example.com>",
+		ConversationID:    "conv-rot-body",
+		Subject:           "Archive with ID rotation",
+		From:              &graph.Recipient{EmailAddress: graph.EmailAddress{Address: "vendor@example.com"}},
+		ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+	}
+	fg.messages[msg.ID] = msg
+
+	if err := exec.ProcessMessage(ctx, user, ver, msg, ProcessOptions{Source: "delta"}); err != nil {
+		t.Fatalf("ProcessMessage: %v", err)
+	}
+
+	if len(fg.messageBodyCalls) == 0 {
+		t.Fatal("expected GetMessageBody called for Jira IncludeBody after Archive move")
+	}
+	var sawRotated bool
+	for _, c := range fg.messageBodyCalls {
+		if c.MessageID == origID {
+			t.Fatalf("INV-2 violation: GetMessageBody called with pre-move ID %q instead of rotated finalID %q", origID, rotatedID)
+		}
+		if c.MessageID == rotatedID && c.MaxRunes == 128000 && !c.UniqueOnly {
+			sawRotated = true
+		}
+	}
+	if !sawRotated {
+		t.Fatalf("expected GetMessageBody(%q, 128000, false), got calls: %+v", rotatedID, fg.messageBodyCalls)
+	}
+
+	dels := listAllUserDeliveries(t, d, user.ID)
+	if len(dels) != 1 {
+		t.Fatalf("expected 1 Jira delivery, got %d", len(dels))
+	}
+	pl := decryptDeliveryPayload(t, ks, dels[0])
+	if !strings.Contains(pl.Email.Body, bodyCanary) || strings.Contains(pl.Email.Body, wrongCanary) {
+		t.Fatalf("Jira payload body did not come from rotated finalID (len=%d)", len(pl.Email.Body))
+	}
+}
+
+func TestExecutorJiraFullBodyTransientTransportErrorDoesNotCommitEmptyIntentDone(t *testing.T) {
+	t.Parallel()
+
+	d := openTestDB(t)
+	ks := newTestKeystore(t)
+	ctx := context.Background()
+
+	user, ver, _ := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+		{
+			Provider:          "jira",
+			Name:              "Ops Jira",
+			ConfigJSON:        []byte(`{"site_host":"nucleix.atlassian.net","origin":"https://nucleix.atlassian.net"}`),
+			SecretsCiphertext: []byte("enc-jira"),
+		},
+	}, func(connIDs []string) *ir.Workflow {
+		return &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "n_jira",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"n_jira": {
+					ID: "n_jira", Type: ir.TypeIntegration, Title: "Jira Full Body",
+					Integration: &ir.Integration{
+						ConnectionID:    connIDs[0],
+						TitleTemplate:   "{{subject}}",
+						MessageTemplate: "{{body_preview}}",
+						IncludeBody:     true,
+						Params:          map[string]string{"project_key": "OPS", "issue_type": "Task"},
+					},
+				},
+			},
+		}
+	})
+
+	const bodyCanary = "FULL_BODY_AFTER_TRANSIENT_RECOVERY_9911"
+	fg := newFakeGraph()
+	fg.bodies["msg-transient-body"] = bodyCanary
+	fg.getBodyErr = fmt.Errorf("graph: GET /users/u/messages/msg-transient-body transport failure: %w", graph.ErrTransientTransport)
+
+	exec, err := NewExecutor(ExecutorConfig{
+		DB:         d,
+		Graph:      fg,
+		Keystore:   ks,
+		AllowsBody: func(providerID string) bool { return providerID == "jira" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	msg := graph.MessageSummary{
+		ID:                "msg-transient-body",
+		ParentFolderID:    "fld-inbox",
+		InternetMessageID: "<transient-body@example.com>",
+		ConversationID:    "conv-transient-body",
+		Subject:           "Transient transport on body fetch",
+		From:              &graph.Recipient{EmailAddress: graph.EmailAddress{Address: "user@example.com"}},
+		ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+	}
+	fg.messages[msg.ID] = msg
+
+	repo := d.ForUser(user.ID)
+	procErr := exec.ProcessMessage(ctx, user, ver, msg, ProcessOptions{Source: "delta"})
+	if procErr != nil && !errors.Is(procErr, graph.ErrTransientTransport) {
+		t.Fatalf("ProcessMessage returned unexpected error: %v", procErr)
+	}
+
+	intent, err := repo.Intent(ctx, msg.ID, ver.ID)
+	if err != nil {
+		t.Fatalf("expected open intent after transient GetMessageBody error, got err=%v", err)
+	}
+	if intent.Status == db.IntentDone {
+		t.Fatalf("transient GetMessageBody error must NOT silently commit IntentDone with empty body (status=%s)", intent.Status)
+	}
+	if dels := listAllUserDeliveries(t, d, user.ID); len(dels) != 0 {
+		t.Fatalf("transient GetMessageBody error must enqueue 0 deliveries, got %d (%+v)", len(dels), dels)
+	}
+	if procErr == nil {
+		fail, fErr := repo.Failure(ctx, FailureScopeInbox, msg.ID)
+		if fErr != nil || fail.Kind != db.FailureDeferred {
+			t.Fatalf("expected deferred failure recorded when ProcessMessage defers outage, got fail=%+v err=%v", fail, fErr)
+		}
+	}
+
+	// ReconcileOpenIntents while GetMessageBody still fails with ErrTransientTransport must return the error and keep intent open.
+	recErr := exec.ReconcileOpenIntents(ctx, user)
+	if !errors.Is(recErr, graph.ErrTransientTransport) {
+		t.Fatalf("ReconcileOpenIntents err = %v, want errors.Is(_, graph.ErrTransientTransport)", recErr)
+	}
+	intentAfterRec, err := repo.Intent(ctx, msg.ID, ver.ID)
+	if err != nil || intentAfterRec.Status == db.IntentDone {
+		t.Fatalf("ReconcileOpenIntents must keep intent open on ErrTransientTransport, got intent=%+v err=%v", intentAfterRec, err)
+	}
+	if dels := listAllUserDeliveries(t, d, user.ID); len(dels) != 0 {
+		t.Fatalf("expected still 0 deliveries while GetMessageBody fails, got %d", len(dels))
+	}
+
+	// Once transport recovers, ReconcileOpenIntents completes the intent with the full body intact.
+	fg.getBodyErr = nil
+	if err := exec.ReconcileOpenIntents(ctx, user); err != nil {
+		t.Fatalf("ReconcileOpenIntents after transport recovery: %v", err)
+	}
+	intentDone, err := repo.Intent(ctx, msg.ID, ver.ID)
+	if err != nil || intentDone.Status != db.IntentDone {
+		t.Fatalf("expected IntentDone after recovery, got %+v err=%v", intentDone, err)
+	}
+	dels := listAllUserDeliveries(t, d, user.ID)
+	if len(dels) != 1 {
+		t.Fatalf("expected 1 delivery after recovery, got %d", len(dels))
+	}
+	pl := decryptDeliveryPayload(t, ks, dels[0])
+	if pl.Email.Body != bodyCanary {
+		t.Fatalf("recovered delivery body = %q, want %q", pl.Email.Body, bodyCanary)
+	}
+}
+
+func TestExecutorDisableThreadCommentsSkipsUniqueBodyAndStoresEmptyConversationID(t *testing.T) {
+	t.Parallel()
+
+	d, dbPath := openTestDBWithPath(t)
+	ro := openReadOnlySQL(t, dbPath)
+	ks := newTestKeystore(t)
+	ctx := context.Background()
+
+	user, ver, _ := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+		{
+			Provider:          "jira",
+			Name:              "Threaded Jira KillSwitch",
+			ConfigJSON:        []byte(`{"site_host":"nucleix.atlassian.net","origin":"https://nucleix.atlassian.net"}`),
+			SecretsCiphertext: []byte("enc-jira"),
+		},
+	}, func(connIDs []string) *ir.Workflow {
+		return &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "n_jira",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"n_jira": {
+					ID: "n_jira", Type: ir.TypeIntegration, Title: "Threaded Jira",
+					Integration: &ir.Integration{
+						ConnectionID:    connIDs[0],
+						TitleTemplate:   "{{subject}}",
+						MessageTemplate: "{{body_preview}}",
+						IncludeBody:     true,
+						Params:          map[string]string{"project_key": "OPS", "issue_type": "Task", "thread_comments": "1"},
+					},
+				},
+			},
+		}
+	})
+
+	fg := newFakeGraph()
+	fg.bodies["msg-dtc-body"] = "Full email body while thread comments disabled"
+	fg.uniqueBodies["msg-dtc-body"] = "Unique body must not be fetched"
+
+	exec, err := NewExecutor(ExecutorConfig{
+		DB:                    d,
+		Graph:                 fg,
+		Keystore:              ks,
+		AllowsBody:            func(providerID string) bool { return providerID == "jira" },
+		DisableThreadComments: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	msg := graph.MessageSummary{
+		ID:                "msg-dtc-body",
+		ParentFolderID:    "fld-inbox",
+		InternetMessageID: "<dtc-body@example.com>",
+		ConversationID:    "conv-dtc-must-not-persist",
+		Subject:           "Kill switch full body",
+		From:              &graph.Recipient{EmailAddress: graph.EmailAddress{Address: "alice@example.com"}},
+		ReceivedDateTime:  time.Now().UTC().Add(time.Minute),
+	}
+	fg.messages[msg.ID] = msg
+
+	if err := exec.ProcessMessage(ctx, user, ver, msg, ProcessOptions{Source: "delta"}); err != nil {
+		t.Fatalf("ProcessMessage: %v", err)
+	}
+
+	var sawFull bool
+	for _, c := range fg.messageBodyCalls {
+		if c.UniqueOnly {
+			t.Fatalf("DisableThreadComments=true must skip uniqueOnly=true GetMessageBody call, got calls: %+v", fg.messageBodyCalls)
+		}
+		if c.MessageID == msg.ID && !c.UniqueOnly {
+			sawFull = true
+		}
+	}
+	if !sawFull {
+		t.Fatalf("expected full body GetMessageBody(uniqueOnly=false) still called for Jira IncludeBody, got calls: %+v", fg.messageBodyCalls)
+	}
+
+	dels := listAllUserDeliveries(t, d, user.ID)
+	if len(dels) != 1 {
+		t.Fatalf("expected 1 delivery, got %d", len(dels))
+	}
+	if dels[0].ConversationID != "" {
+		t.Fatalf("DisableThreadComments=true must leave delivery ConversationID empty, got %q", dels[0].ConversationID)
+	}
+	var rawConv string
+	if err := ro.QueryRowContext(ctx, `SELECT conversation_id FROM integration_deliveries WHERE id = ?`, dels[0].ID).Scan(&rawConv); err != nil {
+		t.Fatalf("query conversation_id: %v", err)
+	}
+	if rawConv != "" {
+		t.Fatalf("SQLite integration_deliveries.conversation_id = %q, want empty string", rawConv)
+	}
+
+	pl := decryptDeliveryPayload(t, ks, dels[0])
+	if pl.Email.Body != "Full email body while thread comments disabled" {
+		t.Fatalf("payload.Email.Body = %q, want full body", pl.Email.Body)
+	}
+	if pl.Email.UniqueBody != "" {
+		t.Fatalf("DisableThreadComments=true must leave payload.Email.UniqueBody empty, got %q", pl.Email.UniqueBody)
+	}
+}
+
+func TestRunnerDeltaChunkProcessesMessagesOldestFirstByReceivedDateTime(t *testing.T) {
+	t.Parallel()
+
+	d := openTestDB(t)
+	ks := newTestKeystore(t)
+	ctx := context.Background()
+
+	user, _, _ := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+		{
+			Provider:          "jira",
+			Name:              "Threaded Jira",
+			ConfigJSON:        []byte(`{"site_host":"nucleix.atlassian.net","origin":"https://nucleix.atlassian.net"}`),
+			SecretsCiphertext: []byte("enc-jira"),
+		},
+	}, func(connIDs []string) *ir.Workflow {
+		return &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "r_known",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"r_known": {
+					ID: "r_known", Type: ir.TypeRule, Title: "Known thread",
+					Rule: &ir.Rule{Field: ir.FieldKnownThread, YesNextID: "", NoNextID: "n_jira"},
+				},
+				"n_jira": {
+					ID: "n_jira", Type: ir.TypeIntegration, Title: "Create Threaded Jira Ticket",
+					Integration: &ir.Integration{
+						ConnectionID:    connIDs[0],
+						TitleTemplate:   "{{subject}}",
+						MessageTemplate: "{{body_preview}}",
+						IncludeBody:     true,
+						Params: map[string]string{
+							"project_key":     "OPS",
+							"issue_type":      "Task",
+							"thread_comments": "1",
+						},
+					},
+				},
+			},
+		}
+	})
+
+	const convID = "conv-delta-oldest-first-1"
+	t0 := user.EnabledAt.Add(1 * time.Minute)
+	t2 := t0.Add(2 * time.Minute)
+
+	parentMsg := graph.MessageSummary{
+		ID:                "msg-delta-parent",
+		ParentFolderID:    "fld-inbox",
+		IsRead:            false,
+		InternetMessageID: "<delta-parent@example.com>",
+		ConversationID:    convID,
+		Subject:           "Production outage",
+		From:              &graph.Recipient{EmailAddress: graph.EmailAddress{Address: "alice@example.com"}},
+		BodyPreview:       "Initial outage report.",
+		ReceivedDateTime:  t0,
+	}
+	replyMsg := graph.MessageSummary{
+		ID:                "msg-delta-reply",
+		ParentFolderID:    "fld-inbox",
+		IsRead:            false,
+		InternetMessageID: "<delta-reply@example.com>",
+		ConversationID:    convID,
+		Subject:           "Re: Production outage",
+		From:              &graph.Recipient{EmailAddress: graph.EmailAddress{Address: "bob@example.com"}},
+		BodyPreview:       "Follow-up diagnostics.",
+		ReceivedDateTime:  t2,
+		InternetMessageHeaders: []graph.InternetMessageHeader{
+			{Name: "In-Reply-To", Value: "<delta-parent@example.com>"},
+		},
+	}
+
+	fg := newFakeGraph()
+	fg.messages[parentMsg.ID] = parentMsg
+	fg.messages[replyMsg.ID] = replyMsg
+	fg.bodies[parentMsg.ID] = "Initial outage report full body."
+	fg.bodies[replyMsg.ID] = "Follow-up diagnostics.\n> Initial outage report full body."
+	fg.uniqueBodies[replyMsg.ID] = "Follow-up diagnostics."
+	// Return Reply (T+2m) BEFORE Parent (T+0m) to reproduce Graph delta reverse chronological ordering.
+	fg.deltaMsgs = []graph.MessageSummary{replyMsg, parentMsg}
+
+	exec, err := NewExecutor(ExecutorConfig{
+		DB:         d,
+		Graph:      fg,
+		Keystore:   ks,
+		AllowsBody: func(providerID string) bool { return providerID == "jira" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner, err := NewRunner(RunnerConfig{
+		DB:                 d,
+		Graph:              fg,
+		Executor:           exec,
+		AllowEmptyCanaries: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runner.RunOnce(ctx); err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+
+	decs, err := d.ForUser(user.ID).ListDecisions(ctx, db.DecisionQuery{Limit: 10})
+	if err != nil {
+		t.Fatalf("ListDecisions: %v", err)
+	}
+	if len(decs) != 2 {
+		t.Fatalf("expected 2 decisions, got %d (%+v)", len(decs), decs)
+	}
+	decByMsg := make(map[string]db.Decision, 2)
+	for _, dc := range decs {
+		decByMsg[dc.ImmutableMsgID] = dc
+	}
+	parentDec, okP := decByMsg[parentMsg.ID]
+	replyDec, okR := decByMsg[replyMsg.ID]
+	if !okP || !okR {
+		t.Fatalf("missing decision(s): parent=%v reply=%v", okP, okR)
+	}
+	if parentDec.ID >= replyDec.ID {
+		t.Fatalf("expected Parent processed before Reply (parent decision_id=%d < reply decision_id=%d)", parentDec.ID, replyDec.ID)
+	}
+
+	var parentTrace, replyTrace engine.Result
+	if err := json.Unmarshal(parentDec.TraceJSON, &parentTrace); err != nil {
+		t.Fatalf("unmarshal parent TraceJSON: %v", err)
+	}
+	if err := json.Unmarshal(replyDec.TraceJSON, &replyTrace); err != nil {
+		t.Fatalf("unmarshal reply TraceJSON: %v", err)
+	}
+	if len(parentTrace.Steps) < 2 || parentTrace.Steps[0].NodeID != "r_known" || parentTrace.Steps[0].BranchID != ir.BranchNo {
+		t.Fatalf("expected Parent to take r_known No branch -> Jira create, got steps=%+v", parentTrace.Steps)
+	}
+	if len(parentTrace.Effects.Integrations) != 1 || parentTrace.Effects.Integrations[0].NodeID != "n_jira" || parentTrace.Effects.Integrations[0].FollowThread {
+		t.Fatalf("expected Parent PlannedIntegration n_jira with FollowThread=false, got %+v", parentTrace.Effects.Integrations)
+	}
+	if len(replyTrace.Steps) < 2 || replyTrace.Steps[0].NodeID != "r_known" || replyTrace.Steps[0].BranchID != ir.BranchYes ||
+		replyTrace.Steps[1].NodeID != "n_jira" || replyTrace.Steps[1].BranchID != engine.BranchFollowThread {
+		t.Fatalf("expected Reply to match r_known Yes -> follow_thread on n_jira, got steps=%+v", replyTrace.Steps)
+	}
+	if len(replyTrace.Effects.Integrations) != 1 || replyTrace.Effects.Integrations[0].NodeID != "n_jira" || !replyTrace.Effects.Integrations[0].FollowThread {
+		t.Fatalf("expected Reply PlannedIntegration n_jira with FollowThread=true, got %+v", replyTrace.Effects.Integrations)
+	}
+
+	dels := listAllUserDeliveries(t, d, user.ID)
+	if len(dels) != 2 {
+		t.Fatalf("expected 2 deliveries, got %d (%+v)", len(dels), dels)
+	}
+	delByMsg := make(map[string]db.IntegrationDelivery, 2)
+	for _, dl := range dels {
+		delByMsg[dl.ImmutableMsgID] = dl
+	}
+	parentDel := delByMsg[parentMsg.ID]
+	replyDel := delByMsg[replyMsg.ID]
+	if parentDel.DecisionID != parentDec.ID || replyDel.DecisionID != replyDec.ID || parentDel.DecisionID >= replyDel.DecisionID {
+		t.Fatalf("expected parent delivery decision_id (%d) < reply delivery decision_id (%d)", parentDel.DecisionID, replyDel.DecisionID)
+	}
+
+	parentPl := decryptDeliveryPayload(t, ks, parentDel)
+	if parentPl.FollowThread {
+		t.Fatalf("expected Parent DeliveryPayload.FollowThread=false, got true")
+	}
+	replyPl := decryptDeliveryPayload(t, ks, replyDel)
+	if !replyPl.FollowThread {
+		t.Fatalf("expected Reply DeliveryPayload.FollowThread=true, got false")
+	}
 }

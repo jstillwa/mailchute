@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,12 +24,13 @@ type ruleOutcome struct {
 	reason       string
 	terms        []string
 	thread       *ThreadRoute
+	jiraNodeIDs  []string
 }
 
-// evalRule runs one of the 12 rule matchers. Text matching is
+// evalRule runs one of the deterministic rule matchers. Text matching is
 // case-insensitive substring matching on comma-separated terms, except
 // subject_regex, which runs the user's RE2 pattern as written.
-func evalRule(ctx context.Context, r *ir.Rule, email Email, deps Deps) (ruleOutcome, error) {
+func evalRule(ctx context.Context, w *ir.Workflow, r *ir.Rule, email Email, deps Deps) (ruleOutcome, error) {
 	terms := ir.SplitTerms(r.Value)
 	from := strings.ToLower(strings.TrimSpace(email.FromAddress))
 	subject := email.Subject
@@ -171,23 +173,73 @@ func evalRule(ctx context.Context, r *ir.Rule, email Email, deps Deps) (ruleOutc
 		}, nil
 
 	case ir.FieldKnownThread:
-		if email.ConversationID == "" || deps.KnownThread == nil {
-			return miss("New conversation with no tracked folder yet."), nil
-		}
+		return evalKnownThread(ctx, w, r, email, deps)
+	}
+	return miss("Unknown rule field %q.", r.Field), nil
+}
+
+func evalKnownThread(ctx context.Context, w *ir.Workflow, r *ir.Rule, email Email, deps Deps) (ruleOutcome, error) {
+	allowJiraFollowUp := r.YesNextID == "" && deps.JiraThreadFollowUp != nil
+	if email.ConversationID == "" || (deps.KnownThread == nil && !allowJiraFollowUp) {
+		return miss("New conversation with no tracked folder yet."), nil
+	}
+	var thread *ThreadRoute
+	if deps.KnownThread != nil {
 		route, ok, err := deps.KnownThread(ctx, email.ConversationID)
 		if err != nil {
 			return ruleOutcome{}, fmt.Errorf("engine: known thread lookup: %w", err)
 		}
-		if !ok {
-			return miss("New conversation with no tracked folder yet."), nil
+		if ok {
+			thread = &route
 		}
-		return ruleOutcome{
-			matched: true,
-			reason:  fmt.Sprintf("Conversation already tracked to %s.", route.DestinationFolder),
-			thread:  &route,
-		}, nil
 	}
-	return miss("Unknown rule field %q.", r.Field), nil
+	var jiraNodeIDs []string
+	if allowJiraFollowUp {
+		rawIDs, err := deps.JiraThreadFollowUp(ctx, email.ConversationID, slices.Clone(email.ReplyTargetIDs))
+		if err != nil {
+			return ruleOutcome{}, fmt.Errorf("engine: jira thread follow-up lookup: %w", err)
+		}
+		jiraNodeIDs = filterActiveThreadedIntegrations(w, rawIDs)
+	}
+	if thread == nil && len(jiraNodeIDs) == 0 {
+		return miss("New conversation with no tracked folder yet."), nil
+	}
+	var reason string
+	switch {
+	case thread != nil && len(jiraNodeIDs) > 0:
+		reason = fmt.Sprintf("Conversation already tracked to %s and linked to a Jira thread.", thread.DestinationFolder)
+	case thread != nil:
+		reason = fmt.Sprintf("Conversation already tracked to %s.", thread.DestinationFolder)
+	default:
+		reason = "Conversation already linked to a tracked Jira thread."
+	}
+	return ruleOutcome{
+		matched:     true,
+		reason:      reason,
+		thread:      thread,
+		jiraNodeIDs: jiraNodeIDs,
+	}, nil
+}
+
+func filterActiveThreadedIntegrations(w *ir.Workflow, nodeIDs []string) []string {
+	if w == nil || len(nodeIDs) == 0 {
+		return nil
+	}
+	var active []string
+	for _, rawID := range nodeIDs {
+		if !isActiveThreadedIntegration(w.Nodes[ir.NodeID(rawID)]) || slices.Contains(active, rawID) {
+			continue
+		}
+		active = append(active, rawID)
+	}
+	return active
+}
+
+func isActiveThreadedIntegration(n *ir.Node) bool {
+	return n != nil &&
+		n.Type == ir.TypeIntegration &&
+		n.Integration != nil &&
+		n.Integration.Params["thread_comments"] == "1"
 }
 
 func hit(term, format string, args ...any) ruleOutcome {

@@ -1364,3 +1364,228 @@ func TestBifrostGenerateSampleDeckCoverageAndRetry(t *testing.T) {
 		}
 	})
 }
+
+func TestBifrostScrubsIntegrationConnectionIDIncludeBodyThreadCommentsAndBodyTemplate(t *testing.T) {
+	t.Parallel()
+
+	const (
+		secretConnID    = "conn_jira_secret_4242"
+		titleTmpl       = "Escalation {{subject}} {{body}}"
+		messageTmpl     = "Full body:\n{{body}}"
+		projectKeyParam = "ITHELP_SECRET_PROJ"
+	)
+
+	newFixtureWF := func(t *testing.T) *ir.Workflow {
+		t.Helper()
+		wf := &ir.Workflow{
+			IRVersion: ir.Version,
+			RootID:    "n_rule",
+			Nodes: map[ir.NodeID]*ir.Node{
+				"n_rule": {
+					ID: "n_rule", Type: ir.TypeRule, Title: "Helpdesk mail",
+					Rule: &ir.Rule{Field: ir.FieldFrom, Value: "alerts@example.com", YesNextID: "n_and", NoNextID: "n_keep"},
+				},
+				"n_and": {
+					ID: "n_and", Type: ir.TypeAnd, Title: "Create Jira and File",
+					And: &ir.And{Branches: []ir.AndBranch{
+						{ID: "b_jira", Label: "Jira", NextID: "n_int"},
+						{ID: "b_file", Label: "File", NextID: "n_move"},
+					}},
+				},
+				"n_int": {
+					ID: "n_int", Type: ir.TypeIntegration, Title: "Jira Helpdesk",
+					Integration: &ir.Integration{
+						ConnectionID:    secretConnID,
+						TitleTemplate:   titleTmpl,
+						MessageTemplate: messageTmpl,
+						IncludeBody:     true,
+						Params: map[string]string{
+							"project_key":     projectKeyParam,
+							"thread_comments": "1",
+						},
+					},
+				},
+				"n_move": {
+					ID: "n_move", Type: ir.TypeAction, Title: "Move to Tickets",
+					Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Tickets"},
+				},
+				"n_keep": {
+					ID: "n_keep", Type: ir.TypeAction, Title: "Keep in Inbox",
+					Action: &ir.Action{Placement: ir.PlacementKeepInbox},
+				},
+			},
+		}
+		if err := ir.Validate(wf); err != nil {
+			t.Fatalf("fixture workflow invalid: %v", err)
+		}
+		return wf
+	}
+
+	assertCallerUnmutated := func(t *testing.T, wf *ir.Workflow) {
+		t.Helper()
+		in := wf.Nodes["n_int"].Integration
+		if in.ConnectionID != secretConnID {
+			t.Fatalf("caller ConnectionID mutated: got %q, want %q", in.ConnectionID, secretConnID)
+		}
+		if !in.IncludeBody {
+			t.Fatal("caller IncludeBody mutated to false, want true")
+		}
+		if in.TitleTemplate != titleTmpl {
+			t.Fatalf("caller TitleTemplate mutated: got %q", in.TitleTemplate)
+		}
+		if in.MessageTemplate != messageTmpl {
+			t.Fatalf("caller MessageTemplate mutated: got %q", in.MessageTemplate)
+		}
+		wantParams := map[string]string{
+			"project_key":     projectKeyParam,
+			"thread_comments": "1",
+		}
+		if !reflect.DeepEqual(in.Params, wantParams) {
+			t.Fatalf("caller Params mutated: got %+v, want %+v", in.Params, wantParams)
+		}
+	}
+
+	assertScrubbedIntegration := func(t *testing.T, label, rawBody string, sentWF *ir.Workflow) {
+		t.Helper()
+		for _, forbidden := range []string{secretConnID, "thread_comments", "{{body}}", `"include_body":true`, projectKeyParam} {
+			if strings.Contains(rawBody, forbidden) {
+				t.Errorf("%s leaked %q in outbound HTTP request body", label, forbidden)
+			}
+		}
+		node := sentWF.Nodes["n_int"]
+		if node == nil || node.Integration == nil {
+			t.Fatalf("%s missing n_int integration node in scrubbed workflow", label)
+		}
+		in := node.Integration
+		if in.ConnectionID != "" {
+			t.Errorf("%s scrubbed ConnectionID = %q, want empty", label, in.ConnectionID)
+		}
+		if in.IncludeBody {
+			t.Errorf("%s scrubbed IncludeBody = true, want false", label)
+		}
+		if in.TitleTemplate != "" {
+			t.Errorf("%s scrubbed TitleTemplate = %q, want empty", label, in.TitleTemplate)
+		}
+		if in.MessageTemplate != "" {
+			t.Errorf("%s scrubbed MessageTemplate = %q, want empty", label, in.MessageTemplate)
+		}
+		if len(in.Params) != 0 {
+			t.Errorf("%s scrubbed Params = %+v, want empty", label, in.Params)
+		}
+	}
+
+	t.Run("GenerateSampleDeck_scrubs_all_sensitive_integration_fields", func(t *testing.T) {
+		wf := newFixtureWF(t)
+		var capturedBody string
+		var sentWF *ir.Workflow
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read body: %v", err)
+				http.Error(w, "read failed", http.StatusInternalServerError)
+				return
+			}
+			capturedBody = string(raw)
+
+			var req chatCompletionRequest
+			if err := json.Unmarshal(raw, &req); err != nil {
+				t.Errorf("unmarshal request: %v", err)
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			parsed, err := ir.Parse([]byte(req.Messages[1].Content))
+			if err != nil {
+				t.Errorf("scrubbed workflow failed ir.Parse: %v", err)
+				http.Error(w, "bad ir", http.StatusBadRequest)
+				return
+			}
+			sentWF = parsed
+
+			content, _ := json.Marshal(map[string]any{
+				"emails": []SampleEmail{
+					{ID: "s1", FromName: "Alerts", FromEmail: "alerts@example.com", Subject: "Down", Body: "Service down", PathLabel: "Helpdesk -> File", ExpectedBin: "Tickets"},
+					{ID: "s2", FromName: "Other", FromEmail: "other@example.com", Subject: "Hello", Body: "Normal mail", PathLabel: "Helpdesk: No", ExpectedBin: ir.BinInbox},
+				},
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": string(content)}}},
+			})
+		}))
+		defer srv.Close()
+
+		b, err := NewBifrost(BifrostConfig{BaseURL: srv.URL, APIKey: "k"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.GenerateSampleDeck(context.Background(), "u1", wf); err != nil {
+			t.Fatalf("GenerateSampleDeck: %v", err)
+		}
+		assertScrubbedIntegration(t, "GenerateSampleDeck", capturedBody, sentWF)
+		assertCallerUnmutated(t, wf)
+	})
+
+	t.Run("BuildRuleTurn_scrubs_all_sensitive_integration_fields", func(t *testing.T) {
+		wf := newFixtureWF(t)
+		var capturedBody string
+		var sentWF *ir.Workflow
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read body: %v", err)
+				http.Error(w, "read failed", http.StatusInternalServerError)
+				return
+			}
+			capturedBody = string(raw)
+
+			var req chatCompletionRequest
+			if err := json.Unmarshal(raw, &req); err != nil {
+				t.Errorf("unmarshal request: %v", err)
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			var promptPayload struct {
+				DraftWorkflowJSON string `json:"draft_workflow_json"`
+			}
+			if err := json.Unmarshal([]byte(req.Messages[1].Content), &promptPayload); err != nil {
+				t.Errorf("unmarshal assistant payload: %v", err)
+				http.Error(w, "bad payload", http.StatusBadRequest)
+				return
+			}
+			parsed, err := ir.Parse([]byte(promptPayload.DraftWorkflowJSON))
+			if err != nil {
+				t.Errorf("scrubbed assistant workflow failed ir.Parse: %v", err)
+				http.Error(w, "bad ir", http.StatusBadRequest)
+				return
+			}
+			sentWF = parsed
+
+			content, _ := json.Marshal(AssistantResponse{
+				Status: AssistantStatusClarification,
+				Reply:  "Where should the new rule go?",
+				Questions: []AssistantQuestion{
+					{ID: "q1", Prompt: "Where?", QuickReplies: []string{"At top of tree"}},
+				},
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": string(content)}}},
+			})
+		}))
+		defer srv.Close()
+
+		b, err := NewBifrost(BifrostConfig{BaseURL: srv.URL, APIKey: "k"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.BuildRuleTurn(context.Background(), "u1", AssistantRequest{
+			Workflow:   wf,
+			GALSummary: db.GALSummary{Departments: []db.GALDepartment{{Name: "IT", MemberCount: 3}}},
+			Message:    "Add a rule for billing",
+		}); err != nil {
+			t.Fatalf("BuildRuleTurn: %v", err)
+		}
+		assertScrubbedIntegration(t, "BuildRuleTurn", capturedBody, sentWF)
+		assertCallerUnmutated(t, wf)
+	})
+}

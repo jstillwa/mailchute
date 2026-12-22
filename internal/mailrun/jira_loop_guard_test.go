@@ -698,11 +698,11 @@ func TestLoopGuardLogsStructuredEventWithoutSubjectOrBodyLeak(t *testing.T) {
 	fg := newFakeGraph()
 	logger, logBuf := newCaptureLogger()
 	exec, err := NewExecutor(ExecutorConfig{
-		DB:                   d,
-		Graph:                fg,
-		Keystore:             ks,
-		IntegrationAllowBody: true,
-		Logger:               logger,
+		DB:         d,
+		Graph:      fg,
+		Keystore:   ks,
+		AllowsBody: func(string) bool { return true },
+		Logger:     logger,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2026,10 +2026,10 @@ func TestLoopGuardReconciledIntentDefenseInDepthSkipsJiraInFinalizeIntentAndDeci
 		}
 
 		exec, err := NewExecutor(ExecutorConfig{
-			DB:                   d,
-			Graph:                fg,
-			Keystore:             ks,
-			IntegrationAllowBody: true,
+			DB:         d,
+			Graph:      fg,
+			Keystore:   ks,
+			AllowsBody: func(string) bool { return true },
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -2135,4 +2135,120 @@ func TestLoopGuardReconciledIntentDefenseInDepthSkipsJiraInFinalizeIntentAndDeci
 			t.Fatalf("expected intent to remain IntentPatching on fail-closed error, got (%+v, err=%v)", stillOpen, err)
 		}
 	})
+}
+
+func TestLoopGuardBlocksAtlassianMessageIDWithCustomFromDomainForJiraAllowsSlackAndMove(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name              string
+		internetMessageID string
+		headers           []graph.InternetMessageHeader
+	}{
+		{
+			name:              "internet_message_id_only",
+			internetMessageID: "<JIRA.123@Atlassian.JIRA>",
+		},
+		{
+			name:              "message_id_header_and_internet_message_id",
+			internetMessageID: "<JIRA.123@Atlassian.JIRA>",
+			headers: []graph.InternetMessageHeader{
+				{Name: "Message-ID", Value: "<JIRA.123@Atlassian.JIRA>"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			d := openTestDB(t)
+			ks := newTestKeystore(t)
+			ctx := context.Background()
+
+			user, ver, conns := seedUserWithConnections(t, d, false, []db.CreateConnectionInput{
+				slackConnInput("Ops Slack"),
+				jiraConnInput("Ops Jira"),
+			}, func(connIDs []string) *ir.Workflow {
+				return &ir.Workflow{
+					IRVersion: ir.Version,
+					RootID:    "n_and",
+					Nodes: map[ir.NodeID]*ir.Node{
+						"n_and": {
+							ID: "n_and", Type: ir.TypeAnd, Title: "Move + Slack + Jira",
+							And: &ir.And{Branches: []ir.AndBranch{
+								{ID: "b_move", Label: "Move", NextID: "n_move"},
+								{ID: "b_slack", Label: "Slack", NextID: "n_slack"},
+								{ID: "b_jira", Label: "Jira", NextID: "n_jira"},
+							}},
+						},
+						"n_move": {
+							ID: "n_move", Type: ir.TypeAction, Title: "Move to Receipts",
+							Action: &ir.Action{Placement: ir.PlacementMoveFolder, Folder: "Receipts & Bills"},
+						},
+						"n_slack": {
+							ID: "n_slack", Type: ir.TypeIntegration, Title: "Notify Slack",
+							Integration: &ir.Integration{
+								ConnectionID:    connIDs[0],
+								MessageTemplate: "Slack: {{subject}}",
+							},
+						},
+						"n_jira": {
+							ID: "n_jira", Type: ir.TypeIntegration, Title: "Create Jira",
+							Integration: &ir.Integration{
+								ConnectionID: connIDs[1],
+								Params:       map[string]string{"project_key": "OPS", "issue_type": "Task", "thread_comments": "1"},
+							},
+						},
+					},
+				}
+			})
+
+			msg := graph.MessageSummary{
+				ID:                     "msg-atlassian-msgid-" + tc.name,
+				ParentFolderID:         "fld-inbox",
+				InternetMessageID:      tc.internetMessageID,
+				ConversationID:         "conv-atlassian-msgid-" + tc.name,
+				Subject:                "[ITHELP-42] Issue updated",
+				From:                   recipient("ithelp@nucleix.com"),
+				BodyPreview:            "Ticket updated by custom-domain Atlassian notification.",
+				ReceivedDateTime:       time.Now().UTC().Add(time.Minute),
+				InternetMessageHeaders: tc.headers,
+			}
+
+			reason, ok := graph.IsAtlassianNotification(msg)
+			if !ok || strings.TrimSpace(reason) == "" {
+				t.Fatalf("IsAtlassianNotification(custom From + <JIRA.123@Atlassian.JIRA>) = (%q, %v), want (non-empty, true)", reason, ok)
+			}
+
+			fg := newFakeGraph()
+			fg.messages[msg.ID] = msg
+			exec, err := NewExecutor(ExecutorConfig{
+				DB:       d,
+				Graph:    fg,
+				Keystore: ks,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := exec.ProcessMessage(ctx, user, ver, msg, ProcessOptions{Source: "delta"}); err != nil {
+				t.Fatalf("ProcessMessage: %v", err)
+			}
+
+			if len(fg.moveCalls) != 1 || fg.moveCalls[0].DestID != "fld-receipts" {
+				t.Fatalf("expected move to fld-receipts allowed, got %+v", fg.moveCalls)
+			}
+			if got := exec.JiraLoopGuardSkipped(); got != 1 {
+				t.Fatalf("JiraLoopGuardSkipped() = %d, want 1", got)
+			}
+			dels := listAllUserDeliveries(t, d, user.ID)
+			if len(dels) != 1 {
+				t.Fatalf("expected 1 delivery (Slack only, Jira blocked), got %d (%+v)", len(dels), dels)
+			}
+			if dels[0].NodeID != "n_slack" || dels[0].ConnectionID != conns[0].ID || dels[0].Status != db.DeliveryPending {
+				t.Fatalf("expected pending Slack delivery for n_slack/%s, got %+v", conns[0].ID, dels[0])
+			}
+		})
+	}
 }

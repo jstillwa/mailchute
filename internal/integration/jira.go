@@ -10,32 +10,49 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"mime/multipart"
 	"net/http"
 	"net/mail"
+	"net/textproto"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"github.com/jstillwa/mailchute/internal/db"
 )
 
 const (
-	jiraSiteSuffix       = ".atlassian.net"
-	jiraMaxSummaryRune   = 255
-	jiraMaxPayloadSize   = 28 << 10
-	jiraMaxADFParagraphs = 650
-	jiraMaxIssueType     = 64
-	jiraMaxParamRune     = 256
-	jiraMaxReqTypeName   = 128
-	jiraProbeTimeout     = 3 * time.Second
-	jiraPUTTimeout       = 3 * time.Second
-	jiraPUTCapTTL        = 10 * time.Minute
-	jiraPUTCapMaxCap     = 256
-	jiraLabelsCapTTL     = 10 * time.Minute
-	jiraLabelsCapMaxCap  = 256
+	jiraSiteSuffix                  = ".atlassian.net"
+	jiraMaxSummaryRune              = 255
+	jiraMaxPayloadSize              = 28 << 10
+	jiraMaxOverflowBodyBytes        = 256 << 10
+	jiraMaxADFParagraphs            = 650
+	jiraMaxIssueType                = 64
+	jiraMaxParamRune                = 256
+	jiraMaxReqTypeName              = 128
+	jiraProbeTimeout                = 3 * time.Second
+	jiraPUTTimeout                  = 3 * time.Second
+	jiraPreCheckTimeout             = 4 * time.Second
+	jiraCommentDedupTimeout         = 5 * time.Second
+	jiraCommentDedupJSMTotalTimeout = 12 * time.Second
+	jiraCommentPostTimeout          = 10 * time.Second
+	jiraCommentDedupJSMMaxPages     = 10
+	jiraCommentDedupJSMPageLimit    = 50
+	jiraPUTCapTTL                   = 10 * time.Minute
+	jiraPUTCapMaxCap                = 256
+	jiraLabelsCapTTL                = 10 * time.Minute
+	jiraLabelsCapMaxCap             = 256
+
+	jiraCommentProvenance       = "Automated email reply imported by Mailchute — not authored by the Jira account."
+	jiraDescTruncationFooter    = "\n\n--- Email body truncated to fit Jira payload limit; full text attached when permitted. ---"
+	jiraFieldTruncationFooter   = "\n\n--- Field truncated to fit Jira payload limit. ---"
+	jiraCommentTruncationFooter = "\n\n--- Email reply truncated to fit Jira comment limit. ---"
 )
 
 var (
@@ -290,6 +307,10 @@ func (p *jiraProvider) ValidateNodeParams(params map[string]string) error {
 					return ErrInvalidNodeParams
 				}
 			case "jsm_fields":
+			case "thread_comments":
+				if v != "" && v != "1" {
+					return ErrInvalidNodeParams
+				}
 			default:
 				return ErrInvalidNodeParams
 			}
@@ -320,6 +341,10 @@ func (p *jiraProvider) ValidateNodeParams(params map[string]string) error {
 		switch k {
 		case "project_key", "issue_type":
 			if utf8.RuneCountInString(v) > jiraMaxParamRune || hasControlChar(v, false) {
+				return ErrInvalidNodeParams
+			}
+		case "thread_comments":
+			if v != "" && v != "1" {
 				return ErrInvalidNodeParams
 			}
 		default:
@@ -461,9 +486,151 @@ func (p *jiraProvider) TestConnection(ctx context.Context, client *SafeHTTPClien
 	}, nil
 }
 
-func jiraDedupLabel(deliveryID, immutableMsgID, nodeID string) string {
+func jiraDeliveryToken(deliveryID, immutableMsgID, nodeID string) string {
 	sum := sha256.Sum256([]byte(deliveryID + "\x00" + immutableMsgID + "\x00" + nodeID))
-	return "mc-dedup-" + hex.EncodeToString(sum[:12])
+	return hex.EncodeToString(sum[:12])
+}
+
+func jiraDedupLabel(deliveryID, immutableMsgID, nodeID string) string {
+	return "mc-dedup-" + jiraDeliveryToken(deliveryID, immutableMsgID, nodeID)
+}
+
+func jiraCommentRef(deliveryID, immutableMsgID, nodeID string) string {
+	return "mailchute-ref:" + jiraDeliveryToken(deliveryID, immutableMsgID, nodeID)
+}
+
+var jiraSingleLineReplacer = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ")
+
+func sanitizeJiraHeaderValue(s string) string {
+	return strings.TrimSpace(sanitizeText(jiraSingleLineReplacer.Replace(s)))
+}
+
+func formatJiraEmailFrom(em EmailContext) string {
+	from := sanitizeJiraHeaderValue(em.From)
+	name := sanitizeJiraHeaderValue(em.FromName)
+	if name != "" && from != "" && !strings.EqualFold(name, from) {
+		return name + " <" + from + ">"
+	}
+	if from != "" {
+		return from
+	}
+	return name
+}
+
+// BuildJiraDescription expands a Jira or JSM issue description from em and node.
+// When email bodies are permitted and available and node.MessageTemplate is empty
+// or the default "{{body_preview}}", it builds a structured header followed by the
+// full plain-text body.
+func BuildJiraDescription(em EmailContext, node NodeConfig) string {
+	effective := em
+	effective.IncludeBody = em.IncludeBody && node.IncludeBody
+	if !effective.IncludeBody {
+		effective.Body = ""
+		effective.UniqueBody = ""
+	}
+	tmpl := strings.TrimSpace(node.MessageTemplate)
+	if effective.IncludeBody && (tmpl == "" || tmpl == "{{body_preview}}") {
+		body := sanitizeText(effective.Body)
+		if body != "" {
+			var header []string
+			if from := formatJiraEmailFrom(effective); from != "" {
+				header = append(header, "From: "+from)
+			}
+			if !effective.ReceivedAt.IsZero() {
+				header = append(header, "Date: "+effective.ReceivedAt.UTC().Format(time.RFC3339))
+			}
+			if IsAllowedOWALink(effective.WebLink) {
+				header = append(header, "Link: "+effective.WebLink)
+			}
+			if len(header) > 0 {
+				return strings.Join(header, "\n") + "\n\n" + body
+			}
+			return body
+		}
+	}
+	return ExpandTemplate(orDefault(node.MessageTemplate, "{{body_preview}}"), effective)
+}
+
+func isJiraWikiBreakoutByte(ch byte) bool {
+	switch ch {
+	case '{', '}', '[', ']', '!', '|', '\\':
+		return true
+	default:
+		return false
+	}
+}
+
+// EscapeJiraWikiMarkup neutralizes Jira wiki-markup injection in untrusted text
+// in a single pass while preserving ordinary Windows file paths verbatim.
+func EscapeJiraWikiMarkup(s string) string {
+	clean := sanitizeText(strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(s))
+	if clean == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(clean) + len(clean)/8)
+	atLineStart := true
+	for i := 0; i < len(clean); i++ {
+		ch := clean[i]
+		if ch == '\n' {
+			b.WriteByte('\n')
+			atLineStart = true
+			continue
+		}
+		if atLineStart {
+			if ch == ' ' || ch == '\t' {
+				b.WriteByte(ch)
+				continue
+			}
+			if ch == 'h' && i+2 < len(clean) && clean[i+1] >= '1' && clean[i+1] <= '6' && clean[i+2] == '.' &&
+				(i+3 == len(clean) || clean[i+3] == ' ' || clean[i+3] == '\t') {
+				b.WriteByte('h')
+				b.WriteByte(clean[i+1])
+				b.WriteString(`\.`)
+				i += 2
+				atLineStart = false
+				continue
+			}
+			if ch == 'b' && i+2 < len(clean) && clean[i+1] == 'q' && clean[i+2] == '.' &&
+				(i+3 == len(clean) || clean[i+3] == ' ' || clean[i+3] == '\t') {
+				b.WriteString(`bq\.`)
+				i += 2
+				atLineStart = false
+				continue
+			}
+			if ch == '-' && i+3 < len(clean) && clean[i+1] == '-' && clean[i+2] == '-' && clean[i+3] == '-' {
+				b.WriteString(`\-`)
+				atLineStart = false
+				continue
+			}
+			if ch == '*' || ch == '#' || ch == '-' {
+				j := i
+				for j < len(clean) && (clean[j] == '*' || clean[j] == '#' || clean[j] == '-') {
+					j++
+				}
+				if j < len(clean) && (clean[j] == ' ' || clean[j] == '\t') {
+					b.WriteByte('\\')
+					b.WriteByte(ch)
+					atLineStart = false
+					continue
+				}
+			}
+			atLineStart = false
+		}
+		switch ch {
+		case '{', '}', '[', ']', '!', '|':
+			b.WriteByte('\\')
+			b.WriteByte(ch)
+		case '\\':
+			b.WriteByte('\\')
+			if i+1 == len(clean) || clean[i+1] == '\n' || isJiraWikiBreakoutByte(clean[i+1]) {
+				b.WriteByte(' ')
+			}
+		default:
+			b.WriteByte(ch)
+		}
+	}
+	return b.String()
 }
 
 func (p *jiraProvider) labelsCapKey(apiBase string, sec jiraSecrets, projectKey, issueType string) string {
@@ -638,15 +805,44 @@ type httpStatusError struct {
 func (e *httpStatusError) Error() string { return "http status error" }
 
 func expandJiraSummaryAndDesc(payload DeliveryPayload, em EmailContext) (summary, descText string) {
-	rawSummary := strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(
+	rawSummary := jiraSingleLineReplacer.Replace(
 		ExpandTemplate(orDefault(payload.Node.TitleTemplate, "{{subject}}"), em),
 	)
 	summary = truncateRunes(strings.TrimSpace(rawSummary), jiraMaxSummaryRune)
 	if summary == "" {
 		summary = "Email notification"
 	}
-	descText = ExpandTemplate(orDefault(payload.Node.MessageTemplate, "{{body_preview}}"), em)
+	descText = BuildJiraDescription(em, payload.Node)
 	return summary, descText
+}
+
+func jiraOverflowBodyBytes(body string) []byte {
+	clean := sanitizeText(strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(body))
+	if strings.TrimSpace(clean) == "" {
+		return nil
+	}
+	return []byte(truncateUTF8Bytes(clean, jiraMaxOverflowBodyBytes))
+}
+
+func jiraThreadLinkUpsert(
+	payload DeliveryPayload,
+	em EmailContext,
+	resolved jiraResolvedConfig,
+	projectKey, issueKey string,
+	isJSM bool,
+) *db.IntegrationThreadLinkUpsert {
+	if payload.Node.Params["thread_comments"] != "1" || em.ConversationID == "" {
+		return nil
+	}
+	return &db.IntegrationThreadLinkUpsert{
+		ConversationID: em.ConversationID,
+		ProjectKey:     projectKey,
+		OriginNodeID:   payload.Node.NodeID,
+		Origin:         resolved.browseBase,
+		IssueKey:       issueKey,
+		IsJSM:          isJSM,
+		InternetMsgID:  em.InternetMessageID,
+	}
 }
 
 func (p *jiraProvider) Deliver(ctx context.Context, client *SafeHTTPClient, configJSON, secretsJSON []byte, payload DeliveryPayload, attempt int) (DeliverResult, error) {
@@ -663,13 +859,25 @@ func (p *jiraProvider) Deliver(ctx context.Context, client *SafeHTTPClient, conf
 
 	projectKey := payload.Node.Params["project_key"]
 	em := effectiveEmailContext(payload)
+	_, hasRT := payload.Node.Params["request_type_id"]
+
+	deleteStaleLink := false
+	if payload.Node.Params["thread_comments"] == "1" && payload.ThreadLink != nil {
+		if payload.ThreadLink.Origin != resolved.browseBase {
+			deleteStaleLink = true
+		} else {
+			return p.deliverJiraComment(ctx, client, resolved, projectKey, hasRT, em, payload, attempt)
+		}
+	}
+
 	dedupLabel := jiraDedupLabel(em.DeliveryID, em.ImmutableMsgID, payload.Node.NodeID)
 
-	if _, hasRT := payload.Node.Params["request_type_id"]; hasRT {
-		return p.deliverJSM(ctx, client, resolved, projectKey, dedupLabel, em, payload, attempt)
+	if hasRT {
+		return p.deliverJSM(ctx, client, resolved, projectKey, dedupLabel, em, payload, attempt, deleteStaleLink)
 	}
 
 	issueType := payload.Node.Params["issue_type"]
+	attachOverflowEligible := payload.AllowBody && payload.Node.IncludeBody && strings.TrimSpace(em.Body) != ""
 
 	if attempt > 0 || payload.PriorClaimed {
 		existingKey, found, serr := p.searchExistingIssue(ctx, client, resolved.jiraBase, resolved.auth, projectKey, dedupLabel)
@@ -681,17 +889,33 @@ func (p *jiraProvider) Deliver(ctx context.Context, client *SafeHTTPClient, conf
 			return scrubTransportResult(serr, "jira")
 		}
 		if found {
-			return DeliverResult{
-				ExternalURL:    resolved.browseBase + "/browse/" + existingKey,
-				ConnErrorClass: ConnErrNone,
-			}, nil
+			res := DeliverResult{
+				ExternalURL:      resolved.browseBase + "/browse/" + existingKey,
+				DeliveryKind:     "create",
+				TargetIssueKey:   existingKey,
+				ThreadLinkUpsert: jiraThreadLinkUpsert(payload, em, resolved, projectKey, existingKey, false),
+				DeleteStaleLink:  deleteStaleLink,
+				ConnErrorClass:   ConnErrNone,
+			}
+			if attachOverflowEligible {
+				summary, descText := expandJiraSummaryAndDesc(payload, em)
+				if _, descTruncated, bErr := buildJiraIssuePayload(projectKey, issueType, summary, descText, dedupLabel, true); bErr == nil && descTruncated {
+					res.OverflowBody = jiraOverflowBodyBytes(em.Body)
+					res.OverflowIsJSM = false
+				}
+			}
+			return res, nil
 		}
 	}
 
 	summary, descText := expandJiraSummaryAndDesc(payload, em)
 	includeLabels := p.resolveSupportsLabels(ctx, client, resolved, projectKey, issueType)
 
-	rawBody := buildJiraIssuePayload(projectKey, issueType, summary, descText, dedupLabel, includeLabels)
+	rawBody, descTruncated, err := buildJiraIssuePayload(projectKey, issueType, summary, descText, dedupLabel, includeLabels)
+	if err != nil {
+		msg := "jira request payload exceeded maximum size"
+		return DeliverResult{Permanent: true, ConnErrorClass: ConnErrNone, ScrubbedError: msg}, errors.New(msg)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, resolved.jiraBase+"/issue", bytes.NewReader(rawBody))
 	if err != nil {
 		return DeliverResult{Permanent: true, ScrubbedError: ErrInvalidConfig.Error()}, ErrInvalidConfig
@@ -722,20 +946,28 @@ func (p *jiraProvider) Deliver(ctx context.Context, client *SafeHTTPClient, conf
 		msg := "jira returned invalid issue key"
 		return DeliverResult{Permanent: true, ConnErrorClass: ConnErrNone, ScrubbedError: msg}, errors.New(msg)
 	}
-	return DeliverResult{
-		ExternalURL:    resolved.browseBase + "/browse/" + issueKey,
-		ConnErrorClass: ConnErrNone,
-	}, nil
+	res := DeliverResult{
+		ExternalURL:      resolved.browseBase + "/browse/" + issueKey,
+		DeliveryKind:     "create",
+		TargetIssueKey:   issueKey,
+		ThreadLinkUpsert: jiraThreadLinkUpsert(payload, em, resolved, projectKey, issueKey, false),
+		DeleteStaleLink:  deleteStaleLink,
+		ConnErrorClass:   ConnErrNone,
+	}
+	if descTruncated && attachOverflowEligible {
+		res.OverflowBody = jiraOverflowBodyBytes(em.Body)
+	}
+	return res, nil
 }
 
-type adfText struct {
+type adfInline struct {
 	Type string `json:"type"`
-	Text string `json:"text"`
+	Text string `json:"text,omitempty"`
 }
 
 type adfParagraph struct {
-	Type    string    `json:"type"`
-	Content []adfText `json:"content"`
+	Type    string      `json:"type"`
+	Content []adfInline `json:"content"`
 }
 
 type adfDoc struct {
@@ -744,23 +976,48 @@ type adfDoc struct {
 	Content []adfParagraph `json:"content"`
 }
 
+func marshalJSONNoEscapeHTML(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
 func buildADFDoc(text string) adfDoc {
 	normalized := strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(text)
 	content := make([]adfParagraph, 0)
+	var cur []adfInline
+	flush := func() {
+		if len(cur) == 0 || len(content) >= jiraMaxADFParagraphs {
+			cur = nil
+			return
+		}
+		content = append(content, adfParagraph{
+			Type:    "paragraph",
+			Content: cur,
+		})
+		cur = nil
+	}
 	for _, line := range strings.Split(normalized, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
+			flush()
+			if len(content) >= jiraMaxADFParagraphs {
+				break
+			}
 			continue
 		}
-		content = append(content, adfParagraph{
-			Type: "paragraph",
-			Content: []adfText{
-				{Type: "text", Text: trimmed},
-			},
-		})
-		if len(content) >= jiraMaxADFParagraphs {
-			break
+		if len(cur) > 0 {
+			cur = append(cur, adfInline{Type: "hardBreak"})
 		}
+		cur = append(cur, adfInline{Type: "text", Text: trimmed})
+	}
+	flush()
+	if len(content) == 0 {
+		content = []adfParagraph{{Type: "paragraph", Content: []adfInline{}}}
 	}
 	return adfDoc{
 		Type:    "doc",
@@ -769,41 +1026,52 @@ func buildADFDoc(text string) adfDoc {
 	}
 }
 
-func fitJiraPayload(descText string, encode func(string) ([]byte, error)) ([]byte, bool) {
-	descText = truncateUTF8Bytes(descText, jiraMaxPayloadSize)
-	b, err := encode(descText)
+var errJiraPayloadTooLarge = errors.New("jira request payload exceeded maximum size")
+
+func fitBoundedJiraPayload(text string, encode func(prefix string, truncated bool) ([]byte, error)) ([]byte, bool, error) {
+	if len(text) <= jiraMaxPayloadSize {
+		full, err := encode(text, false)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(full) <= jiraMaxPayloadSize {
+			return full, false, nil
+		}
+	}
+
+	best, err := encode("", true)
 	if err != nil {
-		return nil, false
+		return nil, false, err
 	}
-	if len(b) <= jiraMaxPayloadSize {
-		return b, true
+	if len(best) > jiraMaxPayloadSize {
+		return nil, false, errJiraPayloadTooLarge
 	}
-	base, err := encode("")
-	if err != nil || len(base) > jiraMaxPayloadSize {
-		return nil, false
+
+	maxLen := len(text)
+	if maxLen > jiraMaxPayloadSize {
+		maxLen = jiraMaxPayloadSize
 	}
-	lo, hi := 0, len(descText)
-	best := base
+	lo, hi := 1, maxLen
 	for lo <= hi {
 		mid := (lo + hi) / 2
-		cand := truncateUTF8Bytes(descText, mid)
-		cb, err := encode(cand)
-		if err != nil {
-			hi = mid - 1
-			continue
-		}
-		if len(cb) <= jiraMaxPayloadSize {
+		cand := truncateUTF8Bytes(text, mid)
+		cb, cerr := encode(cand, true)
+		if cerr == nil && len(cb) <= jiraMaxPayloadSize {
 			best = cb
 			lo = mid + 1
 		} else {
 			hi = mid - 1
 		}
 	}
-	return best, true
+	return best, true, nil
 }
 
-func buildJiraIssuePayload(projectKey, issueType, summary, descText, dedupLabel string, includeLabels bool) []byte {
-	encode := func(desc string) ([]byte, error) {
+func buildJiraIssuePayload(projectKey, issueType, summary, descText, dedupLabel string, includeLabels bool) ([]byte, bool, error) {
+	return fitBoundedJiraPayload(descText, func(prefix string, truncated bool) ([]byte, error) {
+		desc := prefix
+		if truncated {
+			desc += jiraDescTruncationFooter
+		}
 		fields := map[string]any{
 			"project":     map[string]string{"key": projectKey},
 			"issuetype":   map[string]string{"name": issueType},
@@ -813,11 +1081,8 @@ func buildJiraIssuePayload(projectKey, issueType, summary, descText, dedupLabel 
 		if includeLabels {
 			fields["labels"] = []string{dedupLabel}
 		}
-		return json.Marshal(map[string]any{"fields": fields})
-	}
-
-	out, _ := fitJiraPayload(descText, encode)
-	return out
+		return marshalJSONNoEscapeHTML(map[string]any{"fields": fields})
+	})
 }
 
 func credFingerprint(apiBase, email, apiToken string) string {
@@ -873,24 +1138,37 @@ func (p *jiraProvider) cachePUTDisabled(key string, now time.Time) {
 	p.putCapCache[key] = now.Add(jiraPUTCapTTL)
 }
 
-func buildJSMRequestPayload(serviceDeskID, requestTypeID, summary, descText string, omitSet map[string]bool, entries []JSMFieldEntry, em EmailContext) ([]byte, bool) {
+type jsmADFSlot struct {
+	fieldID       string
+	raw           string
+	isDescription bool
+}
+
+func buildJSMRequestPayload(serviceDeskID, requestTypeID, summary, descText string, omitSet map[string]bool, entries []JSMFieldEntry, em EmailContext, attachOverflowEligible bool) ([]byte, bool, bool) {
 	fields := make(map[string]any, len(entries)+2)
 	if !omitSet["summary"] {
 		fields["summary"] = summary
+	}
+	slots := make([]jsmADFSlot, 0, len(entries)+1)
+	if !omitSet["description"] {
+		slots = append(slots, jsmADFSlot{
+			fieldID:       "description",
+			raw:           descText,
+			isDescription: true,
+		})
 	}
 	for _, entry := range entries {
 		switch JSMFieldKind(entry.Kind) {
 		case JSMFieldOption:
 			fields[entry.ID] = map[string]string{"id": entry.Value}
 		case JSMFieldTextField:
-			tf := strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(ExpandTemplate(entry.Value, em))
+			tf := jiraSingleLineReplacer.Replace(ExpandTemplate(entry.Value, em))
 			fields[entry.ID] = truncateRunes(strings.TrimSpace(tf), jsmMaxTextFieldRunes)
 		case JSMFieldTextArea:
-			expanded := ExpandTemplate(entry.Value, em)
-			if len(expanded) > jiraMaxPayloadSize {
-				return nil, false
-			}
-			fields[entry.ID] = buildADFDoc(expanded)
+			slots = append(slots, jsmADFSlot{
+				fieldID: entry.ID,
+				raw:     ExpandTemplate(entry.Value, em),
+			})
 		case JSMFieldDate:
 			fields[entry.ID] = entry.Value
 		case JSMFieldNumber:
@@ -904,11 +1182,8 @@ func buildJSMRequestPayload(serviceDeskID, requestTypeID, summary, descText stri
 		}
 	}
 
-	encode := func(desc string) ([]byte, error) {
-		if !omitSet["description"] {
-			fields["description"] = buildADFDoc(desc)
-		}
-		return json.Marshal(map[string]any{
+	encodeMap := func() ([]byte, error) {
+		return marshalJSONNoEscapeHTML(map[string]any{
 			"isAdfRequest":       true,
 			"serviceDeskId":      serviceDeskID,
 			"requestTypeId":      requestTypeID,
@@ -916,14 +1191,70 @@ func buildJSMRequestPayload(serviceDeskID, requestTypeID, summary, descText stri
 		})
 	}
 
-	if omitSet["description"] {
-		b, err := encode("")
+	if len(slots) == 0 {
+		b, err := encodeMap()
 		if err != nil || len(b) > jiraMaxPayloadSize {
-			return nil, false
+			return nil, false, false
 		}
-		return b, true
+		return b, false, true
 	}
-	return fitJiraPayload(descText, encode)
+
+	totalRaw := 0
+	for _, sl := range slots {
+		totalRaw += len(sl.raw)
+	}
+	if totalRaw <= jiraMaxPayloadSize {
+		for _, sl := range slots {
+			fields[sl.fieldID] = buildADFDoc(sl.raw)
+		}
+		b, err := encodeMap()
+		if err == nil && len(b) <= jiraMaxPayloadSize {
+			return b, false, true
+		}
+	}
+
+	encodeWithCap := func(capBytes int) ([]byte, bool, error) {
+		overflowTrunc := false
+		for _, sl := range slots {
+			text := sl.raw
+			if len(text) > capBytes {
+				footer := jiraFieldTruncationFooter
+				if sl.isDescription || attachOverflowEligible {
+					footer = jiraDescTruncationFooter
+					overflowTrunc = true
+				}
+				if capBytes > len(footer) {
+					text = truncateUTF8Bytes(sl.raw, capBytes-len(footer)) + footer
+				} else {
+					text = truncateUTF8Bytes(sl.raw, capBytes)
+				}
+			}
+			fields[sl.fieldID] = buildADFDoc(text)
+		}
+		b, err := encodeMap()
+		return b, overflowTrunc, err
+	}
+
+	base, baseOverflowTrunc, err := encodeWithCap(0)
+	if err != nil || len(base) > jiraMaxPayloadSize {
+		return nil, false, false
+	}
+
+	lo, hi := 0, jiraMaxPayloadSize
+	best := base
+	bestOverflowTrunc := baseOverflowTrunc
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		cb, overflowTrunc, cerr := encodeWithCap(mid)
+		if cerr == nil && len(cb) <= jiraMaxPayloadSize {
+			best = cb
+			bestOverflowTrunc = overflowTrunc
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best, bestOverflowTrunc, true
 }
 
 func scrubJSMBadRequestSummary(status int, body []byte, sentFieldIDs map[string]struct{}) string {
@@ -998,6 +1329,7 @@ func (p *jiraProvider) deliverJSM(
 	em EmailContext,
 	payload DeliveryPayload,
 	attempt int,
+	deleteStaleLink bool,
 ) (DeliverResult, error) {
 	serviceDeskID := payload.Node.Params["service_desk_id"]
 	requestTypeID := payload.Node.Params["request_type_id"]
@@ -1008,6 +1340,12 @@ func (p *jiraProvider) deliverJSM(
 		if err != nil {
 			return DeliverResult{Permanent: true, ScrubbedError: ErrInvalidNodeParams.Error()}, ErrInvalidNodeParams
 		}
+	}
+
+	attachOverflowEligible := payload.AllowBody && payload.Node.IncludeBody && strings.TrimSpace(em.Body) != ""
+	omitSet := make(map[string]bool, len(fieldPayload.Omit))
+	for _, o := range fieldPayload.Omit {
+		omitSet[o] = true
 	}
 
 	if attempt > 0 || payload.PriorClaimed {
@@ -1027,18 +1365,27 @@ func (p *jiraProvider) deliverJSM(
 				return scrubTransportResult(serr, "jira")
 			}
 		} else if found {
-			return DeliverResult{
-				ExternalURL:    resolved.browseBase + "/browse/" + existingKey,
-				ConnErrorClass: ConnErrNone,
-			}, nil
+			res := DeliverResult{
+				ExternalURL:      resolved.browseBase + "/browse/" + existingKey,
+				DeliveryKind:     "create",
+				TargetIssueKey:   existingKey,
+				ThreadLinkUpsert: jiraThreadLinkUpsert(payload, em, resolved, projectKey, existingKey, true),
+				DeleteStaleLink:  deleteStaleLink,
+				ConnErrorClass:   ConnErrNone,
+			}
+			if attachOverflowEligible {
+				summary, descText := expandJiraSummaryAndDesc(payload, em)
+				if _, overflowTrunc, ok := buildJSMRequestPayload(serviceDeskID, requestTypeID, summary, descText, omitSet, fieldPayload.Fields, em, attachOverflowEligible); ok && overflowTrunc {
+					res.OverflowBody = jiraOverflowBodyBytes(em.Body)
+					res.OverflowIsJSM = true
+					res.OverflowServiceDeskID = serviceDeskID
+				}
+			}
+			return res, nil
 		}
 	}
 
 	summary, descText := expandJiraSummaryAndDesc(payload, em)
-	omitSet := make(map[string]bool, len(fieldPayload.Omit))
-	for _, o := range fieldPayload.Omit {
-		omitSet[o] = true
-	}
 	sentFieldIDs := make(map[string]struct{}, len(fieldPayload.Fields)+2)
 	if !omitSet["summary"] {
 		sentFieldIDs["summary"] = struct{}{}
@@ -1050,7 +1397,7 @@ func (p *jiraProvider) deliverJSM(
 		sentFieldIDs[entry.ID] = struct{}{}
 	}
 
-	rawBody, ok := buildJSMRequestPayload(serviceDeskID, requestTypeID, summary, descText, omitSet, fieldPayload.Fields, em)
+	rawBody, overflowTrunc, ok := buildJSMRequestPayload(serviceDeskID, requestTypeID, summary, descText, omitSet, fieldPayload.Fields, em, attachOverflowEligible)
 	if !ok {
 		msg := "jira request payload exceeded maximum size"
 		return DeliverResult{Permanent: true, ConnErrorClass: ConnErrNone, ScrubbedError: msg}, errors.New(msg)
@@ -1154,8 +1501,609 @@ func (p *jiraProvider) deliverJSM(
 		}
 	}
 
+	res := DeliverResult{
+		ExternalURL:      resolved.browseBase + "/browse/" + issueKey,
+		DeliveryKind:     "create",
+		TargetIssueKey:   issueKey,
+		ThreadLinkUpsert: jiraThreadLinkUpsert(payload, em, resolved, projectKey, issueKey, true),
+		DeleteStaleLink:  deleteStaleLink,
+		ConnErrorClass:   ConnErrNone,
+	}
+	if overflowTrunc && attachOverflowEligible {
+		res.OverflowBody = jiraOverflowBodyBytes(em.Body)
+		res.OverflowIsJSM = true
+		res.OverflowServiceDeskID = serviceDeskID
+	}
+	return res, nil
+}
+
+func jiraCommentURL(browseBase, issueKey, commentID string) string {
+	base := browseBase + "/browse/" + issueKey
+	trimmed := strings.TrimSpace(commentID)
+	if jiraNumericIDRe.MatchString(trimmed) {
+		return base + "?focusedCommentId=" + trimmed
+	}
+	return base
+}
+
+func parseCommentID(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return strings.TrimSpace(s)
+	}
+	var n json.Number
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&n); err == nil {
+		return strings.TrimSpace(n.String())
+	}
+	return ""
+}
+
+func extractADFOrPlainText(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	var b strings.Builder
+	var walk func(any)
+	walk = func(node any) {
+		switch n := node.(type) {
+		case string:
+			b.WriteString(n)
+		case map[string]any:
+			switch n["type"] {
+			case "text":
+				if t, ok := n["text"].(string); ok {
+					b.WriteString(t)
+				}
+			case "hardBreak":
+				b.WriteByte('\n')
+			}
+			if c, ok := n["content"]; ok {
+				walk(c)
+			}
+		case []any:
+			for _, item := range n {
+				walk(item)
+			}
+		}
+	}
+	walk(v)
+	return b.String()
+}
+
+func classifyJiraCommentStatus(code int, hdr http.Header) (DeliverResult, error) {
+	switch code {
+	case http.StatusNotFound, http.StatusBadRequest, http.StatusForbidden:
+		msg := "issue unavailable, closed, or account cannot add internal notes"
+		return DeliverResult{
+			Permanent:      true,
+			ConnErrorClass: ConnErrNone,
+			ScrubbedError:  msg,
+		}, errors.New(msg)
+	case http.StatusUnauthorized:
+		msg := "jira returned HTTP 401"
+		return DeliverResult{
+			Permanent:      false,
+			ConnErrorClass: ConnErrAuthOrGone,
+			ScrubbedError:  msg,
+		}, errors.New(msg)
+	case http.StatusTooManyRequests:
+		msg := "jira returned HTTP 429"
+		return DeliverResult{
+			Permanent:      false,
+			ConnErrorClass: ConnErrTransient,
+			RetryAfter:     parseRetryAfter(hdr),
+			ScrubbedError:  msg,
+		}, errors.New(msg)
+	default:
+		return classifyHTTPStatus(code, hdr, "jira")
+	}
+}
+
+func classifyJiraPreCheckError(err error) (DeliverResult, error) {
+	if errors.Is(err, ErrInvalidConfig) {
+		return DeliverResult{Permanent: true, ScrubbedError: ErrInvalidConfig.Error()}, ErrInvalidConfig
+	}
+	var hse *httpStatusError
+	if errors.As(err, &hse) {
+		return classifyJiraCommentStatus(hse.status, hse.hdr)
+	}
+	if errors.Is(err, ErrBlockedAddress) || errors.Is(err, ErrRedirectRefused) ||
+		errors.Is(err, ErrURLNotAllowed) || errors.Is(err, ErrTimeout) ||
+		errors.Is(err, ErrTransport) || errors.Is(err, ErrResponseTooLarge) {
+		return scrubTransportResult(err, "jira")
+	}
+	return DeliverResult{ConnErrorClass: ConnErrTransient, ScrubbedError: err.Error()}, err
+}
+
+func (p *jiraProvider) lookupIssueProjectType(ctx context.Context, client *SafeHTTPClient, resolved jiraResolvedConfig, issueKey string) (string, string, error) {
+	preCtx, cancel := context.WithTimeout(ctx, jiraPreCheckTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(preCtx, http.MethodGet, resolved.jiraBase+"/issue/"+url.PathEscape(issueKey)+"?fields=project", nil)
+	if err != nil {
+		return "", "", ErrInvalidConfig
+	}
+	req.Header.Set("Authorization", resolved.auth)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := client.DoWithMaxBody(req, defaultMaxBodyBytes)
+	if err != nil {
+		return "", "", err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return "", "", &httpStatusError{status: resp.StatusCode, hdr: resp.Header}
+	}
+	var doc struct {
+		Key    string `json:"key"`
+		Fields struct {
+			Project struct {
+				ProjectTypeKey string `json:"projectTypeKey"`
+			} `json:"project"`
+		} `json:"fields"`
+	}
+	if err := json.Unmarshal(resp.Body, &doc); err != nil {
+		return "", "", errors.New("jira issue project type lookup returned invalid response")
+	}
+	canonicalKey := issueKey
+	if k := strings.TrimSpace(doc.Key); k != "" {
+		if !jiraIssueKeyRe.MatchString(k) {
+			return "", "", errors.New("jira issue project type lookup returned invalid issue key")
+		}
+		canonicalKey = k
+	}
+	projectType := strings.TrimSpace(doc.Fields.Project.ProjectTypeKey)
+	if projectType == "" {
+		return "", "", errors.New("jira issue project type unavailable")
+	}
+	return canonicalKey, projectType, nil
+}
+
+func (p *jiraProvider) findExistingComment(ctx context.Context, client *SafeHTTPClient, resolved jiraResolvedConfig, issueKey, refToken string, allowJSMFallback bool) (string, bool, DeliverResult, error) {
+	v3Ctx, v3Cancel := context.WithTimeout(ctx, jiraCommentDedupTimeout)
+	v3URL := resolved.jiraBase + "/issue/" + url.PathEscape(issueKey) + "/comment?orderBy=-created&maxResults=10"
+	req, err := http.NewRequestWithContext(v3Ctx, http.MethodGet, v3URL, nil)
+	if err != nil {
+		v3Cancel()
+		return "", false, DeliverResult{Permanent: true, ScrubbedError: ErrInvalidConfig.Error()}, ErrInvalidConfig
+	}
+	req.Header.Set("Authorization", resolved.auth)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := client.DoWithMaxBody(req, maxAllowedResponseBodyBytes)
+	v3Cancel()
+	if err != nil {
+		dr, serr := scrubTransportResult(err, "jira")
+		return "", false, dr, serr
+	}
+
+	if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
+		var out struct {
+			Comments []struct {
+				ID   json.RawMessage `json:"id"`
+				Body any             `json:"body"`
+			} `json:"comments"`
+		}
+		if err := json.Unmarshal(resp.Body, &out); err != nil {
+			msg := "jira comment list returned invalid response"
+			return "", false, DeliverResult{ConnErrorClass: ConnErrTransient, ScrubbedError: msg}, errors.New(msg)
+		}
+		for _, c := range out.Comments {
+			if strings.Contains(extractADFOrPlainText(c.Body), refToken) {
+				return parseCommentID(c.ID), true, DeliverResult{}, nil
+			}
+		}
+		return "", false, DeliverResult{}, nil
+	}
+
+	if resp.StatusCode != http.StatusForbidden || !allowJSMFallback {
+		dr, cerr := classifyJiraCommentStatus(resp.StatusCode, resp.Header)
+		return "", false, dr, cerr
+	}
+
+	jsmCtx, jsmCancel := context.WithTimeout(ctx, jiraCommentDedupJSMTotalTimeout)
+	defer jsmCancel()
+
+	start := 0
+	for page := 0; page < jiraCommentDedupJSMMaxPages; page++ {
+		pageCtx, pageCancel := context.WithTimeout(jsmCtx, jiraCommentDedupTimeout)
+		jsmURL := resolved.jsmBase + "/request/" + url.PathEscape(issueKey) +
+			"/comment?internal=true&public=false&start=" + strconv.Itoa(start) +
+			"&limit=" + strconv.Itoa(jiraCommentDedupJSMPageLimit)
+		jreq, jerr := http.NewRequestWithContext(pageCtx, http.MethodGet, jsmURL, nil)
+		if jerr != nil {
+			pageCancel()
+			return "", false, DeliverResult{Permanent: true, ScrubbedError: ErrInvalidConfig.Error()}, ErrInvalidConfig
+		}
+		jreq.Header.Set("Authorization", resolved.auth)
+		jreq.Header.Set("Accept", "application/json")
+		jresp, jerr := client.DoWithMaxBody(jreq, maxAllowedResponseBodyBytes)
+		pageCancel()
+		if jerr != nil {
+			dr, serr := scrubTransportResult(jerr, "jira")
+			return "", false, dr, serr
+		}
+		if jresp.StatusCode < 200 || jresp.StatusCode > 299 {
+			dr, cerr := classifyJiraCommentStatus(jresp.StatusCode, jresp.Header)
+			return "", false, dr, cerr
+		}
+		var pageDoc struct {
+			IsLastPage bool `json:"isLastPage"`
+			Values     []struct {
+				ID   json.RawMessage `json:"id"`
+				Body any             `json:"body"`
+			} `json:"values"`
+		}
+		if err := json.Unmarshal(jresp.Body, &pageDoc); err != nil {
+			msg := "jsm comment list returned invalid response"
+			return "", false, DeliverResult{ConnErrorClass: ConnErrTransient, ScrubbedError: msg}, errors.New(msg)
+		}
+		for _, v := range pageDoc.Values {
+			if strings.Contains(extractADFOrPlainText(v.Body), refToken) {
+				return parseCommentID(v.ID), true, DeliverResult{}, nil
+			}
+		}
+		if pageDoc.IsLastPage || len(pageDoc.Values) == 0 {
+			break
+		}
+		start += len(pageDoc.Values)
+	}
+	return "", false, DeliverResult{}, nil
+}
+
+func selectCommentReplyBody(em EmailContext) string {
+	if em.IncludeBody {
+		if u := strings.TrimSpace(sanitizeText(em.UniqueBody)); u != "" {
+			return u
+		}
+		if b := strings.TrimSpace(sanitizeText(em.Body)); b != "" {
+			return b
+		}
+	}
+	return strings.TrimSpace(sanitizeText(em.BodyPreview))
+}
+
+func buildCommentHeaderLines(em EmailContext, escapeWiki bool) string {
+	lines := []string{jiraCommentProvenance}
+	if from := truncateRunes(formatJiraEmailFrom(em), jiraMaxSummaryRune); from != "" {
+		if escapeWiki {
+			from = EscapeJiraWikiMarkup(from)
+		}
+		lines = append(lines, "From: "+from)
+	}
+	if !em.ReceivedAt.IsZero() {
+		lines = append(lines, "Date: "+em.ReceivedAt.UTC().Format(time.RFC3339))
+	}
+	if subj := truncateRunes(sanitizeJiraHeaderValue(em.Subject), jiraMaxSummaryRune); subj != "" {
+		if escapeWiki {
+			subj = EscapeJiraWikiMarkup(subj)
+		}
+		lines = append(lines, "Subject: "+subj)
+	}
+	if IsAllowedOWALink(em.WebLink) {
+		lines = append(lines, "Link: "+em.WebLink)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func formatCommentBody(header, body, truncNotice, footer string) string {
+	if body != "" {
+		return header + "\n\n" + body + truncNotice + footer
+	}
+	return header + truncNotice + footer
+}
+
+// BuildJiraCommentPreview renders the plain-text preview of a Jira or JSM
+// thread-linked reply comment using the same provenance and header format
+// as live comment delivery.
+func BuildJiraCommentPreview(em EmailContext) string {
+	header := buildCommentHeaderLines(em, false)
+	body := selectCommentReplyBody(em)
+	return formatCommentBody(header, body, "", "")
+}
+
+func buildJSMCommentPayload(em EmailContext, refToken string) ([]byte, error) {
+	header := buildCommentHeaderLines(em, true)
+	footer := "\n\n" + refToken
+	rawReply := selectCommentReplyBody(em)
+
+	// Truncation occurs before EscapeJiraWikiMarkup so escape pairs are never split.
+	out, _, err := fitBoundedJiraPayload(rawReply, func(prefix string, truncated bool) ([]byte, error) {
+		truncNotice := ""
+		if truncated {
+			truncNotice = jiraCommentTruncationFooter
+		}
+		body := formatCommentBody(header, EscapeJiraWikiMarkup(prefix), truncNotice, footer)
+		return marshalJSONNoEscapeHTML(map[string]any{
+			"body":   body,
+			"public": false,
+		})
+	})
+	return out, err
+}
+
+func buildStandardJiraCommentPayload(em EmailContext, refToken string) ([]byte, error) {
+	header := buildCommentHeaderLines(em, false)
+	footer := "\n\n" + refToken
+	rawReply := selectCommentReplyBody(em)
+
+	out, _, err := fitBoundedJiraPayload(rawReply, func(prefix string, truncated bool) ([]byte, error) {
+		truncNotice := ""
+		if truncated {
+			truncNotice = jiraCommentTruncationFooter
+		}
+		text := formatCommentBody(header, prefix, truncNotice, footer)
+		return marshalJSONNoEscapeHTML(map[string]any{
+			"body": buildADFDoc(text),
+		})
+	})
+	return out, err
+}
+
+func (p *jiraProvider) deliverJiraComment(
+	ctx context.Context,
+	client *SafeHTTPClient,
+	resolved jiraResolvedConfig,
+	projectKey string,
+	hasRT bool,
+	em EmailContext,
+	payload DeliveryPayload,
+	attempt int,
+) (DeliverResult, error) {
+	issueKey := strings.TrimSpace(payload.ThreadLink.IssueKey)
+	if !jiraIssueKeyRe.MatchString(issueKey) {
+		msg := "invalid linked jira issue key"
+		return DeliverResult{Permanent: true, ConnErrorClass: ConnErrNone, ScrubbedError: msg}, errors.New(msg)
+	}
+
+	useJSM := payload.ThreadLink.IsJSM || hasRT
+	if !useJSM {
+		canonicalKey, projectType, err := p.lookupIssueProjectType(ctx, client, resolved, issueKey)
+		if err != nil {
+			return classifyJiraPreCheckError(err)
+		}
+		issueKey = canonicalKey
+		if strings.EqualFold(projectType, "service_desk") {
+			useJSM = true
+		}
+	}
+
+	refToken := jiraCommentRef(em.DeliveryID, em.ImmutableMsgID, payload.Node.NodeID)
+
+	if attempt > 0 || payload.PriorClaimed {
+		foundID, found, dr, err := p.findExistingComment(ctx, client, resolved, issueKey, refToken, useJSM)
+		if err != nil {
+			return dr, err
+		}
+		if found {
+			return DeliverResult{
+				ExternalURL:      jiraCommentURL(resolved.browseBase, issueKey, foundID),
+				DeliveryKind:     "comment",
+				TargetIssueKey:   issueKey,
+				ThreadLinkUpsert: jiraThreadLinkUpsert(payload, em, resolved, projectKey, issueKey, useJSM),
+				ConnErrorClass:   ConnErrNone,
+			}, nil
+		}
+	}
+
+	var rawBody []byte
+	var postURL string
+	var berr error
+	if useJSM {
+		rawBody, berr = buildJSMCommentPayload(em, refToken)
+		postURL = resolved.jsmBase + "/request/" + url.PathEscape(issueKey) + "/comment"
+	} else {
+		rawBody, berr = buildStandardJiraCommentPayload(em, refToken)
+		postURL = resolved.jiraBase + "/issue/" + url.PathEscape(issueKey) + "/comment"
+	}
+	if berr != nil {
+		msg := "failed to build jira comment payload"
+		return DeliverResult{Permanent: true, ConnErrorClass: ConnErrNone, ScrubbedError: msg}, errors.New(msg)
+	}
+
+	postCtx, cancel := context.WithTimeout(ctx, jiraCommentPostTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(postCtx, http.MethodPost, postURL, bytes.NewReader(rawBody))
+	if err != nil {
+		return DeliverResult{Permanent: true, ScrubbedError: ErrInvalidConfig.Error()}, ErrInvalidConfig
+	}
+	req.Header.Set("Authorization", resolved.auth)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := client.DoWithMaxBody(req, maxAllowedResponseBodyBytes)
+	if err != nil {
+		var rbe *responseBodyError
+		if errors.As(err, &rbe) && rbe.status >= 200 && rbe.status <= 299 {
+			msg := "jira comment response unreadable: " + rbe.err.Error()
+			return DeliverResult{
+				Permanent:      false,
+				ConnErrorClass: ConnErrTransient,
+				ScrubbedError:  msg,
+			}, errors.New(msg)
+		}
+		return scrubTransportResult(err, "jira")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return classifyJiraCommentStatus(resp.StatusCode, resp.Header)
+	}
+
+	var created struct {
+		ID        json.RawMessage `json:"id"`
+		JSDPublic *bool           `json:"jsdPublic"`
+	}
+	if err := json.Unmarshal(resp.Body, &created); err != nil {
+		msg := "jira comment returned invalid response"
+		return DeliverResult{
+			Permanent:      false,
+			ConnErrorClass: ConnErrTransient,
+			ScrubbedError:  msg,
+		}, errors.New(msg)
+	}
+	if !useJSM && created.JSDPublic != nil && *created.JSDPublic {
+		p.log(ctx).Info("jira v3 comment returned jsdPublic on non-service-desk project",
+			"project_key", projectKey,
+			"issue_key", issueKey,
+			"delivery_id", em.DeliveryID,
+		)
+	}
+
+	commentID := parseCommentID(created.ID)
 	return DeliverResult{
-		ExternalURL:    resolved.browseBase + "/browse/" + issueKey,
-		ConnErrorClass: ConnErrNone,
+		ExternalURL:      jiraCommentURL(resolved.browseBase, issueKey, commentID),
+		DeliveryKind:     "comment",
+		TargetIssueKey:   issueKey,
+		ThreadLinkUpsert: jiraThreadLinkUpsert(payload, em, resolved, projectKey, issueKey, useJSM),
+		ConnErrorClass:   ConnErrNone,
 	}, nil
+}
+
+func buildOverflowMultipart(filename string, body []byte) ([]byte, string, error) {
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	hdr := make(textproto.MIMEHeader)
+	hdr.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, filename))
+	hdr.Set("Content-Type", "text/plain; charset=utf-8")
+	part, err := mw.CreatePart(hdr)
+	if err != nil {
+		return nil, "", err
+	}
+	if _, err := part.Write(body); err != nil {
+		return nil, "", err
+	}
+	if err := mw.Close(); err != nil {
+		return nil, "", err
+	}
+	return buf.Bytes(), mw.FormDataContentType(), nil
+}
+
+// AttachOverflowBody uploads a best-effort plain-text overflow email body attachment
+// after issue creation commits. JSM issues use JSM's private 2-step temporary attachment
+// API exclusively and never fall back to Jira v3 attachments.
+func (p *jiraProvider) AttachOverflowBody(
+	ctx context.Context,
+	client *SafeHTTPClient,
+	configJSON, secretsJSON []byte,
+	issueKey string,
+	isJSM bool,
+	serviceDeskID string,
+	body []byte,
+) error {
+	if client == nil {
+		return ErrTransport
+	}
+	resolved, err := parseJiraResolvedConfig(configJSON, secretsJSON)
+	if err != nil {
+		return err
+	}
+	if !jiraIssueKeyRe.MatchString(issueKey) {
+		return errors.New("jira: invalid issue key")
+	}
+	if len(body) == 0 {
+		return nil
+	}
+	if isJSM && !jiraNumericIDRe.MatchString(serviceDeskID) {
+		return ErrInvalidNodeParams
+	}
+
+	if !isJSM {
+		_, projectType, err := p.lookupIssueProjectType(ctx, client, resolved, issueKey)
+		if err != nil {
+			var hse *httpStatusError
+			if errors.As(err, &hse) {
+				return fmt.Errorf("jira issue project type lookup returned HTTP %d", hse.status)
+			}
+			return err
+		}
+		if projectType == "" || strings.EqualFold(projectType, "service_desk") {
+			return errors.New("jira overflow attachment refused for service desk project")
+		}
+	}
+
+	filename := "email-body-" + issueKey + ".txt"
+	mpBody, contentType, err := buildOverflowMultipart(filename, body)
+	if err != nil {
+		return err
+	}
+
+	if isJSM {
+		step1URL := resolved.jsmBase + "/servicedesk/" + url.PathEscape(serviceDeskID) + "/attachTemporaryFile"
+		req1, err := http.NewRequestWithContext(ctx, http.MethodPost, step1URL, bytes.NewReader(mpBody))
+		if err != nil {
+			return ErrInvalidConfig
+		}
+		req1.Header.Set("Authorization", resolved.auth)
+		req1.Header.Set("Content-Type", contentType)
+		req1.Header.Set("Accept", "application/json")
+		req1.Header.Set("X-Atlassian-Token", "no-check")
+
+		resp1, err := client.DoWithMaxBody(req1, defaultMaxBodyBytes)
+		if err != nil {
+			return err
+		}
+		if resp1.StatusCode < 200 || resp1.StatusCode > 299 {
+			return fmt.Errorf("jira temporary attachment returned HTTP %d", resp1.StatusCode)
+		}
+		var tempDoc struct {
+			TemporaryAttachments []struct {
+				TemporaryAttachmentID string `json:"temporaryAttachmentId"`
+			} `json:"temporaryAttachments"`
+		}
+		if err := json.Unmarshal(resp1.Body, &tempDoc); err != nil || len(tempDoc.TemporaryAttachments) == 0 {
+			return errors.New("jira temporary attachment returned invalid response")
+		}
+		tempID := strings.TrimSpace(tempDoc.TemporaryAttachments[0].TemporaryAttachmentID)
+		if tempID == "" {
+			return errors.New("jira temporary attachment missing id")
+		}
+
+		finBody, err := marshalJSONNoEscapeHTML(map[string]any{
+			"temporaryAttachmentIds": []string{tempID},
+			"public":                 false,
+		})
+		if err != nil {
+			return err
+		}
+		step2URL := resolved.jsmBase + "/request/" + url.PathEscape(issueKey) + "/attachment"
+		req2, err := http.NewRequestWithContext(ctx, http.MethodPost, step2URL, bytes.NewReader(finBody))
+		if err != nil {
+			return ErrInvalidConfig
+		}
+		req2.Header.Set("Authorization", resolved.auth)
+		req2.Header.Set("Content-Type", "application/json")
+		req2.Header.Set("Accept", "application/json")
+
+		resp2, err := client.DoWithMaxBody(req2, defaultMaxBodyBytes)
+		if err != nil {
+			return err
+		}
+		if resp2.StatusCode < 200 || resp2.StatusCode > 299 {
+			return fmt.Errorf("jira finalize attachment returned HTTP %d", resp2.StatusCode)
+		}
+		return nil
+	}
+
+	attURL := resolved.jiraBase + "/issue/" + url.PathEscape(issueKey) + "/attachments"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, attURL, bytes.NewReader(mpBody))
+	if err != nil {
+		return ErrInvalidConfig
+	}
+	req.Header.Set("Authorization", resolved.auth)
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("X-Atlassian-Token", "no-check")
+
+	resp, err := client.DoWithMaxBody(req, defaultMaxBodyBytes)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("jira attachment returned HTTP %d", resp.StatusCode)
+	}
+	return nil
 }

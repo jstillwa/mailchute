@@ -103,6 +103,8 @@ type Config struct {
 	IntegrationWebhookAllowedHosts []string
 	IntegrationBlockedCIDRs        []netip.Prefix
 	IntegrationAllowBody           bool
+	IntegrationAllowBodyProviders  []string
+	IntegrationThreadComments      bool
 }
 
 // LookupFunc matches os.LookupEnv.
@@ -282,10 +284,57 @@ func Load(lookup LookupFunc) (*Config, error) {
 		r.fail("INTEGRATION_ALLOW_BODY", "must be true, false, 1, or 0")
 	}
 
+	c.IntegrationAllowBodyProviders = r.list("INTEGRATION_ALLOW_BODY_PROVIDERS", true)
+	for _, p := range c.IntegrationAllowBodyProviders {
+		if !isValidIntegrationProvider(p) {
+			r.fail("INTEGRATION_ALLOW_BODY_PROVIDERS", "must contain only valid provider IDs (webhook, slack, teams, jira)")
+			break
+		}
+	}
+
+	rawThreadComments, _ := lookup("INTEGRATION_THREAD_COMMENTS")
+	switch strings.ToLower(strings.TrimSpace(rawThreadComments)) {
+	case "", "1", "true":
+		c.IntegrationThreadComments = true
+	case "0", "false":
+		c.IntegrationThreadComments = false
+	default:
+		r.fail("INTEGRATION_THREAD_COMMENTS", "must be true, false, 1, or 0")
+	}
+
 	if err := r.err(); err != nil {
 		return nil, err
 	}
 	return c, nil
+}
+
+// AllowsBodyForProvider reports whether email body content may be sent to providerID.
+func (c *Config) AllowsBodyForProvider(providerID string) bool {
+	if c == nil {
+		return false
+	}
+	norm := strings.ToLower(strings.TrimSpace(providerID))
+	if norm == "" {
+		return false
+	}
+	if c.IntegrationAllowBody {
+		return true
+	}
+	for _, p := range c.IntegrationAllowBodyProviders {
+		if strings.ToLower(strings.TrimSpace(p)) == norm {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidIntegrationProvider(id string) bool {
+	switch id {
+	case "webhook", "slack", "teams", "jira":
+		return true
+	default:
+		return false
+	}
 }
 
 // IntegrationEncryptionKeyBytes decodes the configured standard base64 key into 32 raw bytes.
