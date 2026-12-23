@@ -32,6 +32,8 @@ const (
 	// writerStallThreshold is how long one write may stay in flight before
 	// ReadyCheck reports the writer as stalled.
 	writerStallThreshold = 30 * time.Second
+	// writerQueueTimeout bounds the wait for earlier writes in this process.
+	writerQueueTimeout = 5 * time.Second
 )
 
 // Errors.
@@ -42,6 +44,7 @@ var (
 	ErrInvalidTransition      = errors.New("db: invalid intent state transition")
 	ErrSchemaTooNew           = errors.New("db: database schema is newer than this binary")
 	ErrWriterStalled          = errors.New("db: writer stalled")
+	ErrWriterBusy             = errors.New("db: writer busy")
 	ErrEmptyUserID            = errors.New("db: empty user id")
 	ErrUnsafePath             = errors.New("db: unsafe database path")
 	ErrTooManyConnections     = errors.New("db: too many integration connections")
@@ -62,6 +65,11 @@ type DB struct {
 
 	now            func() time.Time
 	stallThreshold time.Duration
+
+	// writer admits one write at a time. Go serves blocked channel senders in
+	// arrival order, while SQLite's busy handler lets a frequent writer lock
+	// the others out.
+	writer chan struct{}
 
 	mu        sync.Mutex
 	nextWrite uint64
@@ -85,6 +93,7 @@ func Open(ctx context.Context, path string) (*DB, error) {
 		path:           path,
 		now:            time.Now,
 		stallThreshold: writerStallThreshold,
+		writer:         make(chan struct{}, 1),
 		inFlight:       map[uint64]time.Time{},
 	}
 	if err := pool.PingContext(ctx); err != nil {
@@ -176,6 +185,27 @@ func (d *DB) ReadyCheck(ctx context.Context) error {
 	return nil
 }
 
+// acquireWriter waits for this write's turn and tracks it for the stall
+// watchdog. Every write must hold the writer; release it with the returned func.
+func (d *DB) acquireWriter(ctx context.Context) (func(), error) {
+	done := d.beginWrite()
+	timeout := time.NewTimer(writerQueueTimeout)
+	defer timeout.Stop()
+	select {
+	case d.writer <- struct{}{}:
+		return func() {
+			<-d.writer
+			done()
+		}, nil
+	case <-ctx.Done():
+		done()
+		return nil, ctx.Err()
+	case <-timeout.C:
+		done()
+		return nil, ErrWriterBusy
+	}
+}
+
 func (d *DB) beginWrite() func() {
 	d.mu.Lock()
 	d.nextWrite++
@@ -204,8 +234,11 @@ func (d *DB) oldestWriteAge() time.Duration {
 
 // withTx runs fn in one IMMEDIATE transaction, tracked by the stall watchdog.
 func (d *DB) withTx(ctx context.Context, fn func(*sql.Tx) error) error {
-	done := d.beginWrite()
-	defer done()
+	release, err := d.acquireWriter(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	tx, err := d.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("db: begin: %w", err)
@@ -222,9 +255,22 @@ func (d *DB) withTx(ctx context.Context, fn func(*sql.Tx) error) error {
 
 // exec runs one write statement, tracked by the stall watchdog.
 func (d *DB) exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	done := d.beginWrite()
-	defer done()
+	release, err := d.acquireWriter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	return d.sql.ExecContext(ctx, query, args...)
+}
+
+// execReturning runs one write statement and scans its single RETURNING row into dest.
+func (d *DB) execReturning(ctx context.Context, dest any, query string, args ...any) error {
+	release, err := d.acquireWriter(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return d.sql.QueryRowContext(ctx, query, args...).Scan(dest)
 }
 
 // Times are stored as INTEGER Unix milliseconds; NULL is the zero time.

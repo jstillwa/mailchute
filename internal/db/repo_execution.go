@@ -490,14 +490,14 @@ func (r *UserRepo) InsertDecision(ctx context.Context, dc Decision) (int64, erro
 	var id int64
 	done := r.d.beginWrite()
 	defer done()
-	err := r.d.sql.QueryRowContext(ctx, `INSERT INTO decisions (user_id, immutable_msg_id, final_immutable_msg_id, internet_message_id,
+	err := r.d.execReturning(ctx, &id, `INSERT INTO decisions (user_id, immutable_msg_id, final_immutable_msg_id, internet_message_id,
 		conversation_id, workflow_version_id, sender, subject, received_at, trace_json, destination_folder, pre_action_json,
 		decider_provider, decider_model, input_tokens, output_tokens, dry_run, source, decided_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
 		r.userID, dc.ImmutableMsgID, dc.FinalImmutableMsgID, dc.InternetMessageID, dc.ConversationID,
 		nullInt(dc.WorkflowVersionID), dc.Sender, dc.Subject, millis(dc.ReceivedAt), jsonOr(dc.TraceJSON, "{}"),
 		dc.DestinationFolder, jsonOr(dc.PreActionJSON, "{}"), dc.DeciderProvider, dc.DeciderModel,
-		dc.InputTokens, dc.OutputTokens, boolInt(dc.DryRun), dc.Source, decided.UnixMilli()).Scan(&id)
+		dc.InputTokens, dc.OutputTokens, boolInt(dc.DryRun), dc.Source, decided.UnixMilli())
 	if err != nil {
 		return 0, fmt.Errorf("db: insert decision: %w", err)
 	}
@@ -670,12 +670,12 @@ func (r *UserRepo) RecordFailure(ctx context.Context, f Failure) (int, error) {
 	var attempts int
 	done := r.d.beginWrite()
 	defer done()
-	err := r.d.sql.QueryRowContext(ctx, `INSERT INTO failures (user_id, scope, immutable_msg_id, kind, attempts, last_error, next_retry_at, created_at, updated_at)
+	err := r.d.execReturning(ctx, &attempts, `INSERT INTO failures (user_id, scope, immutable_msg_id, kind, attempts, last_error, next_retry_at, created_at, updated_at)
 		VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)
 		ON CONFLICT (user_id, scope, immutable_msg_id) DO UPDATE SET kind = excluded.kind, attempts = failures.attempts + 1,
 			last_error = excluded.last_error, next_retry_at = excluded.next_retry_at, updated_at = excluded.updated_at
 		RETURNING attempts`,
-		r.userID, f.Scope, f.ImmutableMsgID, string(f.Kind), truncateRunes(f.LastError, maxLastErrorRunes), millis(f.NextRetryAt), now, now).Scan(&attempts)
+		r.userID, f.Scope, f.ImmutableMsgID, string(f.Kind), truncateRunes(f.LastError, maxLastErrorRunes), millis(f.NextRetryAt), now, now)
 	if err != nil {
 		return 0, fmt.Errorf("db: record failure: %w", err)
 	}
