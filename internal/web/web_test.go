@@ -2308,8 +2308,7 @@ func TestIntegrationsCreateAllProvidersOneTimeSecretAndCanarySafety(t *testing.T
 	if last := rt.lastRequest(); last == nil || last.Header.Get("webhook-signature") == "" {
 		t.Fatal("expected Webhook HMAC TestConnection probe to include webhook-signature header")
 	}
-	reWhsec := regexp.MustCompile(`whsec_[A-Za-z0-9+/=_-]+`)
-	whsecMatch := reWhsec.FindString(whRec.Body.String())
+	whsecMatch := findWebhookSecret(whRec.Body.String())
 	if whsecMatch == "" {
 		t.Fatalf("expected one-time whsec_ secret banner in Webhook create response, body=%.300s", whRec.Body.String())
 	}

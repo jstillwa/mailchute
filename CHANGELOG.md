@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-23
+
+### Fixed
+
+- **Fair database write queue**: every SQLite write in `internal/db` now waits in one first-come, first-served queue (`acquireWriter`). SQLite's busy handler let a frequent writer, such as the integration claim loop, lock out other writers until `SQLITE_BUSY`. A sent Slack, Teams, or webhook delivery could then miss its "delivered" update and be sent again.
+- **One-time webhook secret test**: `TestIntegrationsCreateAllProvidersOneTimeSecretAndCanarySafety` decodes HTML before it looks for the secret, so secrets that contain `+` no longer fail it at random.
+
 ## [1.7.0] - 2026-12-23
 
 ### Added
