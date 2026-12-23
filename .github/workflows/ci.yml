@@ -38,7 +38,9 @@ jobs:
           fi
 
       - name: Syntax check frontend JS
-        run: node --check web/static/js/pachinko-ui.js
+        run: |
+          node --check web/static/js/pachinko-ui.js
+          node --check web/static/js/help-film.js
 
       - name: Vet (production & devmode)
         run: |

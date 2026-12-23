@@ -16,6 +16,47 @@
     </div>
   </div>
 
+  <section class="help-section" id="help-film" aria-labelledby="help-film-heading">
+    <h2 id="help-film-heading">Watch: The cake incident</h2>
+    <p>Sam ate a cake. The cake was not Sam's cake. See how Mailchute sorts the emails about it, in two and a half minutes.</p>
+    <div class="film" id="film-player" hidden>
+      <div class="film-stage">
+        <svg viewBox="0 0 1280 720" role="img" aria-label="Cartoon. The captions tell the story."><defs>
+<g id="film-envelope"><rect x="-34" y="-23" width="68" height="46" rx="5" fill="#fff" stroke="#1d1424" stroke-width="3"/><path d="M-33-20L0 6L33-20" fill="none" stroke="#1d1424" stroke-width="3"/></g>
+<clipPath id="film-window"><rect x="24" y="130" width="150" height="180"/></clipPath>
+<clipPath id="film-photo"><rect x="250" y="70" width="780" height="560"/></clipPath></defs><g id="film-world"></g><g id="film-overlay"></g></svg>
+        <button class="film-big" id="film-big" type="button" aria-label="Play or pause the cartoon"><span>Play the cartoon</span></button>
+      </div>
+      <p class="film-caption" id="film-cap"></p>
+      <div class="film-controls">
+        <button id="film-play" type="button">Play</button>
+        <input id="film-seek" type="range" min="0" max="100" step="0.1" value="0" aria-label="Position in the cartoon">
+        <select id="film-speed" aria-label="Speed"><option value="0.7">Slower</option><option value="1" selected>Normal speed</option></select>
+        <button id="film-snd" type="button" aria-pressed="true">Sound on</button>
+        <button id="film-full" type="button">Full screen</button>
+      </div>
+    </div>
+    <details class="film-transcript">
+      <summary>Read the story</summary>
+      <ol>
+        <li data-seconds="9"><span data-at="0">This is Sam. Sam has 4,812 unread emails.</span> <span data-at="4.6">Sam also has cake frosting on their face.</span></li>
+        <li data-seconds="10"><span data-at="0">This is Mailchute. It sorts new email.</span> <span data-at="3.6">Email goes in at the top. The first card that matches decides where it goes.</span></li>
+        <li data-seconds="10"><span data-at="0">Rule cards check simple facts. For example: who sent it?</span> <span data-at="4.2">Olga is the boss. Her email stays in the Inbox.</span> <span data-at="7.6">Sam does not like this rule.</span></li>
+        <li data-seconds="12"><span data-at="0">Some email is not so simple. An AI card reads it.</span> <span data-at="4.3">This email goes to the Office folder.</span> <span data-at="7.4">The AI has no more questions.</span></li>
+        <li data-seconds="10"><span data-at="0">Sometimes the AI is not sure.</span> <span data-at="3.3">Then it does not guess. It uses the “Unsure” bin.</span> <span data-at="6.8">Sam is very sure.</span></li>
+        <li data-seconds="13"><span data-at="0">Replies can follow the first email to the same place.</span> <span data-at="4.2">All 46 of them.</span> <span data-at="8.6">One reply is from Sam.</span></li>
+        <li data-seconds="13"><span data-at="0">You can ask for a new rule in simple words.</span> <span data-at="4.8">You check the card. Then you publish it.</span> <span data-at="8.6">Sam puts this card first. The first match wins.</span></li>
+        <li data-seconds="12"><span data-at="0">Practice mode tests your rules on real email.</span> <span data-at="3.4">It shows what would happen. Nothing really moves.</span> <span data-at="8">Nothing.</span></li>
+        <li data-seconds="12"><span data-at="0">So Sam turns on live moves. More replies arrive.</span> <span data-at="4">They go to Deleted Items. Sam feels safe.</span> <span data-at="7.6">But Mailchute never erases email. It only moves it.</span></li>
+        <li data-seconds="14"><span data-at="0">Your Activity page shows every move.</span> <span data-at="4">You can undo moves for 14 days. Sorting stops too.</span> <span data-at="8.6">Please lock your screen when you relax.</span></li>
+        <li data-seconds="13"><span data-at="0">Sorting is paused. One more email arrives.</span> <em data-at="3" data-silent>Three kitchen photos show Sam with a cake, Sam with half a cake, and Sam with an empty plate.</em></li>
+        <li data-seconds="23"><span data-at="0">Sam has one last idea.</span> <span data-at="4.4">Mailchute sorts your email. It does not write it for you.</span> <em data-at="9" data-silent>Olga offers Sam a napkin. Sam eats the frosting.</em> <span data-at="17.6">Mailchute. It puts your email in the right place. It cannot help Sam.</span></li>
+      </ol>
+      <p class="hint">Sam, Olga, their emails, and the cake are invented.</p>
+    </details>
+    <script src="/static/js/help-film.js" defer></script>
+  </section>
+
   <section class="help-section" aria-labelledby="help-metaphor">
     <h2 id="help-metaphor">1. How the sorting tree works</h2>
     <p>Each new email enters at the <strong>Start</strong> card at the top of the board. The email moves down through your cards until it reaches a <strong>STOP</strong> bin.</p>
