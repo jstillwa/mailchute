@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-23
+
+### Added
+
+- **Help guide cartoon**: added "The cake incident", a captioned two-and-a-half-minute cartoon on `/help` that explains rules, AI cards, Practice mode, soft delete, and Undo. It runs from `web/static/js/help-film.js` under the existing Content Security Policy and reads its captions from the server-rendered transcript, which stays readable without JavaScript.
+
 ## [1.5.1] - 2026-12-21
 
 ### Added

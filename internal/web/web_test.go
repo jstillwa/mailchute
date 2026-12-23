@@ -464,6 +464,7 @@ func TestVendoredHTMXSHA384AndAssets(t *testing.T) {
 	for _, path := range []string{
 		"/static/js/htmx.min.js",
 		"/static/js/pachinko-ui.js",
+		"/static/js/help-film.js",
 		"/static/css/base.css",
 		"/static/css/chute.css",
 		"/static/css/board.css",
